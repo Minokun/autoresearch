@@ -11,7 +11,7 @@ const {
   getAgentCwd,
   findActiveRun,
   shellSegments,
-  emitNoop,
+  emitPreToolAllow,
   emitPreTool
 } = require('./lib/agy-hook-utils.cjs');
 
@@ -74,17 +74,17 @@ function commandLabel(command) {
 }
 
 try {
-  if (!isEnabled(HOOK_NAME)) emitNoop();
+  if (!isEnabled(HOOK_NAME)) emitPreToolAllow();
 
   const stdin = readStdinJson();
-  if (!stdin || !stdin.toolCall || stdin.toolCall.name !== 'run_command') emitNoop();
+  if (!stdin || !stdin.toolCall || stdin.toolCall.name !== 'run_command') emitPreToolAllow();
 
   const cwd = getAgentCwd(stdin);
-  if (!findActiveRun(cwd)) emitNoop();
+  if (!findActiveRun(cwd)) emitPreToolAllow();
 
   const args = stdin.toolCall.args || {};
   const command = typeof args.CommandLine === 'string' ? args.CommandLine : '';
-  if (!command) emitNoop();
+  if (!command) emitPreToolAllow();
 
   const label = commandLabel(command);
   if (label) {
@@ -94,7 +94,7 @@ try {
     );
   }
 
-  emitNoop();
+  emitPreToolAllow();
 } catch {
-  emitNoop();
+  emitPreToolAllow();
 }

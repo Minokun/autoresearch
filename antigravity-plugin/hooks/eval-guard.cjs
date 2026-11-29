@@ -9,7 +9,7 @@ const {
   readStdinJson,
   getAgentCwd,
   findActiveRun,
-  emitNoop,
+  emitPreToolAllow,
   emitPreTool
 } = require('./lib/agy-hook-utils.cjs');
 
@@ -34,16 +34,16 @@ function isProtectedEvalPath(filePath) {
 }
 
 try {
-  if (!isEnabled(HOOK_NAME)) emitNoop();
+  if (!isEnabled(HOOK_NAME)) emitPreToolAllow();
 
   const stdin = readStdinJson();
-  if (!stdin || !stdin.toolCall) emitNoop();
+  if (!stdin || !stdin.toolCall) emitPreToolAllow();
 
   const { name, args = {} } = stdin.toolCall;
-  if (name !== 'write_file' && name !== 'edit_file') emitNoop();
+  if (name !== 'write_file' && name !== 'edit_file') emitPreToolAllow();
 
   const cwd = getAgentCwd(stdin);
-  if (!findActiveRun(cwd)) emitNoop();
+  if (!findActiveRun(cwd)) emitPreToolAllow();
 
   const targetPath = typeof args.Path === 'string' ? args.Path : '';
   if (isProtectedEvalPath(targetPath)) {
@@ -53,7 +53,7 @@ try {
     );
   }
 
-  emitNoop();
+  emitPreToolAllow();
 } catch {
-  emitNoop();
+  emitPreToolAllow();
 }

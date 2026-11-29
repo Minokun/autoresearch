@@ -372,7 +372,12 @@ function emitJson(obj) {
   process.stdout.write(JSON.stringify(obj));
 }
 
-function emitNoop() {
+function emitPreToolAllow() {
+  emitJson({ decision: 'allow' });
+  process.exit(0);
+}
+
+function emitInvocationNoop() {
   emitJson({});
   process.exit(0);
 }
@@ -404,7 +409,8 @@ module.exports = {
   findActiveRun,
   readTsvTail,
   shellSegments,
-  emitNoop,
+  emitPreToolAllow,
+  emitInvocationNoop,
   emitPreTool,
   emitInjectSystemMessage
 };

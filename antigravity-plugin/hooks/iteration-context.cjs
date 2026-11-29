@@ -12,21 +12,21 @@ const {
   getAgentCwd,
   findActiveRun,
   readTsvTail,
-  emitNoop,
+  emitInvocationNoop,
   emitInjectSystemMessage
 } = require('./lib/agy-hook-utils.cjs');
 
 const HOOK_NAME = 'iteration-context';
 
 try {
-  if (!isEnabled(HOOK_NAME)) emitNoop();
+  if (!isEnabled(HOOK_NAME)) emitInvocationNoop();
 
   const stdin = readStdinJson();
-  if (!stdin) emitNoop();
+  if (!stdin) emitInvocationNoop();
 
   const cwd = getAgentCwd(stdin);
   const active = findActiveRun(cwd);
-  if (!active) emitNoop();
+  if (!active) emitInvocationNoop();
 
   const relDir = path.relative(cwd, active.dir) || 'autoresearch';
   const parts = [`[autoresearch active: ${relDir}]`];
@@ -56,5 +56,5 @@ try {
   parts.push('Invariants: keep holdout sets untouched; never push/deploy without explicit approval.');
   emitInjectSystemMessage(parts.join(' | '));
 } catch {
-  emitNoop();
+  emitInvocationNoop();
 }

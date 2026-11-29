@@ -60,35 +60,35 @@ run_hook() {
   (cd "$PLUGIN_DIR" && printf '%s' "$json" | node "./hooks/$hook")
 }
 
-# 1. dangerous-cmd-block: blocks rm -rf during active run, allows force-with-lease, noop when idle
+# 1. dangerous-cmd-block: blocks rm -rf during active run, allows force-with-lease, allows when idle
 OUT=$(run_hook "dangerous-cmd-block.cjs" "{\"cwd\":\"$TMP_WS\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"rm -rf ./tmp\"}}}")
 assert_contains '"decision":"deny"' "$OUT" "dangerous-cmd-block: denies rm -rf in active run"
 
 OUT=$(run_hook "dangerous-cmd-block.cjs" "{\"cwd\":\"$TMP_WS\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git push --force-with-lease\"}}}")
-assert_eq "{}" "$OUT" "dangerous-cmd-block: allows --force-with-lease"
+assert_eq '{"decision":"allow"}' "$OUT" "dangerous-cmd-block: allows --force-with-lease"
 
 OUT=$(run_hook "dangerous-cmd-block.cjs" "{\"cwd\":\"$TMP_INACTIVE\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"rm -rf ./tmp\"}}}")
-assert_eq "{}" "$OUT" "dangerous-cmd-block: noop when no active run"
+assert_eq '{"decision":"allow"}' "$OUT" "dangerous-cmd-block: allows when no active run"
 
 # 2. privacy-block: asks on .env, allows .env.example, asks on cat .env
 OUT=$(run_hook "privacy-block.cjs" "{\"cwd\":\"$TMP_WS\",\"toolCall\":{\"name\":\"read_file\",\"args\":{\"Path\":\"$TMP_WS/.env\"}}}")
 assert_contains '"decision":"ask"' "$OUT" "privacy-block: asks on .env read"
 
 OUT=$(run_hook "privacy-block.cjs" "{\"cwd\":\"$TMP_WS\",\"toolCall\":{\"name\":\"read_file\",\"args\":{\"Path\":\"$TMP_WS/.env.example\"}}}")
-assert_eq "{}" "$OUT" "privacy-block: allows .env.example"
+assert_eq '{"decision":"allow"}' "$OUT" "privacy-block: allows .env.example"
 
 OUT=$(run_hook "privacy-block.cjs" "{\"cwd\":\"$TMP_WS\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"cat .env.production\"}}}")
 assert_contains '"decision":"ask"' "$OUT" "privacy-block: asks on cat .env.production"
 
-# 3. eval-guard: asks on holdout edits during active run, allows regular source edit, noop when idle
+# 3. eval-guard: asks on holdout edits during active run, allows regular source edit, allows when idle
 OUT=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$TMP_WS\",\"toolCall\":{\"name\":\"edit_file\",\"args\":{\"Path\":\"$TMP_WS/data/holdout_eval.jsonl\"}}}")
 assert_contains '"decision":"ask"' "$OUT" "eval-guard: asks on holdout file edit in active run"
 
 OUT=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$TMP_WS\",\"toolCall\":{\"name\":\"edit_file\",\"args\":{\"Path\":\"$TMP_WS/src/ranker.py\"}}}")
-assert_eq "{}" "$OUT" "eval-guard: allows non-holdout file edit"
+assert_eq '{"decision":"allow"}' "$OUT" "eval-guard: allows non-holdout file edit"
 
 OUT=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$TMP_INACTIVE\",\"toolCall\":{\"name\":\"edit_file\",\"args\":{\"Path\":\"$TMP_INACTIVE/data/holdout_eval.jsonl\"}}}")
-assert_eq "{}" "$OUT" "eval-guard: noop when no active run"
+assert_eq '{"decision":"allow"}' "$OUT" "eval-guard: allows when no active run"
 
 # 4. iteration-context: injects systemMessage when active, noop when idle, fail-open on bad JSON
 OUT=$(run_hook "iteration-context.cjs" "{\"cwd\":\"$TMP_WS\",\"invocationNum\":2}")
@@ -98,7 +98,10 @@ OUT=$(run_hook "iteration-context.cjs" "{\"cwd\":\"$TMP_INACTIVE\",\"invocationN
 assert_eq "{}" "$OUT" "iteration-context: noop when no active run"
 
 OUT=$(run_hook "dangerous-cmd-block.cjs" "not-json")
-assert_eq "{}" "$OUT" "hooks fail-open with {} on malformed stdin"
+assert_eq '{"decision":"allow"}' "$OUT" "PreToolUse hooks fail-open with decision=allow on malformed stdin"
+
+OUT=$(run_hook "iteration-context.cjs" "not-json")
+assert_eq "{}" "$OUT" "PreInvocation hooks fail-open with {} on malformed stdin"
 
 rm -rf "$TMP_WS" "$TMP_INACTIVE"
 

@@ -9,7 +9,7 @@ const {
   isEnabled,
   readStdinJson,
   shellSegments,
-  emitNoop,
+  emitPreToolAllow,
   emitPreTool
 } = require('./lib/agy-hook-utils.cjs');
 
@@ -81,10 +81,10 @@ function commandTouchesSensitive(command) {
 }
 
 try {
-  if (!isEnabled(HOOK_NAME)) emitNoop();
+  if (!isEnabled(HOOK_NAME)) emitPreToolAllow();
 
   const stdin = readStdinJson();
-  if (!stdin || !stdin.toolCall) emitNoop();
+  if (!stdin || !stdin.toolCall) emitPreToolAllow();
 
   const { name, args = {} } = stdin.toolCall;
 
@@ -96,7 +96,7 @@ try {
         'Autoresearch privacy-block: this file appears sensitive (.env, key, or credentials). Confirm access to proceed.'
       );
     }
-    emitNoop();
+    emitPreToolAllow();
   }
 
   if (name === 'run_command') {
@@ -109,7 +109,7 @@ try {
     }
   }
 
-  emitNoop();
+  emitPreToolAllow();
 } catch {
-  emitNoop();
+  emitPreToolAllow();
 }
