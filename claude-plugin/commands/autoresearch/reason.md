@@ -48,7 +48,7 @@ If all provided → skip.
 - Cold-start: Author-A sees ONLY task description + domain context
 
 ### Phase 2: Critic
-- Critic receives candidate-A (cold-start, no shared session)
+- Critic receives candidate-A (cold-start, no shared session; on platforms supporting subagents such as Antigravity `invoke_subagent` or Claude `Agent`, launch a fresh subagent passing ONLY task + candidate-A)
 - MUST find at least 3 specific weaknesses
 - MUST suggest what a superior candidate would do differently
 - Role is purely adversarial — never compliment
@@ -62,10 +62,10 @@ If all provided → skip.
 - Produces hybrid candidate-AB merging best of both
 
 ### Phase 5: Blind Judge Panel
-- Each judge receives 3 candidates with RANDOMIZED labels (Label-X, Label-Y, Label-Z)
-- Judges evaluate independently on domain-specific criteria
-- Each produces ranking + one-paragraph justification
-- Verdict: majority vote. Tie → synthesized candidate wins.
+- Run `node scripts/blind-judge.mjs prepare <candidates.json>` (relative to the installed autoresearch skill directory) to randomize labels (`Label-X`, `Label-Y`, `Label-Z`) and persist `mapping.json`
+- Dispatch each judge in an isolated cold-start context (e.g., parallel `invoke_subagent` calls in Antigravity, passing ONLY task + domain criteria + anonymized `Label-X/Y/Z` texts — never share prior rounds or candidate origins)
+- Each judge evaluates independently and produces `{"judge": N, "winner": "Label-?", "ranking": [...]}` + one-paragraph justification
+- Run `node scripts/blind-judge.mjs tally <mapping.json> <votes.json>` to de-anonymize votes, compute majority vote + `agreement_rate`, and apply tie-break (`Candidate-AB` wins ties cleanly regardless of which randomized label it received)
 
 ### Phase 6: Convergence Check
 - If winner == incumbent → convergence_count++

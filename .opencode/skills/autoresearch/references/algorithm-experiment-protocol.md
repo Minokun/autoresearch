@@ -13,20 +13,23 @@ Load this reference when iterating on algorithms, ML models, ranking/retrieval p
 Single-seed gains on noisy or stochastic tasks are frequently false positives.
 
 - **Fast search + multi-seed confirm**:
-  - During exploratory iterations, use a fixed deterministic seed (e.g. `seed=42`) so diffs are comparable.
-  - Before accepting a major gain (or at confirmation checkpoints), evaluate across `>= 3` fixed seeds (e.g. `42, 123, 2026`) and record `mean ± std` and worst-seed score.
-- **Significance rule**: if `|mean_delta| < 1.5 × std`, treat the gain as inconclusive (run more seeds or mark `discard`/exploratory rather than claiming improvement).
+  - During exploratory iterations, use a fixed deterministic seed (e.g. `seed=42`) in `Verify:` so diffs are comparable.
+  - Configure `Confirm:` (e.g. `>= 3` fixed seeds `42, 123, 2026`) and `Min-Delta:` to prevent the **Winner's Curse** (promoting a lucky noise spike into the incumbent and invalidating subsequent comparisons). Candidates that pass `Verify:` but fail `Confirm:` are logged as `discard-noise` without committing.
+- **Significance rule**: if `|mean_delta| < 1.5 × std`, treat the gain as inconclusive (run more seeds or mark `discard-noise` rather than claiming improvement).
 
 ## 3. Equal-Budget Fairness
 
 When comparing algorithm variants, ensure improvements do not come from silently spending more compute:
-- Record wall-clock runtime, token usage, API calls, or memory alongside the primary metric (`guard-metric` or TSV description).
+- Record wall-clock runtime, token usage, API calls, or memory alongside the primary metric (`Guard-Metric:` and TSV `guard-metric` column, e.g. `p99_ms <= 200`).
 - State the compute budget cap upfront (e.g. max iterations, max tokens, timeout per sample) and verify candidates stay within budget.
 
-## 4. Structured Experiment Ledger
+## 4. Structured Experiment Ledger & Cross-Run Comparison
 
 For each iteration in the TSV description (or companion `experiments.md`), capture:
 `[Hypothesis] <what & why> | [Knob] <exact param/code change> | [Cost] <latency/mem/tokens> | [Failure/Note] <error modes observed>`
+
+To compare two algorithm runs (`A` vs `B`) deterministically with `1.5σ` significance check, run:
+`node scripts/eval-tsv.mjs compare <baseline-results.tsv> <candidate-results.tsv> --format text` (relative to the installed skill directory).
 
 ## 5. Parallel Exploration in Antigravity
 

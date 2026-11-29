@@ -80,7 +80,7 @@ If bounded: current_iteration >= max_iterations → exit loop, print summary.
 
 ## Summary
 
-Print: total hypotheses tested, confirmed/disproven/inconclusive counts, all confirmed bugs with severity and file:line.
+Print: total hypotheses tested, confirmed/disproven/inconclusive counts, and confirmed bugs with severity and file:line. If `--severity <level>` is set (`critical|high|medium|low`), filter the surfaced summary findings and `handoff.json` findings to items at or above that minimum severity threshold (while preserving all confirmed rows with their severity in `debug-results.tsv`).
 
 ## Eval Checkpoint (--evals flag)
 

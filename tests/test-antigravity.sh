@@ -30,13 +30,47 @@ if (!g || !Array.isArray(g.PreToolUse) || !Array.isArray(g.PreInvocation)) proce
 for f in SKILL.md autoresearch.md plan.md debug.md fix.md security.md ship.md \
   scenario.md predict.md learn.md reason.md probe.md improve.md evals.md regression.md \
   references/algorithm-experiment-protocol.md references/product-optimization-zh.md \
-  scripts/orchestrate.sh scripts/score-regression.sh; do
+  scripts/orchestrate.sh scripts/score-regression.sh scripts/eval-tsv.mjs scripts/blind-judge.mjs; do
   [[ -f "$SKILL_DIR/$f" ]] && pass "skill file exists: $f" || fail "missing skill file: $f"
 done
 
 ! grep -q "AskUserQuestion" "$SKILL_DIR/SKILL.md" "$SKILL_DIR"/*.md \
   && pass "AskUserQuestion fully adapted to ask_question" \
   || fail "AskUserQuestion leftover found in antigravity skill"
+
+! grep -q "WebSearch" "$SKILL_DIR/improve.md" \
+  && pass "WebSearch adapted to search_web in improve.md" \
+  || fail "WebSearch leftover found in improve.md"
+
+grep -q "search_web" "$SKILL_DIR/improve.md" \
+  && pass "improve.md references search_web" \
+  || fail "improve.md missing search_web"
+
+grep -q "Pre-mortem" "$SKILL_DIR/improve.md" \
+  && pass "improve.md includes Pre-mortem & Falsification" \
+  || fail "improve.md missing Pre-mortem"
+
+grep -q 'autoresearch/\*/handoff.json' "$SKILL_DIR/improve.md" \
+  && pass "improve.md searches autoresearch/*/handoff.json" \
+  || fail "improve.md missing autoresearch/*/handoff.json"
+
+grep -q "Early Rollback Dispatch" "$SKILL_DIR/ship.md" \
+  && pass "ship.md has early rollback guard before Phase 1" \
+  || fail "ship.md missing early rollback guard"
+
+grep -q "Verify-before-Commit" "$SKILL_DIR/autoresearch.md" \
+  && grep -q "Verify-before-Commit" "$SKILL_DIR/fix.md" \
+  && pass "autoresearch.md and fix.md use Verify-before-Commit" \
+  || fail "Verify-before-Commit missing from autoresearch.md or fix.md"
+
+grep -q '\.tsx' "$SKILL_DIR/learn.md" \
+  && grep -q 'skip `Phase 2: Generate/Update`' "$SKILL_DIR/learn.md" \
+  && pass "learn.md includes .tsx discovery and check-mode no-write guard" \
+  || fail "learn.md missing .tsx or check-mode guard"
+
+grep -q "Score: 42.0" "$SKILL_DIR/references/security-checklist.md" \
+  && pass "security-checklist.md has corrected score arithmetic (42.0)" \
+  || fail "security-checklist.md score example wrong"
 
 grep -q "ask_question" "$SKILL_DIR/SKILL.md" \
   && pass "SKILL.md references ask_question" \
@@ -104,6 +138,101 @@ OUT=$(run_hook "iteration-context.cjs" "not-json")
 assert_eq "{}" "$OUT" "PreInvocation hooks fail-open with {} on malformed stdin"
 
 rm -rf "$TMP_WS" "$TMP_INACTIVE"
+
+printf '\n--- scripts: eval-tsv.mjs, blind-judge.mjs, and score-regression.sh ---\n'
+
+TMP_SCRIPTS=$(mktemp -d /tmp/agy-scripts-XXXXXX)
+cat > "$TMP_SCRIPTS/base.tsv" <<'EOF'
+# metric_direction: higher_is_better
+iteration	timestamp	commit	metric	delta	guard	guard-metric	status	description
+0	2026-11-30T00:00:00Z	a1	0.70	0.0	pass	-	baseline	initial
+1	2026-11-30T00:01:00Z	a2	0.72	0.02	pass	-	keep	tune top-k
+2	2026-11-30T00:02:00Z	-	0.71	-0.01	pass	-	discard	bad threshold
+3	2026-11-30T00:03:00Z	-	0.71	-0.01	pass	-	discard	another miss
+4	2026-11-30T00:04:00Z	-	0.72	0.00	pass	-	discard	flat
+EOF
+
+cat > "$TMP_SCRIPTS/cand.tsv" <<'EOF'
+# metric_direction: higher_is_better
+iteration	timestamp	commit	metric	delta	guard	guard-metric	status	description
+0	2026-11-30T00:00:00Z	b1	0.70	0.0	pass	-	baseline	initial
+1	2026-11-30T00:01:00Z	b2	0.82	0.12	pass	-	keep	hybrid reranker
+2	2026-11-30T00:02:00Z	b3	0.84	0.02	pass	-	keep	query expansion
+EOF
+
+cat > "$TMP_SCRIPTS/noisy_tie.tsv" <<'EOF'
+# metric_direction: higher_is_better
+iteration	timestamp	commit	metric	delta	guard	guard-metric	status	description
+0	2026-11-30T00:00:00Z	c1	0.70	0.0	pass	-	baseline	initial
+1	2026-11-30T00:01:00Z	-	0.725	0.025	pass	-	discard-noise	noisy spike
+EOF
+
+EVAL_JSON=$(node "$SKILL_DIR/scripts/eval-tsv.mjs" analyze "$TMP_SCRIPTS/base.tsv" --format json)
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.best_metric !== 0.72 || d.keep_rate !== 25 || d.plateau_detected !== true) process.exit(1);
+' "$EVAL_JSON" && pass "eval-tsv.mjs analyze: best=0.72, keep_rate=25%, plateau=true" || fail "eval-tsv.mjs analyze failed"
+
+CMP_BETTER=$(node "$SKILL_DIR/scripts/eval-tsv.mjs" compare "$TMP_SCRIPTS/base.tsv" "$TMP_SCRIPTS/cand.tsv" --format json)
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.verdict !== "BETTER" || d.best_improvement_over_baseline <= 0.11) process.exit(1);
+' "$CMP_BETTER" && pass "eval-tsv.mjs compare: cand beats base → BETTER" || fail "eval-tsv.mjs compare BETTER failed"
+
+CMP_NOISE=$(node "$SKILL_DIR/scripts/eval-tsv.mjs" compare "$TMP_SCRIPTS/base.tsv" "$TMP_SCRIPTS/noisy_tie.tsv" --format json)
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.verdict !== "TIE_OR_NOISE") process.exit(1);
+' "$CMP_NOISE" && pass "eval-tsv.mjs compare: small noisy diff → TIE_OR_NOISE" || fail "eval-tsv.mjs compare TIE_OR_NOISE failed"
+
+MISS_EVAL_CODE=0
+node "$SKILL_DIR/scripts/eval-tsv.mjs" analyze "$TMP_SCRIPTS/missing.tsv" >/dev/null 2>&1 || MISS_EVAL_CODE=$?
+assert_eq 2 "$MISS_EVAL_CODE" "eval-tsv.mjs missing file → exit 2"
+
+cat > "$TMP_SCRIPTS/candidates.json" <<'EOF'
+{
+  "Candidate-A": "Approach A",
+  "Candidate-B": "Approach B",
+  "Candidate-AB": "Synthesized AB"
+}
+EOF
+
+node "$SKILL_DIR/scripts/blind-judge.mjs" prepare "$TMP_SCRIPTS/candidates.json" --seed 42 > "$TMP_SCRIPTS/prep.json"
+node -e '
+const fs = require("fs");
+const prep = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+const vals = Object.values(prep.mapping).sort();
+if (JSON.stringify(vals) !== JSON.stringify(["Candidate-A", "Candidate-AB", "Candidate-B"])) process.exit(1);
+const abLabel = Object.keys(prep.mapping).find((k) => prep.mapping[k] === "Candidate-AB");
+const aLabel = Object.keys(prep.mapping).find((k) => prep.mapping[k] === "Candidate-A");
+const bLabel = Object.keys(prep.mapping).find((k) => prep.mapping[k] === "Candidate-B");
+fs.writeFileSync(process.argv[2], JSON.stringify([
+  { judge: 1, winner: abLabel, ranking: [abLabel, aLabel, bLabel] },
+  { judge: 2, winner: aLabel, ranking: [aLabel, abLabel, bLabel] },
+  { judge: 3, winner: bLabel, ranking: [bLabel, aLabel, abLabel] }
+]));
+' "$TMP_SCRIPTS/prep.json" "$TMP_SCRIPTS/votes.json" \
+  && pass "blind-judge.mjs prepare produces full randomized bijection" \
+  || fail "blind-judge.mjs prepare failed"
+
+TALLY_OUT=$(node "$SKILL_DIR/scripts/blind-judge.mjs" tally "$TMP_SCRIPTS/prep.json" "$TMP_SCRIPTS/votes.json")
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.winner !== "Candidate-AB" || d.tie !== true || d.tie_broken !== "synthesized") process.exit(1);
+' "$TALLY_OUT" && pass "blind-judge.mjs tally de-anonymizes and breaks ties in favor of Candidate-AB" || fail "blind-judge.mjs tally failed"
+
+cat > "$TMP_SCRIPTS/hard-only.tsv" <<'EOF'
+# metric_direction: higher_is_better
+iteration	timestamp	dimension	axis	tier	classification	baseline	candidate	delta	regressed	subscore	severity	status	file_line	description
+1	2026-11-30T00:00:00Z	functional	diff	HARD	regression-eligible	pass	pass	0	false	100	none	green	-	all unit tests pass
+EOF
+
+HARD_ONLY_OUT=$(bash "$SKILL_DIR/scripts/score-regression.sh" verdict "$TMP_SCRIPTS/hard-only.tsv" 2>/dev/null)
+assert_contains "VERDICT: STABLE" "$HARD_ONLY_OUT" "score-regression.sh HARD-only verdict stays STABLE"
+assert_contains "score=N/A" "$HARD_ONLY_OUT" "score-regression.sh HARD-only reports score=N/A"
+assert_contains "score_basis=hard-only" "$HARD_ONLY_OUT" "score-regression.sh HARD-only reports score_basis=hard-only"
+
+rm -rf "$TMP_SCRIPTS"
 
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

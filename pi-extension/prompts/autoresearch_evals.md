@@ -10,9 +10,9 @@ EXECUTE IMMEDIATELY.
 ## Parse Arguments
 
 Extract from $ARGUMENTS:
-- Positional path to a specific TSV file
+- Positional path to a specific TSV file (or two paths when `--compare` is used)
 - `--format` — output format: text (default console), json, md (markdown file)
-- `--compare <path>` — (v2.2.0 placeholder, not yet implemented)
+- `--compare <baseline-tsv>` — compare the target TSV against `<baseline-tsv>` using `node scripts/eval-tsv.mjs compare <baseline-tsv> <candidate-tsv> --format <text|json|md>`
 
 ## Input Discovery
 
@@ -22,7 +22,13 @@ Extract from $ARGUMENTS:
 4. If none found → ctx.ui: "Provide path to results TSV"
 5. Also scan project root for v2.0.03 legacy TSV files (backward compat)
 
-## Parse TSV
+## Parse TSV & Deterministic Analysis
+
+Resolve `scripts/eval-tsv.mjs` relative to the installed autoresearch skill directory (never the caller's working directory):
+- Single-run analysis: `node <skill_dir>/scripts/eval-tsv.mjs analyze <results.tsv> --format <text|json|md>`
+- Cross-run comparison (`--compare`): `node <skill_dir>/scripts/eval-tsv.mjs compare <baseline.tsv> <candidate.tsv> --format <text|json|md>`
+
+Use the deterministic script output for all counts, keep rate, mean ± stddev, best/final metrics, plateau detection, and `1.5σ` comparison verdicts (`BETTER` / `WORSE` / `TIE_OR_NOISE`), then enrich with qualitative pattern analysis from TSV descriptions and `git log`:
 
 1. Read line 1: extract `# metric_direction: higher_is_better|lower_is_better` comment
    - If missing → infer from column names (metric/error_count → guess, or ask user)

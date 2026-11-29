@@ -22,6 +22,8 @@ Extract from $ARGUMENTS:
 
 Remaining text = description of what to ship.
 
+**Early Rollback Dispatch:** If `--rollback` is set, skip Phases 1–8 and jump directly to `## Rollback` so a rollback never prepares or executes a new ship before undoing the previous one.
+
 ## Setup (if Target or Type unclear)
 
 1. Auto-detect ship type from context:

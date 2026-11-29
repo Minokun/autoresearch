@@ -175,10 +175,27 @@ ensure_context() {
 }
 
 sync_dir() {
-  [[ -n "$2" && "$2" =~ ^/.{3,}/.{1,}/.{1,} ]] || die "sync_dir: refusing unsafe destination path: ${2:-<empty>}"
-  rm -rf "$2"
-  mkdir -p "$(dirname "$2")"
-  cp -R "$1" "$2"
+  local src="$1" dst="$2" parent stage backup=""
+  [[ -n "$dst" && "$dst" =~ ^/.{3,}/.{1,}/.{1,} ]] || die "sync_dir: refusing unsafe destination path: ${dst:-<empty>}"
+  parent="$(dirname "$dst")"
+  mkdir -p "$parent"
+  stage="$(mktemp -d "$parent/.autoresearch-stage-XXXXXX")"
+  if ! cp -R "$src/." "$stage/"; then
+    rm -rf "$stage"
+    die "sync_dir: failed staging $src"
+  fi
+  if [[ -e "$dst" || -L "$dst" ]]; then
+    backup="$parent/.autoresearch-bak-$$"
+    rm -rf "$backup"
+    mv "$dst" "$backup"
+  fi
+  if ! mv "$stage" "$dst"; then
+    rm -rf "$stage"
+    [[ -n "$backup" && -e "$backup" ]] && mv "$backup" "$dst"
+    die "sync_dir: failed placing $dst"
+  fi
+  [[ -n "$backup" && -e "$backup" ]] && rm -rf "$backup"
+  return 0
 }
 sync_file() { mkdir -p "$(dirname "$2")"; cp "$1" "$2"; }
 

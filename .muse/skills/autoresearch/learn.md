@@ -55,7 +55,7 @@ If mode == wiki: reuse Scout (Phase 1) + Analyze output, then generate a navigab
 1. `--modules` flag (explicit override, always wins; every path must resolve inside project root — reject escapes)
 2. Monorepo workspaces (`workspaces` in package.json, Cargo workspace members, `pnpm-workspace.yaml`)
 3. Per-directory project files (`pyproject.toml`, `Cargo.toml`, `go.mod`, `*.csproj`)
-4. Heuristic: dirs with 3+ source files (code extensions only — .ts/.py/.go/.rs/.java/.rb/.swift/.kt/.c/.cpp/.cs; tests count, config/markdown don't); nested dirs roll up to nearest module ancestor
+4. Heuristic: dirs with 3+ source files (code extensions only — .ts/.tsx/.js/.jsx/.mjs/.cjs/.py/.go/.rs/.java/.rb/.swift/.kt/.c/.cpp/.cs; tests count, config/markdown don't); nested dirs roll up to nearest module ancestor
 
 Cap 10 modules. If >10, group by top-level dir; if a group has >5 sub-modules, expand and take 10 largest by file count.
 
@@ -85,12 +85,14 @@ After each page is written, flip its manifest entry `pending`→`generated` (int
 
 ## Iteration Loop (init/update/check modes)
 
-### Phase 1: Scout
-- Scan for documentation gaps
-- Prioritize: no docs → outdated docs → incomplete docs
-- If no gaps remain → early stop (SUCCESS)
+**`check` mode contract:** When `mode == check`, validate existing documentation only — **skip `Phase 2: Generate/Update` completely** (never create or overwrite docs) and skip `Phase 4: Fix` unless `--fix` was explicitly requested (report issues in TSV and `validation-report.md`).
 
-### Phase 2: Generate/Update
+### Phase 1: Scout
+- Scan for documentation gaps (in `check` mode: list existing docs to validate)
+- Prioritize: no docs → outdated docs → incomplete docs
+- If no gaps/targets remain → early stop (SUCCESS)
+
+### Phase 2: Generate/Update (init/update modes only; skipped in check mode)
 - Pick highest-priority gap
 - Write or update documentation for ONE file/module
 - Follow project conventions for doc format and location

@@ -61,7 +61,7 @@ Print coverage summary every 5 iterations:
 ```
 OWASP: [A01✓ A02✓ A03✗ A04✗ A05✓ A06✗ A07✓ A08✗ A09✗ A10✗] 4/10
 STRIDE: [S✓ T✓ R✗ I✓ D✗ E✗] 3/6
-Score: 48.3 | Findings: 7
+Score: 42.0 | Findings: 7
 ```
 
 ## Finding Format

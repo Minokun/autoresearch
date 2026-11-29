@@ -70,7 +70,7 @@ sync_runtime_helpers() {
   for dst in "${destinations[@]}"; do
     rm -rf "$dst/scripts"
     mkdir -p "$dst/scripts"
-    for helper in orchestrate.sh score-regression.sh; do
+    for helper in orchestrate.sh score-regression.sh eval-tsv.mjs blind-judge.mjs; do
       cp "$REPO_ROOT/scripts/$helper" "$dst/scripts/$helper"
       chmod +x "$dst/scripts/$helper"
     done
@@ -425,6 +425,8 @@ transform_antigravity() {
       -e 's|\.claude/commands/|@@AGY_SKILL@@/|g' \
       -e 's/`AskUserQuestion`/`ask_question`/g' \
       -e 's/AskUserQuestion/ask_question/g' \
+      -e 's/`WebSearch`/`search_web`/g' \
+      -e 's/WebSearch/search_web/g' \
       -e 's|/autoresearch:plan|autoresearch plan|g' \
       -e 's|/autoresearch:debug|autoresearch debug|g' \
       -e 's|/autoresearch:fix|autoresearch fix|g' \

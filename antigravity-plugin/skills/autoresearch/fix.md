@@ -36,46 +36,45 @@ Verify: git repo exists, clean working tree, no lock files, no detached HEAD. Fa
 
 ## Establish Baseline (Iteration 0)
 
-1. Run Target command → count errors (metric = error count, direction = lower_is_better)
-2. Record baseline in TSV
-3. Create output directory: `autoresearch/fix-{YYMMDD}-{HHMM}/`
-4. TSV header: `# metric_direction: lower_is_better\niteration\ttimestamp\terror_type\terror_fixed\tcommit\tmetric\tdelta\tguard\tstatus\tdescription`
+1. Create output directory: `autoresearch/fix-{YYMMDD}-{HHMM}/`
+2. Write TSV header: `# metric_direction: lower_is_better\niteration\ttimestamp\terror_type\terror_fixed\tcommit\tmetric\tdelta\tguard\tstatus\tdescription`
+3. Run Target command → count errors (metric = error count, direction = lower_is_better; if `--category` is set, count only errors matching that category)
+4. Record baseline as iteration 0 in TSV
 
 ## Iteration Loop (until zero errors or max_iterations)
 
 ### Phase 1: Review
-- Read results TSV + git log
+- Read results TSV + recent `git log --oneline -20`
 - Run Target to get current error list
-- If error count == 0 → exit loop (SUCCESS)
+- If error count (for active `--category`, or total) == 0 → exit loop (SUCCESS)
 
 ### Phase 2: Prioritize
-Order: crash/fatal → test failures → type errors → lint → warnings.
-Within category: easiest first (single-file fixes before cross-file).
+- If `--category <test|type|lint|build>` is set → filter the candidate error list to that category ONLY before ordering.
+- Order: crash/fatal → test failures → type errors → lint → warnings.
+- Within category: easiest first (single-file fixes before cross-file).
 
 ### Phase 3: Fix ONE Thing
 - Pick the highest-priority error
 - Make ONE focused fix (atomic — addresses exactly one error)
 - Record error type and which error was fixed
 
-### Phase 4: Commit
-- Stage and commit: `experiment: fix {error_type} — {description}`
-
-### Phase 5: Verify
+### Phase 4: Verify (before commit)
 - Run Target → count errors → compute delta
 - Expected: error count decreased by 1 or more
+- Note: tools like `npm test`, `tsc --noEmit`, and linters legitimately exit non-zero whenever remaining errors > 0. Do NOT treat a non-zero exit with a parseable error count as a crash.
 
-### Phase 6: Guard
-- If Guard set → run Guard. If fails → revert.
+### Phase 5: Guard (before commit)
+- If Guard set → run Guard. If fails → reject regardless of error-count drop.
 
-### Phase 7: Decide
-- **keep** — error count decreased AND guard passes
-- **keep (reworked)** — fix needed adjustment, second attempt worked
-- **discard** — error count same/increased → `git revert HEAD --no-edit`
-- **crash** — target/guard command failed → revert
-- **hook-blocked** — git hook blocked the commit
-- **metric-error** — target output not parseable → revert
+### Phase 6: Decide & Commit (Verify-before-Commit)
+- **keep** — error count strictly decreased (even if Target exited non-zero because other errors remain) AND guard passes → stage and commit `experiment: fix {error_type} — {description}`
+- **keep (reworked)** — fix needed adjustment, second attempt worked → stage and commit
+- **discard** — error count same/increased or guard failed → restore modified files (`git checkout -- <changed-files>`, remove untracked temp files); do NOT pollute git history with `experiment` + `Revert` commits
+- **crash** — Target crashed/aborted without producing a parseable error count → restore working tree without committing
+- **hook-blocked** — git hook blocked the commit → log and restore if needed
+- **metric-error** — target output not parseable → restore working tree without committing
 
-### Phase 8: Log
+### Phase 7: Log
 Append row: iteration, timestamp, error_type, error_fixed, commit/-, metric (error count), delta, guard, status, description
 
 ### Eval Checkpoint

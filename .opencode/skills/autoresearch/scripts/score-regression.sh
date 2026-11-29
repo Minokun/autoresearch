@@ -164,7 +164,8 @@ verdict() {
       wt["flakiness"]=wF; wt["performance"]=wP; wt["resource"]=wR; wt["visual-ui"]=wV;
       num=0; den=0;
       for (d in dmin) { w=(d in wt)?wt[d]:0; if (w>0){ num+=w*dmin[d]; den+=w; } }
-      score = (den>0) ? num/den : 100;
+      has_score = (den > 0);
+      score = has_score ? num/den : 0;
 
       split("functional,api-contract,data-migration,integration-e2e,flakiness,performance,resource,visual-ui", reg, ",");
       ran=""; unavail="";
@@ -173,26 +174,34 @@ verdict() {
         else                   unavail = unavail (unavail==""?"":",") reg[i];
       }
 
-      unstable = (hb!="") || (score < thr);
+      unstable = (hb!="") || (has_score && score < thr);
       verdict  = unstable ? "UNSTABLE" : "STABLE";
-      if      (hb!="" && score<thr) blocking = hb ",score";
-      else if (hb!="")              blocking = hb;
-      else if (score<thr)           blocking = "score";
-      else                          blocking = "none";
+      if      (hb!="" && has_score && score<thr) blocking = hb ",score";
+      else if (hb!="")                           blocking = hb;
+      else if (has_score && score<thr)           blocking = "score";
+      else                                       blocking = "none";
 
       # Display floors to 2 decimals (never rounds up): a true 94.9999 must print as
       # 94.99 — not 95.00 — so the shown number cannot read >= threshold while UNSTABLE.
-      # The gate itself (above) compares full precision.
+      # The gate itself (above) compares full precision. When no SCORE dims ran (HARD-only),
+      # print N/A instead of a misleading 100.00.
       disp = int(score*100)/100;
 
       printf "VERDICT: %s\n", verdict;
-      printf "score=%.2f\n", disp;
+      if (has_score) {
+        printf "score=%.2f\n", disp;
+        printf "score_basis=weighted\n";
+      } else {
+        printf "score=N/A\n";
+        printf "score_basis=hard-only\n";
+      }
       printf "blocking=%s\n", blocking;
       printf "dims_ran=%s\n", (ran==""?"none":ran);
       printf "dims_unavailable=%s\n", (unavail==""?"none":unavail);
 
       for (d in dmin) printf "  %-12s subscore=%.2f weight=%s\n", d, int(dmin[d]*100)/100, ((d in wt)?wt[d]:"0") > "/dev/stderr";
-      printf "  stability_score=%.2f threshold=%s\n", disp, thr > "/dev/stderr";
+      if (has_score) printf "  stability_score=%.2f threshold=%s\n", disp, thr > "/dev/stderr";
+      else           printf "  stability_score=N/A (HARD-only; no SCORE dims ran)\n" > "/dev/stderr";
 
       exit (unstable ? 1 : 0);
     }

@@ -15,7 +15,10 @@ Extract from $ARGUMENTS:
 - `Metric:` — what to measure
 - `Direction:` — higher_is_better (default) or lower_is_better
 - `Verify:` — shell command that outputs a number
+- `Confirm:` — optional confirmation command (e.g. multi-seed or held-out dev slice) run ONLY when `Verify` beats the incumbent
+- `Min-Delta:` — optional minimum improvement margin required to promote a candidate (prevents Winner's Curse on noisy metrics)
 - `Guard:` — optional safety command (must always pass)
+- `Guard-Metric:` — optional quantitative guardrail threshold (e.g. `p99 <= 200`, `cost <= 0.02`, checked alongside `Guard`)
 - `Iterations:` or `--iterations` — integer N for bounded mode (default: 25). "unlimited" for unbounded.
 - `--evals` — enable mid-loop checkpoints
 - `--evals-interval N` — checkpoint frequency override
@@ -51,14 +54,15 @@ and equal-budget fairness).
 
 1. Verify git repo exists (`git rev-parse --git-dir`)
 2. Check clean working tree (`git status --porcelain`) — warn if dirty
-3. Check for stale lock files, detached HEAD
-4. Screen `Verify` and `Guard` (if set) via `scripts/orchestrate.sh screen-cmd` before running either
-5. If Guard set → run Guard to establish guard baseline
-6. Fail fast on any critical issue. Warn on non-critical.
+3. If currently on `main` or `master`, recommend creating an isolated experiment branch (`git checkout -b autoresearch/exp-{YYMMDD}-{HHMM}`) before looping
+4. Check for stale lock files, detached HEAD
+5. Screen `Verify`, `Confirm` (if set), and `Guard` (if set) via `scripts/orchestrate.sh screen-cmd` before running any of them
+6. If Guard set → run Guard to establish guard baseline
+7. Fail fast on any critical issue. Warn on non-critical.
 
 ## Verify Safety Screen
 
-Before first dry-run, screen **both `Verify` and `Guard`** commands (via `scripts/orchestrate.sh screen-cmd` and inspection) for: rm -rf, fork bombs, curl|sh, embedded credentials, unsafe DB URLs, or outbound writes. Refuse dangerous commands in either field.
+Before first dry-run, screen **all derived/configured commands (`Verify`, `Confirm`, and `Guard`)** (via `scripts/orchestrate.sh screen-cmd` and inspection) for: rm -rf, fork bombs, curl|sh, embedded credentials, unsafe DB URLs, or outbound writes. Refuse dangerous commands in any field.
 
 ## Establish Baseline (Iteration 0)
 
@@ -81,28 +85,27 @@ For each iteration (1 to max_iterations, or unbounded):
 - Based on review, make ONE focused change to improve the metric
 - Change must be atomic — one logical unit of work
 
-### Phase 3: Commit
-- Stage and commit with `experiment: {description}` prefix
-- Record commit SHA
+### Phase 3: Verify & Confirm (before commit)
+- Run `Verify` command → extract new metric value and compute delta against the current incumbent
+- Check `Min-Delta:` (if configured): candidate must beat incumbent by at least `Min-Delta`
+- If `Confirm:` is configured and `Verify` passed → run `Confirm` (multi-seed / variance check); if `Confirm` fails to confirm the gain, mark `discard-noise`
+- Candidate passes only when both `Verify` (plus `Min-Delta`) and `Confirm` (if set) pass
 
-### Phase 4: Verify
-- Run Verify command → extract new metric value
-- Calculate delta from previous iteration
-- Metric improved (correct direction) → candidate for keep
+### Phase 4: Guard & Guard-Metric (before commit)
+- If `Guard:` set → run `Guard` command. If fails → reject regardless of metric improvement
+- If `Guard-Metric:` set → check quantitative threshold (record value in TSV `guard-metric` column). If violated → reject
 
-### Phase 5: Guard (if configured)
-- Run Guard command. If fails → revert regardless of metric improvement
-
-### Phase 6: Decide
-- **keep** — metric improved, guard passed → commit stays
-- **discard** — metric worsened → `git revert HEAD --no-edit`
-- **crash** — verify/guard command failed → `git revert HEAD --no-edit`
+### Phase 5: Decide & Commit (Verify-before-Commit)
+- **keep** — metric improved (beyond `Min-Delta`), `Confirm` passed, `Guard`/`Guard-Metric` passed → stage and commit `experiment: {description}` (record commit SHA; keep git history clean with kept commits only)
+- **discard** — metric did not beat incumbent or `Guard`/`Guard-Metric` failed → restore modified files (`git checkout -- <changed-files>` and remove untracked temp files); never create `experiment` + `Revert` commit spam
+- **discard-noise** — fast `Verify` improved, but `Confirm` failed to reproduce → restore working tree without committing
+- **crash** — verify/confirm/guard command aborted → restore working tree without committing
 - **no-op** — no change made this iteration
-- **hook-blocked** — git hook blocked the commit
-- **metric-error** — verify output not a valid number → `git revert HEAD --no-edit`
+- **hook-blocked** — git hook blocked the commit → log and restore if needed
+- **metric-error** — verify output not a valid number → restore working tree without committing
 
-### Phase 7: Log
-Append row to TSV: iteration, timestamp, commit/-, metric, delta, guard status, guard-metric, status, description
+### Phase 6: Log
+Append row to TSV: iteration, timestamp, commit/-, metric, delta, guard status, guard-metric, status, description (never skip failed attempts in TSV — negative results are the memory for Phase 1 & Advisor)
 
 ### Fork-and-Flush Round
 Unless `--no-fork`: when the iteration count reaches a scheduled round (33% and 66% of N; 50% when N < 12;

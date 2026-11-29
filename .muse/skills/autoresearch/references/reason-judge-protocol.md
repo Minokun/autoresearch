@@ -14,10 +14,10 @@ Round N:
 
 ## Agent Isolation Rules
 
-- Each agent (Author-A, Critic, Author-B, Synthesizer, Judges) runs COLD START
+- Each agent (Author-A, Critic, Author-B, Synthesizer, Judges) runs COLD START — never simulate all 5 roles in one shared conversation when subagent delegation is available (`invoke_subagent` in Antigravity / `Agent` in Claude Code)
 - No shared session state between agents — prevents sycophancy
 - Agents receive ONLY: task description + relevant candidate(s) + critique
-- Judges receive candidates with randomized labels (Label-X, Label-Y, Label-Z)
+- Use `node scripts/blind-judge.mjs prepare <candidates.json>` to generate randomized labels (`Label-X`, `Label-Y`, `Label-Z`) and `node scripts/blind-judge.mjs tally <mapping.json> <votes.json>` to de-anonymize and count votes deterministically
 - Judges MUST compare and rank — "all are good" is not a valid verdict
 
 ## Critic Protocol

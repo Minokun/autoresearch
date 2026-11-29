@@ -22,7 +22,7 @@ Extract from $ARGUMENTS:
 
 If the request is in Chinese or targets a Chinese product workflow, load `references/product-optimization-zh.md` for Wiki/codebase grounding, Chinese output rules, RICE matrix, hypothesis cards, and Chinese PRD templates.
 
-If upstream `handoff.json` exists in CWD → read it. Map source findings to default seed categories:
+If upstream `handoff.json` is referenced by `--chain` or exists as the most recent `autoresearch/*/handoff.json` (fallback: `./handoff.json` in CWD) → read it. Map source findings to default seed categories:
 - probe → ICP challenges, UX & experience
 - predict → Competitor gaps, Revenue & growth
 - debug/security → Competitor gaps, ICP challenges
@@ -65,7 +65,7 @@ Write `improve-results.tsv` with header:
 **Iteration protocol:**
 - Reserve first 5 iterations: one per category (forced breadth)
 - Remaining iterations: target categories with richest signal
-- Per iteration: form research question → WebSearch → synthesize → normalize to canonical insight schema → classify (new/extension/duplicate) → tag confidence (HIGH: 3+ sources, MEDIUM: 2, LOW: 1) → cross-check against codebase → log
+- Per iteration: form research question → search_web (plus local product/Wiki/Memory/feedback grounding when available) → synthesize → normalize to canonical insight schema → classify (new/extension/duplicate) → tag confidence (HIGH: 3+ sources, MEDIUM: 2, LOW: 1) → cross-check against codebase → log
 - **Saturation:** net-new insights < 2 for 3 consecutive non-reserved iterations → SATURATED, exit loop
 - Hard ceiling (Iterations flag) as infinite-loop guard
 
@@ -76,13 +76,14 @@ Write `improve-results.tsv` with header:
 If --evals: check if current_iteration % interval == 0 → run checkpoint.
 Print: `--- Eval Checkpoint (iterations {X}-{Y}) ---\nInsights: {total} (+{new}) | Categories: {covered}/5 | Saturation: {window}/3\n{recommendation}\n---`
 
-## Phase 3: Feature Ranking + Selection
+## Phase 3: Feature Ranking + Pre-mortem + Selection
 
 1. **ICP binary gate** — filter insights not serving the stated ICP
 2. **3-tier bucketing** — Must-have / Nice-to-have / Moonshot
-3. **Pairwise ranking** within Must-have tier only (cap 7-10 items)
-4. **2-sentence rationale** per item citing research evidence
-5. **Confidence indicator** per item (HIGH / MEDIUM / LOW)
+3. **Pre-mortem & Falsification** — for every `Must-have` item (and top candidates), explicitly record: (a) strongest failure mode ("why users might ignore or churn from this"), and (b) cheapest falsification check / experiment before committing full engineering effort
+4. **Pairwise ranking** within Must-have tier only (cap 7-10 items; compute RICE table when following `references/product-optimization-zh.md`)
+5. **2-sentence rationale** per item citing research/codebase evidence
+6. **Confidence indicator** per item (HIGH / MEDIUM / LOW)
 
 Write `improvement-plan.md` with full tiered ranking.
 
