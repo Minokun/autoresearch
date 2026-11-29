@@ -43,6 +43,7 @@ If all provided → skip.
 | 8 | Scope Guardian | Feature creep, unnecessary complexity |
 
 If --adversarial: rotate Skeptic + Contradiction Finder + Edge-Case Hunter to front.
+Apply `--personas N` (default 6, range 3-8) by taking the first `N` personas from the resulting ordered list.
 
 ## Phase 1: Seed
 

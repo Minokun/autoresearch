@@ -29,49 +29,50 @@ classify() {
   # Compounds that should still match (debug, hotfix, rebuild) are listed by name.
 
   # Security/hardening — above build because "secure" is higher stakes than "add"
-  if printf '%s' "$g" | grep -qE '(^|[^[:alnum:]_])(secure|insecure|harden|vuln)'; then
+  if printf '%s' "$g" | grep -qE '(^|[^[:alnum:]_])(security|secure|insecure|harden|vuln)|(安全|漏洞|审计|加固|渗透|鉴权)'; then
     echo "harden"; return 0
   fi
 
   # Broken/bugfix
-  if printf '%s' "$g" | grep -qE '(^|[^[:alnum:]_])(fix|bug|broken|hotfix|bugfix)|^[[:space:]]*debug'; then
+  if printf '%s' "$g" | grep -qE '(^|[^[:alnum:]_])(fix|bug|broken|hotfix|bugfix)|^[[:space:]]*debug|(修复|报错|崩溃|异常|故障|排查|定位|修bug|修 bug)'; then
     echo "fix-broken"; return 0
   fi
 
   # debug anywhere else, with no build verb present, is still a bug hunt
   if printf '%s' "$g" | grep -qE '(^|[^[:alnum:]_])debug' \
-    && ! printf '%s' "$g" | grep -qE '(^|[^[:alnum:]_])((re)?(build|implement)|add(s|ed|ing)?([^[:alnum:]_]|$))'; then
+    && ! printf '%s' "$g" | grep -qE '(^|[^[:alnum:]_])((re)?(build|implement)|add(s|ed|ing)?([^[:alnum:]_]|$))|(实现|新增|开发|搭建|增加功能|新功能)'; then
     echo "fix-broken"; return 0
   fi
 
   # Ship/release/deploy
-  if printf '%s' "$g" | grep -qE '(^|[^[:alnum:]_])(re)?(ship|release|deploy)'; then
+  if printf '%s' "$g" | grep -qE '(^|[^[:alnum:]_])(re)?(ship|release|deploy)|(发布|上线|部署|发版|交付)'; then
     echo "ship-ready"; return 0
   fi
 
   # Product direction — requires a "what …" question so bare "next"/"build" in a
   # build-feature goal (e.g. "build the next-gen parser") doesn't mis-route here.
-  if printf '%s' "$g" | grep -qE '(^|[^[:alnum:]_])(what.*build|what.*next)'; then
+  # Checked before optimize-metric so "产品优化" routes to what-to-build.
+  if printf '%s' "$g" | grep -qE '(^|[^[:alnum:]_])(what.*build|what.*next)|(做什么|产品优化|产品改进|需求规划|路线图|竞品|用户痛点|写prd|出prd)'; then
     echo "what-to-build"; return 0
   fi
 
   # Build/implement/add — "feature" alone is insufficient; any of these words qualify
-  if printf '%s' "$g" | grep -qE '(^|[^[:alnum:]_])((re)?(build|implement)|add(s|ed|ing)?([^[:alnum:]_]|$))'; then
+  if printf '%s' "$g" | grep -qE '(^|[^[:alnum:]_])((re)?(build|implement)|add(s|ed|ing)?([^[:alnum:]_]|$))|(实现|新增|开发|搭建|增加功能|新功能)'; then
     echo "build-feature"; return 0
   fi
 
   # Metric optimization
-  if printf '%s' "$g" | grep -qE '(^|[^[:alnum:]_])(faster|smaller|reduce|optimize|coverage)'; then
+  if printf '%s' "$g" | grep -qE '(^|[^[:alnum:]_])(faster|smaller|reduce|optimize|coverage|benchmark)|(优化|提速|加速|降本|降延迟|性能|吞吐|覆盖率|算法|实验|调参|准确率|召回率|指标)'; then
     echo "optimize-metric"; return 0
   fi
 
   # Documentation
-  if printf '%s' "$g" | grep -qE '(^|[^[:alnum:]_])(document|docs)'; then
+  if printf '%s' "$g" | grep -qE '(^|[^[:alnum:]_])(document|docs)|(文档|说明|wiki|总结代码|梳理架构)'; then
     echo "document"; return 0
   fi
 
   # Design decision — "should we" / "decide" / "approach"
-  if printf '%s' "$g" | grep -qE '(^|[^[:alnum:]_])(should we|decide|approach)'; then
+  if printf '%s' "$g" | grep -qE '(^|[^[:alnum:]_])(should we|decide|approach)|(方案选型|技术选型|对比方案|架构决策|辩论|评估方案|该用哪个|怎么选)'; then
     echo "decide-design"; return 0
   fi
 
@@ -135,34 +136,54 @@ units() {
     echo "unknown"; return 2
   fi
 
-  local ft regressions delta target
-  ft=$(grep -o '"failing_tests"[[:space:]]*:[[:space:]]*[0-9.]*' "$results_file" \
-         | grep -o '[0-9.]*$')
-  regressions=$(grep -o '"open_hard_regressions"[[:space:]]*:[[:space:]]*[0-9.]*' "$results_file" \
-                  | grep -o '[0-9.]*$')
-  delta=$(grep -o '"metric_delta"[[:space:]]*:[[:space:]]*[0-9.]*' "$results_file" \
-            | grep -o '[0-9.]*$')
-  target=$(grep -o '"metric_target"[[:space:]]*:[[:space:]]*[0-9.]*' "$results_file" \
-             | grep -o '[0-9.]*$')
+  node - "$results_file" <<'NODE'
+(() => {
+  const fs = require('fs');
+  const fail = () => {
+    console.log('unknown');
+    process.exitCode = 2;
+  };
 
-  if [[ -z "$ft" || -z "$regressions" || -z "$delta" || -z "$target" ]]; then
-    echo "unknown"; return 2
-  fi
+  let data;
+  try {
+    data = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+  } catch {
+    fail();
+    return;
+  }
 
-  # Integer check: metric_target must be non-zero to avoid divide-by-zero
-  if awk -v t="$target" 'BEGIN { exit !(t + 0 == 0) }'; then
-    echo "unknown"; return 2
-  fi
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    fail();
+    return;
+  }
 
-  # awk handles floating point; strip trailing .0 for clean integer output
-  awk -v ft="$ft" -v r="$regressions" -v d="$delta" -v t="$target" '
-    BEGIN {
-      val = ft + r + (d / t)
-      # Strip unnecessary trailing zeros (e.g. 4.500 → 4.5, 0.000 → 0)
-      if (val == int(val)) printf "%d\n", val
-      else printf "%g\n", val
-    }
-  '
+  const {
+    failing_tests: ft,
+    open_hard_regressions: regressions,
+    metric_delta: delta,
+    metric_target: target,
+  } = data;
+
+  const isFiniteNum = (v) => typeof v === 'number' && Number.isFinite(v);
+  if (!isFiniteNum(ft) || ft < 0 || !isFiniteNum(regressions) || regressions < 0
+    || !isFiniteNum(delta) || !isFiniteNum(target) || target === 0) {
+    fail();
+    return;
+  }
+
+  const val = ft + regressions + (delta / target);
+  if (!Number.isFinite(val)) {
+    fail();
+    return;
+  }
+
+  if (Number.isInteger(val)) {
+    console.log(String(val));
+  } else {
+    console.log(String(Number(val.toPrecision(12))));
+  }
+})();
+NODE
 }
 
 # ---------------------------------------------------------------------------
@@ -467,14 +488,16 @@ screen-cmd() {
       if [[ "$db_name" == *[\$\{\}\*\[~]* ]]; then echo "refuse"; return 1; fi
 
       # Allowed hosts: localhost, 127.0.0.1, or a plain single-label name that starts
-      # with a letter, such as a container. Anything else is remote: IPv6, a number
-      # (2130706433 and 0x7f000001 are IPv4 addresses), and an empty host, which psql
-      # fills from PGHOST or -h.
+      # with a letter, such as a container (excluding prod/live/primary/master names).
+      # Anything else is remote: IPv6, a number (2130706433 and 0x7f000001 are IPv4
+      # addresses), and an empty host, which psql fills from PGHOST or -h.
       host_ok=0
       if [[ "$db_host" == "localhost" || "$db_host" == "127.0.0.1" ]]; then
         host_ok=1
       elif [[ "$db_host" =~ ^[A-Za-z][A-Za-z0-9_-]*$ ]]; then
-        host_ok=1
+        if ! printf '%s' "$db_host" | grep -qiE '(^|[-_])(prod|production|live|primary|master)([-_]|$)'; then
+          host_ok=1
+        fi
       fi
 
       # Non-allowlisted host: dbname must end with _test or _ci (anchored suffix, not substring)
@@ -560,6 +583,9 @@ validate-state() {
     if (!Number.isInteger(state.cycle) || state.cycle < 0) process.exit(1);
     if (!Array.isArray(state.units_remaining) || !Array.isArray(state.pipeline_log)) process.exit(1);
     if (state.pending_verify !== undefined && typeof state.pending_verify !== "boolean") process.exit(1);
+    if (state.errors_remaining !== undefined && (!Number.isSafeInteger(state.errors_remaining) || state.errors_remaining < 0)) process.exit(1);
+    if (state.untested_gaps !== undefined && (!Number.isSafeInteger(state.untested_gaps) || state.untested_gaps < 0)) process.exit(1);
+    if (state.regression_verdict !== undefined && (typeof state.regression_verdict !== "string" || state.regression_verdict.length === 0)) process.exit(1);
   ' "$state_file" 2>/dev/null; then
     echo "invalid"; return 2
   fi

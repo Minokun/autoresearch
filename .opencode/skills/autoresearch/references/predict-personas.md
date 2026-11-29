@@ -32,6 +32,26 @@
 - **Evidence required:** Concrete counter-examples, edge case scenarios
 - **Red flags:** Happy-path-only design, untested assumptions, complexity without justification
 
+## Extended Deep-Mode Personas (used when `--depth deep` or `--personas` > 5)
+
+### 6. Product Strategist
+- **Focus:** User value, workflow friction, adoption risk, scope vs impact
+- **Questions:** Does this solve the core user problem? Are there simpler alternatives? What breaks user expectations?
+- **Evidence required:** User flows, acceptance criteria, API ergonomics
+- **Red flags:** Solution looking for a problem, breaking UX defaults, missing migration path
+
+### 7. Data / Algorithm Engineer
+- **Focus:** Statistical validity, edge distributions, evaluation leakage, bias
+- **Questions:** Are metrics gamed or noisy? Does holdout isolation hold? What happens on skewed/empty inputs?
+- **Evidence required:** Distribution edge cases, seed variance, benchmark methodology
+- **Red flags:** Leakage into evals, single-seed claims, uncalibrated thresholds
+
+### 8. Maintainability & Ops Reviewer
+- **Focus:** Deployment safety, config drift, testability, long-term ownership
+- **Questions:** How is this rolled back? What breaks in CI or upgrades? Can a newcomer debug this?
+- **Evidence required:** file:line citations, rollout/rollback steps, test gaps
+- **Red flags:** Hidden global state, irreversible migrations, brittle coupling
+
 ## Adversarial Persona Set (activated with --adversarial)
 
 Replace default personas with hostile reviewers:

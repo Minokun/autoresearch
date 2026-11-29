@@ -68,22 +68,21 @@ triggers, and 15 of 25 plateau-triggered runs used up their budget before the tr
 
 The orchestrator has no fixed iteration budget, so it uses its plateau signal instead (see Orchestrator below).
 
-**Early trigger:** also run a round when 5 iterations since the last `keep` or the last round produced no `keep`. Each early round replaces
-the next scheduled one, so the total number of rounds does not grow.
+**Early trigger:** also run a round when 5 consecutive leader iterations since the last `keep` or the last completed fork-and-flush round produced no `keep`. Completing a fork-and-flush round resets that consecutive no-keep counter to `0` (even if no branch beat the incumbent), preventing immediate back-to-back re-fork loops; at most one early round may trigger between scheduled points, and each early round replaces the next scheduled one so the total number of rounds does not grow.
 
 ## One round
 
 1. **Protect the incumbent.** The incumbent is the commit with the best metric so far. Tag it
    (`git tag -f autoresearch/incumbent <sha>`). No branch may revert or overwrite it.
-2. **Fork K branches.** Default K = 4, split into random and guided branches by `Guided: R`. Use K = 2 when one Verify run takes more than about 5 minutes, or when
-   it needs a single shared resource such as one local stack or one test database. In that case run the
+2. **Fork K branches.** Default K = 4, split into random and guided branches by `Guided: R`. Use K = 2 when `N < 16`, when one Verify run takes more than about 5 minutes, or when
+   it needs a single shared resource such as one local stack or one test database. In that shared-resource case run the
    branches one after another.
-   - Each branch is a fresh-context sub-agent in its own git worktree, starting at the incumbent. In Claude
-     Code: the `Agent` tool with `isolation: "worktree"`, one call per branch, all in one message when they can
-     run in parallel. On other platforms: whatever starts a sub-agent with an empty conversation, on its own
-     checkout.
+   - Each branch is a fresh-context sub-agent in its own isolated checkout/worktree, starting at the incumbent:
+     - **Claude Code**: the `Agent` tool with `isolation: "worktree"`, one call per branch, all in one message when they can run in parallel.
+     - **Antigravity**: `invoke_subagent` with `Workspace: "share"` (or `"branch"`) for parallel isolated branches, or `run_workflow` for larger sweeps.
+     - **Other platforms**: whatever starts a sub-agent with an empty conversation on its own checkout.
    - Branch budget: `max(2, round(0.06 × N))` iterations, where N is the loop's total iterations. Unbounded
-     loops use 2.
+     loops use 2. For small bounded runs (`N < 16`), keep `K = 2` and `branch_budget = 2` (and never let `K × branch_budget` exceed `max(4, floor(0.35 × N))`).
 3. **Ask the Advisor** (skip when there are no guided branches). One stateless call returns one experiment per
    guided branch. See Advisor below.
 4. **Flush: what a branch is told.**
@@ -106,7 +105,7 @@ the next scheduled one, so the total number of rounds does not grow.
    - If no branch beat the incumbent, the loop branch stays at the incumbent, and the winner's context still
      becomes the leader.
 7. **Hand over leadership.** The winning branch's agent continues as the leader until the next round. In Claude
-   Code, resume it with `SendMessage` so its context carries on. If the platform can't resume it, the main agent
+   Code, resume it with `SendMessage` so its context carries on; in Antigravity, resume it with `send_message`. If the platform can't resume it, the main agent
    continues, but only after re-reading the TSV and `git log`, and it treats its own earlier hypotheses as
    stale.
 8. **Log.**

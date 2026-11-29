@@ -10,7 +10,7 @@ EXECUTE IMMEDIATELY.
 ## Parse Arguments
 
 Extract from $ARGUMENTS:
-- `Goal:` — product area to improve (or full $ARGUMENTS if no keyword)
+- `Goal:` — product area to improve (or remaining text after stripping known flags below; if nothing remains after stripping flags, treat Goal as missing)
 - `--icp` or `ICP:` — ideal customer profile description
 - `--discover` — force inline codebase scan even when context exists
 - `--no-discover` — skip auto-discover, warn instead
@@ -19,6 +19,8 @@ Extract from $ARGUMENTS:
 - `--features` — comma-separated feature names to pre-select for PRD generation
 - `Iterations:` or `--iterations` — default 15. "unlimited" for unbounded.
 - `--evals`, `--evals-interval N`
+
+If the request is in Chinese or targets a Chinese product workflow, load `references/product-optimization-zh.md` for Wiki/codebase grounding, Chinese output rules, RICE matrix, hypothesis cards, and Chinese PRD templates.
 
 If upstream `handoff.json` exists in CWD → read it. Map source findings to default seed categories:
 - probe → ICP challenges, UX & experience
@@ -49,8 +51,9 @@ Resolve product context (priority chain):
 ## Phase 2: Research Loop
 
 Create output directory: `autoresearch/improve-{YYMMDD}-{HHMM}/`
-TSV header: `# metric_direction: higher_is_better`
-Columns: `iteration|timestamp|category|research_question|status|source|insight_problem|insight_mechanism|confidence|classification`
+Write `improve-results.tsv` with header:
+`# metric_direction: higher_is_better`
+`iteration\ttimestamp\tcategory\tresearch_question\tstatus\tsource\tinsight_problem\tinsight_mechanism\tconfidence\tclassification`
 
 **5 research categories:**
 1. ICP challenges — pain points, jobs-to-be-done, unmet needs

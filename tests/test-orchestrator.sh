@@ -1162,5 +1162,43 @@ done
 rm -rf "$INSTALL_ROOT"
 
 # ============================================================================
+printf '\n--- custom fork fixes: classify, units, DB allowlist, validate-state ---\n'
+# ============================================================================
+
+run_classify "security audit"
+assert_eq "harden" "$C_OUT" "classify: security audit → harden"
+run_classify "audit security"
+assert_eq "harden" "$C_OUT" "classify: audit security → harden"
+run_classify "安全审计"
+assert_eq "harden" "$C_OUT" "classify: 中文安全审计 → harden"
+run_classify "优化性能"
+assert_eq "optimize-metric" "$C_OUT" "classify: 中文优化性能 → optimize-metric"
+run_classify "算法调研实验"
+assert_eq "optimize-metric" "$C_OUT" "classify: 中文算法调研实验 → optimize-metric"
+run_classify "产品优化"
+assert_eq "what-to-build" "$C_OUT" "classify: 中文产品优化 → what-to-build"
+run_classify "方案选型"
+assert_eq "decide-design" "$C_OUT" "classify: 中文方案选型 → decide-design"
+
+run_screen "psql postgres://prod-db/app"
+assert_eq "refuse" "$SC_OUT" "screen-cmd: single-label prod-db host → refuse"
+run_screen "psql postgres://db/app"
+assert_eq "ok" "$SC_OUT" "screen-cmd: non-prod single-label container host → ok"
+
+_tmp_units=$(mktemp /tmp/orch-units-XXXXXX.json)
+printf '{"nested":{"failing_tests":99},"failing_tests":1,"open_hard_regressions":0,"metric_delta":1e-1,"metric_target":2e-1}\n' > "$_tmp_units"
+U_OUT=$(bash "$ORCH" units "$_tmp_units" 2>/dev/null); U_CODE=$?
+rm -f "$_tmp_units"
+assert_eq "1.5" "$U_OUT" "units: scientific notation & ignores nested keys → 1.5"
+assert_eq 0 "$U_CODE" "units: scientific notation → exit 0"
+
+_tmp_bad_state=$(mktemp /tmp/orch-bad-state-XXXXXX.json)
+printf '{"goal":"x","archetype":"explore","predicate":"true","terminal_choice":"stop","units_remaining":[1],"cycle":1,"pipeline_log":[],"errors_remaining":"bad"}\n' > "$_tmp_bad_state"
+VS_OUT=$(bash "$ORCH" validate-state "$_tmp_bad_state" 2>/dev/null); VS_CODE=$?
+rm -f "$_tmp_bad_state"
+assert_eq "invalid" "$VS_OUT" "validate-state: bad errors_remaining type → invalid"
+assert_eq 2 "$VS_CODE" "validate-state: bad errors_remaining type → exit 2"
+
+# ============================================================================
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

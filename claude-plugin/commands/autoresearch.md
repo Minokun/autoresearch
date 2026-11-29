@@ -42,24 +42,30 @@ before establishing the baseline. Apply its exploration/confirmation split: a
 metric-improving `keep` is an exploratory incumbent, not proof that behavior is
 preserved.
 
+If Goal or Metric targets algorithms, ML models, ranking, retrieval, prompts,
+or stochastic/noisy benchmarks, also read `references/algorithm-experiment-protocol.md`
+before establishing the baseline (multi-seed reproducibility, holdout isolation,
+and equal-budget fairness).
+
 ## Precondition Checks
 
 1. Verify git repo exists (`git rev-parse --git-dir`)
 2. Check clean working tree (`git status --porcelain`) — warn if dirty
 3. Check for stale lock files, detached HEAD
-4. If Guard set → run Guard to establish guard baseline
-5. Fail fast on any critical issue. Warn on non-critical.
+4. Screen `Verify` and `Guard` (if set) via `scripts/orchestrate.sh screen-cmd` before running either
+5. If Guard set → run Guard to establish guard baseline
+6. Fail fast on any critical issue. Warn on non-critical.
 
 ## Verify Safety Screen
 
-Before first dry-run, screen Verify command for: rm -rf, fork bombs, curl|sh, embedded credentials, outbound writes. Block dangerous commands.
+Before first dry-run, screen **both `Verify` and `Guard`** commands (via `scripts/orchestrate.sh screen-cmd` and inspection) for: rm -rf, fork bombs, curl|sh, embedded credentials, unsafe DB URLs, or outbound writes. Refuse dangerous commands in either field.
 
 ## Establish Baseline (Iteration 0)
 
-1. Run Verify command → extract numeric metric
-2. Record as iteration 0 in TSV: `0\t{timestamp}\t{commit}\t{metric}\t0.0\t{guard}\t-\tbaseline\tinitial state`
-3. Create output directory: `autoresearch/loop-{YYMMDD}-{HHMM}/`
-4. Write TSV header: `# metric_direction: {direction}\niteration\ttimestamp\tcommit\tmetric\tdelta\tguard\tguard-metric\tstatus\tdescription`
+1. Create output directory: `autoresearch/loop-{YYMMDD}-{HHMM}/`
+2. Write TSV header: `# metric_direction: {direction}\niteration\ttimestamp\tcommit\tmetric\tdelta\tguard\tguard-metric\tstatus\tdescription`
+3. Run Verify command → extract numeric metric
+4. Record as iteration 0 in TSV: `0\t{timestamp}\t{commit}\t{metric}\t0.0\t{guard}\t-\tbaseline\tinitial state`
 
 ## Iteration Loop
 

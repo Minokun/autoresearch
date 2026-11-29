@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# Transform Claude Code canonical source → OpenCode / Codex / Muse platform formats.
+# Transform Claude Code canonical source → OpenCode / Codex / pi / Muse / Antigravity platform formats.
 # Run after any change to .claude/ source files.
 #
 # Usage:
-#   ./scripts/transform.sh              # transform to all platforms
-#   ./scripts/transform.sh --opencode   # OpenCode only
-#   ./scripts/transform.sh --codex      # Codex only
-#   ./scripts/transform.sh --muse       # Muse only
+#   ./scripts/transform.sh                # transform to all platforms
+#   ./scripts/transform.sh --opencode     # OpenCode only
+#   ./scripts/transform.sh --codex        # Codex only
+#   ./scripts/transform.sh --pi           # pi only
+#   ./scripts/transform.sh --muse         # Muse only
+#   ./scripts/transform.sh --antigravity  # Antigravity only
 
 set -euo pipefail
 
@@ -21,15 +23,17 @@ DO_CODEX=1
 DO_CLAUDE=1
 DO_PI=1
 DO_MUSE=1
+DO_ANTIGRAVITY=1
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --opencode) DO_OPENCODE=1; DO_CODEX=0; DO_CLAUDE=0; DO_PI=0; DO_MUSE=0 ;;
-    --codex)    DO_OPENCODE=0; DO_CODEX=1; DO_CLAUDE=0; DO_PI=0; DO_MUSE=0 ;;
-    --pi)       DO_OPENCODE=0; DO_CODEX=0; DO_CLAUDE=0; DO_PI=1; DO_MUSE=0 ;;
-    --muse)     DO_OPENCODE=0; DO_CODEX=0; DO_CLAUDE=0; DO_PI=0; DO_MUSE=1 ;;
-    -h|--help)  printf 'Usage: %s [--opencode|--codex|--pi|--muse]\n' "$0"; exit 0 ;;
-    *)          printf 'Unknown flag: %s\n' "$1" >&2; exit 1 ;;
+    --opencode)    DO_OPENCODE=1; DO_CODEX=0; DO_CLAUDE=0; DO_PI=0; DO_MUSE=0; DO_ANTIGRAVITY=0 ;;
+    --codex)       DO_OPENCODE=0; DO_CODEX=1; DO_CLAUDE=0; DO_PI=0; DO_MUSE=0; DO_ANTIGRAVITY=0 ;;
+    --pi)          DO_OPENCODE=0; DO_CODEX=0; DO_CLAUDE=0; DO_PI=1; DO_MUSE=0; DO_ANTIGRAVITY=0 ;;
+    --muse)        DO_OPENCODE=0; DO_CODEX=0; DO_CLAUDE=0; DO_PI=0; DO_MUSE=1; DO_ANTIGRAVITY=0 ;;
+    --antigravity) DO_OPENCODE=0; DO_CODEX=0; DO_CLAUDE=0; DO_PI=0; DO_MUSE=0; DO_ANTIGRAVITY=1 ;;
+    -h|--help)     printf 'Usage: %s [--opencode|--codex|--pi|--muse|--antigravity]\n' "$0"; exit 0 ;;
+    *)             printf 'Unknown flag: %s\n' "$1" >&2; exit 1 ;;
   esac
   shift
 done
@@ -58,6 +62,9 @@ sync_runtime_helpers() {
   fi
   if [[ $DO_MUSE -eq 1 ]]; then
     destinations+=("$REPO_ROOT/.muse/skills/autoresearch")
+  fi
+  if [[ $DO_ANTIGRAVITY -eq 1 ]]; then
+    destinations+=("$REPO_ROOT/antigravity-plugin/skills/autoresearch")
   fi
 
   for dst in "${destinations[@]}"; do
@@ -397,6 +404,64 @@ transform_pi() {
   printf 'pi: transformed %s → %s\n' ".claude/" "pi-extension/"
 }
 
+# --- Antigravity Transform ---
+# Differences from canonical .claude/: colon → space in invocations,
+# /autoresearch:X → autoresearch X, AskUserQuestion → ask_question,
+# subcommands merged into antigravity-plugin/skills/autoresearch/.
+# Preserves antigravity-plugin/plugin.json, hooks.json, and hooks/.
+
+transform_antigravity() {
+  local dst_skills="$REPO_ROOT/antigravity-plugin/skills/autoresearch"
+
+  rm -rf "$dst_skills"
+  mkdir -p "$dst_skills/references"
+
+  adapt_antigravity() {
+    sed \
+      -e 's|\.\./\.\./commands/autoresearch/<name>\.md|<name>.md|g' \
+      -e 's|\.\./\.\./commands/autoresearch\.md|autoresearch.md|g' \
+      -e 's|\.claude/skills/autoresearch/|@@AGY_SKILL@@/|g' \
+      -e 's|\.claude/commands/autoresearch/|@@AGY_SKILL@@/|g' \
+      -e 's|\.claude/commands/|@@AGY_SKILL@@/|g' \
+      -e 's/`AskUserQuestion`/`ask_question`/g' \
+      -e 's/AskUserQuestion/ask_question/g' \
+      -e 's|/autoresearch:plan|autoresearch plan|g' \
+      -e 's|/autoresearch:debug|autoresearch debug|g' \
+      -e 's|/autoresearch:fix|autoresearch fix|g' \
+      -e 's|/autoresearch:security|autoresearch security|g' \
+      -e 's|/autoresearch:ship|autoresearch ship|g' \
+      -e 's|/autoresearch:scenario|autoresearch scenario|g' \
+      -e 's|/autoresearch:predict|autoresearch predict|g' \
+      -e 's|/autoresearch:learn|autoresearch learn|g' \
+      -e 's|/autoresearch:reason|autoresearch reason|g' \
+      -e 's|/autoresearch:probe|autoresearch probe|g' \
+      -e 's|/autoresearch:evals|autoresearch evals|g' \
+      -e 's|/autoresearch:improve|autoresearch improve|g' \
+      -e 's|/autoresearch:regression|autoresearch regression|g' \
+      -e 's|/autoresearch|autoresearch|g' \
+      -e 's|@@AGY_SKILL@@|skills/autoresearch|g' \
+      "$1"
+  }
+
+  # SKILL.md + references
+  adapt_antigravity "$CLAUDE_SKILLS/SKILL.md" > "$dst_skills/SKILL.md"
+  for ref in "$CLAUDE_SKILLS"/references/*.md; do
+    [[ -f "$ref" ]] || continue
+    adapt_antigravity "$ref" > "$dst_skills/references/$(basename "$ref")"
+  done
+
+  # Core command + subcommands merged into skill folder
+  adapt_antigravity "$CLAUDE_COMMANDS/autoresearch.md" > "$dst_skills/autoresearch.md"
+  for cmd in "$CLAUDE_COMMANDS"/autoresearch/*.md; do
+    [[ -f "$cmd" ]] || continue
+    local cbase
+    cbase="$(basename "$cmd")"
+    adapt_antigravity "$cmd" > "$dst_skills/$cbase"
+  done
+
+  printf 'Antigravity: transformed %s → %s\n' ".claude/" "antigravity-plugin/skills/autoresearch/"
+}
+
 # --- Main ---
 
 if [[ $DO_CLAUDE -eq 1 ]]; then transform_claude; fi
@@ -404,6 +469,7 @@ if [[ $DO_OPENCODE -eq 1 ]]; then transform_opencode; fi
 if [[ $DO_CODEX -eq 1 ]]; then transform_codex; fi
 if [[ $DO_PI -eq 1 ]]; then transform_pi; fi
 if [[ $DO_MUSE -eq 1 ]]; then transform_muse; fi
+if [[ $DO_ANTIGRAVITY -eq 1 ]]; then transform_antigravity; fi
 sync_runtime_helpers
 if [[ $DO_CLAUDE -eq 1 ]]; then transform_hooks; fi
 

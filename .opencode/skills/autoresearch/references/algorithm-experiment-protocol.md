@@ -1,0 +1,34 @@
+# Algorithm & Research Experiment Protocol
+
+Load this reference when iterating on algorithms, ML models, ranking/retrieval pipelines, prompt engineering, heuristics, or stochastic benchmarks.
+
+## 1. Split Isolation & Anti-Leakage
+
+- **Three-way split**: separate **train** (if applicable), **dev/search** (used in the per-iteration `Verify:` loop), and **holdout** (touched only during confirmation or the orchestrator's independent `verify` hop).
+- Never tune thresholds, weights, or prompts directly on holdout samples, and never allow the optimization loop to edit holdout datasets or evaluation harnesses (`eval-guard` protects these paths during active runs).
+- Reject any candidate that achieves gains by skipping hard samples, relaxing tolerance, caching test inputs, or hardcoding dataset-specific patterns.
+
+## 2. Multi-Seed Reproducibility
+
+Single-seed gains on noisy or stochastic tasks are frequently false positives.
+
+- **Fast search + multi-seed confirm**:
+  - During exploratory iterations, use a fixed deterministic seed (e.g. `seed=42`) so diffs are comparable.
+  - Before accepting a major gain (or at confirmation checkpoints), evaluate across `>= 3` fixed seeds (e.g. `42, 123, 2026`) and record `mean ± std` and worst-seed score.
+- **Significance rule**: if `|mean_delta| < 1.5 × std`, treat the gain as inconclusive (run more seeds or mark `discard`/exploratory rather than claiming improvement).
+
+## 3. Equal-Budget Fairness
+
+When comparing algorithm variants, ensure improvements do not come from silently spending more compute:
+- Record wall-clock runtime, token usage, API calls, or memory alongside the primary metric (`guard-metric` or TSV description).
+- State the compute budget cap upfront (e.g. max iterations, max tokens, timeout per sample) and verify candidates stay within budget.
+
+## 4. Structured Experiment Ledger
+
+For each iteration in the TSV description (or companion `experiments.md`), capture:
+`[Hypothesis] <what & why> | [Knob] <exact param/code change> | [Cost] <latency/mem/tokens> | [Failure/Note] <error modes observed>`
+
+## 5. Parallel Exploration in Antigravity
+
+- **Fork-and-Flush rounds**: launch `K` fresh-context subagents via `invoke_subagent` with `Workspace: "share"` (or `"branch"`) from the incumbent SHA; resume the winner via `send_message`.
+- **Hyperparameter / Ablation sweeps**: for grid/multi-seed fan-outs across independent configs, use `run_workflow` (`parallel(...)`) to evaluate variants concurrently and rank against the baseline before committing the winner.

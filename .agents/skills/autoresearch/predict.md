@@ -45,8 +45,9 @@ Scan all in-scope files. Build structured knowledge:
 
 Load `references/predict-personas.md` for persona definitions.
 
-**Default set (5):** Architect, Security Analyst, Performance Engineer, Reliability Engineer, Devil's Advocate.
-**Adversarial set (--adversarial):** Breaker, Cheater, Scaler, Newbie, Malicious Insider.
+**Default set (5):** Architect, Security Analyst, Performance Engineer, Reliability Engineer, Devil's Advocate (extended to 8 via Extended Deep-Mode Personas when `--depth deep` or `--personas > 5`).
+**Adversarial set (--adversarial):** Breaker, Cheater, Scaler, Newbie, Malicious Insider (supplemented from Extended Deep-Mode Personas if `--personas > 5`).
+**Count slicing:** Take the first `N` personas from the active set (`N` from `--personas N`, or depth preset: shallow=3, standard=5, deep=8).
 
 Each persona receives: task description + codebase knowledge + their specific evaluation criteria.
 Personas are isolated — no shared context between them.

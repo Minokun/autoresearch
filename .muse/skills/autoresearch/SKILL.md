@@ -14,15 +14,15 @@ version: 2.3.01
 
 ## Dispatch (bare `autoresearch`)
 
-Parse the invocation in this order:
+Parse the invocation in this order (first match wins):
 
 | Condition | Mode |
 |---|---|
+| `--classic` flag | Force Classic regardless of goal text |
+| `--auto` flag | Force Orchestrator regardless of goal text |
 | `Metric:` or `Verify:` present | **Classic** — existing metric loop, unchanged |
 | Free-form natural-language goal, no metric/verify | **Orchestrator** — see Orchestrator section |
 | Nothing | **Setup wizard** — interactive config builder |
-| `--classic` flag | Force Classic regardless of goal text |
-| `--auto` flag | Force Orchestrator regardless of goal text |
 
 Print a banner on every invocation: `[autoresearch] mode: classic | orchestrator | wizard`.
 
@@ -89,6 +89,14 @@ size, power, energy, bandwidth, or compute-cost goals, read
 `references/behavior-preserving-optimization.md`. The working metric ranks
 candidates; independent behavior evidence decides whether a candidate survives.
 
+For algorithm research, ML/ranking/retrieval/prompt tuning, or stochastic
+benchmarks, read `references/algorithm-experiment-protocol.md` (multi-seed
+variance checks, train/dev/holdout isolation, equal-budget fairness).
+
+For Chinese product optimization, discovery, or PRD workflows, read
+`references/product-optimization-zh.md` (Wiki/codebase grounding, Chinese output
+rules, RICE matrix, hypothesis cards, and PRD templates).
+
 **Two modes based on archetype:**
 - **Orchestration loop** — predicate-bearing archetypes (ship-ready, optimize-metric, fix-broken, harden, build-feature, explore). Goal has a mechanical Success predicate; the loop runs until that predicate is met.
 - **Single-pass dispatch** — subjective/terminal archetypes (document, what-to-build, decide-design). Routes once to the fitting subcommand (learn / improve / reason), lets it self-terminate, then reports. No loop, no Plateau, no ship gate.
@@ -107,7 +115,7 @@ Backed by `scripts/orchestrate.sh` (deterministic seam — all routing logic liv
    c. Run subcommand via Subcommand routing (its own bounded inner loop).
    d. Record per-hop outcome ∈ {progressed, no-op, failed, blocked}.
    e. Fold hop's `handoff.json` into `orchestrator-state.json`.
-   f. `scripts/orchestrate.sh units` → recompute **Units remaining** and append the number or `unknown` to the state's `units_remaining` array.
+   f. `scripts/orchestrate.sh units <results.json>` → recompute **Units remaining** and append the number or `unknown` to the state's `units_remaining` array.
 6. **Stop conditions** (checked after each hop):
    - Predicate met and `pending_verify` unset or false → enter the ship gate for a shipping pipeline or report `CONVERGED` for any other pipeline. While independent verification is pending, continue routing through `next-hop`.
    - Cycles > ceiling (default 50, override `--max-cycles N`) → stop + report `CEILING`. Checked first: a reached ceiling is never extended by fork rounds.
@@ -116,7 +124,7 @@ Backed by `scripts/orchestrate.sh` (deterministic seam — all routing logic liv
 
 ### Orchestrator State
 
-`orchestrator-state.json` — orchestrator-owned, additive. Tracks: goal, archetype, predicate, terminal-choice, `units_remaining` history, cycle count, per-hop pipeline log with outcomes, current incumbent, `fork_rounds_since_progress` (reset to 0 whenever units improve). Each hop's `handoff.json` is unchanged (single-hop bridge); the orchestrator reads it and folds it in. Two clearly-owned state objects, no overlap.
+`orchestrator-state.json` — orchestrator-owned, additive. Tracks: goal, archetype, predicate, terminal_choice, `units_remaining` history, cycle count, per-hop pipeline log with outcomes, current incumbent, `fork_rounds_since_progress` (reset to 0 whenever units improve), plus routing fields required by `next-hop`: `errors_remaining` (non-negative int), `regression_verdict` (non-empty string), `untested_gaps` (non-negative int), and `pending_verify` (boolean). Each hop's `handoff.json` is unchanged (single-hop bridge); the orchestrator reads it and folds it in. Two clearly-owned state objects, no overlap.
 
 ### Orchestrator Safety Invariants
 

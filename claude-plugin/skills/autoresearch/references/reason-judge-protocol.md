@@ -42,7 +42,7 @@ Each judge MUST:
 3. Select a winner with one-paragraph justification
 4. Label randomization prevents position bias
 
-Verdict: majority vote. Tie → synthesized candidate (Label-Z) wins.
+Verdict: majority vote. Tie → whichever randomized label maps to the synthesized candidate (`Candidate-AB`) wins (de-anonymize label mapping before applying the tie-break).
 
 ## Convergence Detection
 
