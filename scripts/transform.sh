@@ -70,7 +70,7 @@ sync_runtime_helpers() {
   for dst in "${destinations[@]}"; do
     rm -rf "$dst/scripts"
     mkdir -p "$dst/scripts"
-    for helper in orchestrate.sh score-regression.sh eval-tsv.mjs blind-judge.mjs; do
+    for helper in orchestrate.sh score-regression.sh eval-tsv.mjs blind-judge.mjs fork-select.mjs learnings.mjs; do
       cp "$REPO_ROOT/scripts/$helper" "$dst/scripts/$helper"
       chmod +x "$dst/scripts/$helper"
     done
@@ -460,6 +460,16 @@ transform_antigravity() {
     cbase="$(basename "$cmd")"
     adapt_antigravity "$cmd" > "$dst_skills/$cbase"
   done
+
+  # Antigravity run_workflow templates
+  local wf_src="$REPO_ROOT/scripts/antigravity-workflows"
+  if [[ -d "$wf_src" ]]; then
+    mkdir -p "$dst_skills/workflows"
+    for wf in "$wf_src"/*.py; do
+      [[ -f "$wf" ]] || continue
+      cp "$wf" "$dst_skills/workflows/$(basename "$wf")"
+    done
+  fi
 
   printf 'Antigravity: transformed %s → %s\n' ".claude/" "antigravity-plugin/skills/autoresearch/"
 }

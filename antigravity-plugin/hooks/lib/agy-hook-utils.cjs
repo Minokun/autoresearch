@@ -99,11 +99,12 @@ function findActiveRun(cwd, ttlMs) {
 function readTsvTail(filePath, n) {
   try {
     const content = fs.readFileSync(filePath, 'utf8');
-    const lines = content.split(/\r?\n/).filter((l) => l.trim());
-    const headerLines = lines.filter((l) => l.startsWith('#') || l.startsWith('iteration\t') || l.startsWith('round\t'));
-    const dataLines = lines.filter((l) => !l.startsWith('#') && !l.startsWith('iteration\t') && !l.startsWith('round\t'));
-    const header = headerLines.length > 0 ? headerLines[headerLines.length - 1] : '';
-    return { header, rows: dataLines.slice(-n), total: dataLines.length };
+    const lines = content.split(/\r?\n/).filter((l) => l.trim() && !l.startsWith('#'));
+    if (lines.length === 0) return { headers: [], header: '', rows: [], total: 0 };
+    const header = lines[0];
+    const headers = header.split('\t').map((h) => h.trim());
+    const dataLines = lines.slice(1);
+    return { headers, header, rows: dataLines.slice(-n), total: dataLines.length };
   } catch {
     return null;
   }

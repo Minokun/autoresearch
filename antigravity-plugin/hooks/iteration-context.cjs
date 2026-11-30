@@ -45,11 +45,30 @@ try {
     const tail = readTsvTail(active.tsvFile, 1);
     if (tail && tail.rows.length > 0) {
       const cols = tail.rows[tail.rows.length - 1].split('\t');
-      const iter = cols[0] || '?';
-      const metric = cols[3] || '';
-      const status = cols[7] || cols[4] || '';
-      const summary = metric ? `last_iter=${iter} metric=${metric} status=${status}` : `last_iter=${iter} status=${status}`;
-      parts.push(summary.trim());
+      const idxMap = new Map();
+      (tail.headers || []).forEach((h, idx) => idxMap.set(h.toLowerCase(), idx));
+
+      const pickCol = (names) => {
+        for (const name of names) {
+          if (idxMap.has(name)) {
+            const val = cols[idxMap.get(name)];
+            if (val !== undefined && val.trim() !== '') return val.trim();
+          }
+        }
+        return '';
+      };
+
+      const iter = pickCol(['iteration', 'round']) || (cols[0] ? cols[0].trim() : '?');
+      const metricRaw = pickCol(['metric', 'metric_value', 'error_count']);
+      const metric = metricRaw && metricRaw !== '-' ? metricRaw : '';
+      const status = pickCol(['status', 'judge_verdict', 'validation_status']);
+      const category = !metric ? pickCol(['category']) : '';
+
+      const segs = [`last_iter=${iter}`];
+      if (metric) segs.push(`metric=${metric}`);
+      if (status) segs.push(`status=${status}`);
+      if (category) segs.push(`category=${category.slice(0, 32)}`);
+      parts.push(segs.join(' '));
     }
   }
 

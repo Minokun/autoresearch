@@ -79,10 +79,9 @@ The orchestrator has no fixed iteration budget, so it uses its plateau signal in
    branches one after another.
    - Each branch is a fresh-context sub-agent in its own isolated checkout/worktree, starting at the incumbent:
      - **Claude Code**: the `Agent` tool with `isolation: "worktree"`, one call per branch, all in one message when they can run in parallel.
-     - **Antigravity**: `invoke_subagent` with `Workspace: "share"` (or `"branch"`) for parallel isolated branches, or `run_workflow` for larger sweeps.
+     - **Antigravity**: prefer `run_workflow(ScriptPath="<skill_dir>/workflows/fork-and-flush.py", Args=...)` (uses `parallel()` with `workspace="share"` or `"branch"`, automatically falling back to `pipeline()` when `shared_resource=true`), or `invoke_subagent` with `Workspace: "share"` / `"branch"`.
      - **Other platforms**: whatever starts a sub-agent with an empty conversation on its own checkout.
-   - Branch budget: `max(2, round(0.06 × N))` iterations, where N is the loop's total iterations. Unbounded
-     loops use 2. For small bounded runs (`N < 16`), keep `K = 2` and `branch_budget = 2` (and never let `K × branch_budget` exceed `max(4, floor(0.35 × N))`).
+   - Branch budget & split: use `node scripts/fork-select.mjs plan-branches --iterations <N> [--forks K] [--guided R] [--shared-resource]` to compute deterministic K, branch budget (`max(2, round(0.06 × N))`, capped to `K = 2, budget = 2` and `<= max(4, floor(0.35 × N))` for `N < 16`), and `random`/`guided` assignments.
 3. **Ask the Advisor** (skip when there are no guided branches). One stateless call returns one experiment per
    guided branch. See Advisor below.
 4. **Flush: what a branch is told.**
@@ -98,8 +97,7 @@ The orchestrator has no fixed iteration budget, so it uses its plateau signal in
      paper, explicit experiment assignments helped.
 5. **Each branch runs the core loop** (Phases 1–7) on its own branch, and returns its best metric and its kept
    commits.
-6. **Select.** The branch with the best metric wins. On a tie with the incumbent, the branch still wins,
-   because its context is fresh.
+6. **Select.** Use `node scripts/fork-select.mjs select <results.json> --incumbent <metric> --direction <dir>` (or the `fork-and-flush.py` workflow output): the branch with the best metric wins. On a tie with the incumbent, the branch still wins, because its context is fresh.
    - Bring the winner's kept commits onto the loop branch (fast-forward or cherry-pick). Discard the other
      branches and remove their worktrees.
    - If no branch beat the incumbent, the loop branch stays at the incumbent, and the winner's context still

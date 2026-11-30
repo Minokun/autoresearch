@@ -123,6 +123,7 @@ If bounded: current_iteration >= max_iterations → exit loop, print summary.
 ## Summary (after loop ends)
 
 Print: total iterations, kept/discarded counts, starting metric → best metric reached in any lineage, improvement %, top 3 most effective changes, fork rounds run and which ones moved the incumbent, and fork wins by kind (random vs guided).
+Follow `references/knowledge-loop.md` to recall prior `autoresearch/LEARNINGS.md` before Phase 1 and distill up to 3 `[VALIDATED]`/`[DEAD_END]` lessons (with user confirmation unless `--persist-memory`) after the loop ends.
 
 ## Eval Checkpoint (--evals flag)
 

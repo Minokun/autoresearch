@@ -16,6 +16,13 @@ Extract from $ARGUMENTS:
 
 Remaining text = goal description.
 
+## Upstream Handoff Ingestion (when chained from `improve` or given `handoff.json`)
+
+If invoked with an upstream `improve` `handoff.json` (or `--from-improve`):
+1. Read `findings[]` and locate selected `experiment_seed` entries (if multiple, ask user which seed to plan via AskUserQuestion).
+2. If `experiment_seed.measurable == false` → do NOT fabricate a proxy metric; advise routing via `experiment_seed.recommended_route` (e.g. `probe` → `build-feature` TDD ladder) and exit cleanly unless user overrides.
+3. If `experiment_seed.measurable == true` → pre-fill `Goal`, `Scope`, `Metric`, `Direction`, and `Guard` from `experiment_seed`, skip redundant `Setup` questions, and jump directly to `Verify` derivation + `screen-cmd` + dry-run.
+
 ## Setup (if Goal missing)
 
 AskUserQuestion (single batch):

@@ -7,7 +7,7 @@
 按以下顺序构建产品与业务上下文，避免脱离实际拍脑袋：
 1. 最近一次架构梳理：`autoresearch/learn-*/summary.md`
 2. 项目文档与配置：`README.md`、`docs/`、`package.json` / `pyproject.toml`
-3. 知识库与记忆（若当前环境已启用对应 MCP 工具）：优先调用 `wiki_search` / `memory_search` 检索过往设计决策、用户反馈与业务约束
+3. 知识库与记忆（若当前环境已启用对应 MCP 工具）：优先调用 `node <skill_dir>/scripts/learnings.mjs query autoresearch/LEARNINGS.md --query "<goal>" --limit 5` 与 `wiki_search` / `memory_search` 检索过往设计决策、用户反馈与业务约束（收尾回写规范见 `references/knowledge-loop.md`）
 4. 代码库快速扫描：路由、核心模型、前端页面与埋点/指标定义
 
 ## 2. 双语输出规范（兼容脚本解析）

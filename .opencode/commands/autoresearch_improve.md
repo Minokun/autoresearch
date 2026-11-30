@@ -1,7 +1,7 @@
 ---
 name: autoresearch_improve
 description: "Research ICP challenges, discover improvements, generate PRDs"
-argument-hint: "[Goal: <text>] [--icp <text>] [--discover] [--no-discover] [--seeds <categories>] [--depth shallow|standard|deep] [Iterations: N] [--evals]"
+argument-hint: "[Goal: <text>] [--icp <text>] [--discover] [--no-discover] [--seeds <categories>] [--depth shallow|standard|deep] [Iterations: N] [--evals] [--chain <targets>|--plan]"
 disable-model-invocation: true
 ---
 
@@ -19,6 +19,7 @@ Extract from $ARGUMENTS:
 - `--features` — comma-separated feature names to pre-select for PRD generation
 - `Iterations:` or `--iterations` — default 15. "unlimited" for unbounded.
 - `--evals`, `--evals-interval N`
+- `--chain <targets>` / `--plan` — optional downstream chain target (e.g., `--chain plan` or `--plan` to pass selected `experiment_seed` configs directly into `plan`)
 
 If the request is in Chinese or targets a Chinese product workflow, load `references/product-optimization-zh.md` for Wiki/codebase grounding, Chinese output rules, RICE matrix, hypothesis cards, and Chinese PRD templates.
 
@@ -103,6 +104,9 @@ Per selected feature, write `prd-{feature-slug}.md`:
 - Success metrics
 - `DECISION NEEDED` markers for unresolvable tradeoffs
 - `Open Questions` section
+- `## Verification Bridge`:
+  - If the feature has a real measurable objective: emit a ready-to-run `autoresearch` seed block (`Goal`, `Scope`, `Metric`, `Direction`, `Guard`, candidate `Verify` idea).
+  - If the feature is purely subjective/UI-only with no honest mechanical metric: set `measurable: false` and `recommended_route: probe -> build-feature` (never fabricate a fake `Verify:` command).
 
 Write `research-findings.md` — all insights with citations + confidence.
 Write `summary.md` — overview, research stats, category coverage, saturation status.
@@ -117,5 +121,5 @@ If --evals: write `evals-summary.md` to output directory with full analysis.
 
 ## Handoff
 
-Write `handoff.json`: version "2.1.0", source "improve", timestamp, status (COMPLETE|SATURATED|USER_INTERRUPT|BOUNDED|ERROR), results_tsv path, findings = improvements with tier + confidence + prd_path, config{goal, icp, depth, categories_explored, insights_total, prds_generated}.
-Improve is a terminal emitter — no downstream chain invocation.
+Write `handoff.json`: version "2.1.0", source "improve", timestamp, status (COMPLETE|SATURATED|USER_INTERRUPT|BOUNDED|ERROR), results_tsv path, findings = improvements with `tier`, `confidence`, `prd_path`, and `experiment_seed: { measurable, goal, scope, metric, direction, guard_metric, recommended_route }`, config{goal, icp, depth, categories_explored, insights_total, prds_generated}.
+If `--chain <targets>` (or `--plan`) is set → invoke the next target via the `autoresearch` skill's Subcommand routing, passing this `handoff.json` path. Otherwise finish cleanly without automatic downstream invocation.

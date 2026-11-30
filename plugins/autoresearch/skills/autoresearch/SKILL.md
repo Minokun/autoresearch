@@ -97,6 +97,9 @@ For Chinese product optimization, discovery, or PRD workflows, read
 `references/product-optimization-zh.md` (Wiki/codebase grounding, Chinese output
 rules, RICE matrix, hypothesis cards, and PRD templates).
 
+For cross-session knowledge recall and end-of-run distillation (`autoresearch/LEARNINGS.md`
++ optional Wiki/Memory MCP), follow `references/knowledge-loop.md`.
+
 **Two modes based on archetype:**
 - **Orchestration loop** — predicate-bearing archetypes (ship-ready, optimize-metric, fix-broken, harden, build-feature, explore). Goal has a mechanical Success predicate; the loop runs until that predicate is met.
 - **Single-pass dispatch** — subjective/terminal archetypes (document, what-to-build, decide-design). Routes once to the fitting subcommand (learn / improve / reason), lets it self-terminate, then reports. No loop, no Plateau, no ship gate.

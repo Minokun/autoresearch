@@ -29,8 +29,10 @@ if (!g || !Array.isArray(g.PreToolUse) || !Array.isArray(g.PreInvocation)) proce
 
 for f in SKILL.md autoresearch.md plan.md debug.md fix.md security.md ship.md \
   scenario.md predict.md learn.md reason.md probe.md improve.md evals.md regression.md \
-  references/algorithm-experiment-protocol.md references/product-optimization-zh.md \
-  scripts/orchestrate.sh scripts/score-regression.sh scripts/eval-tsv.mjs scripts/blind-judge.mjs; do
+  references/algorithm-experiment-protocol.md references/product-optimization-zh.md references/knowledge-loop.md \
+  workflows/fork-and-flush.py workflows/multi-seed-confirm.py \
+  scripts/orchestrate.sh scripts/score-regression.sh scripts/eval-tsv.mjs scripts/blind-judge.mjs \
+  scripts/fork-select.mjs scripts/learnings.mjs; do
   [[ -f "$SKILL_DIR/$f" ]] && pass "skill file exists: $f" || fail "missing skill file: $f"
 done
 
@@ -51,8 +53,11 @@ grep -q "Pre-mortem" "$SKILL_DIR/improve.md" \
   || fail "improve.md missing Pre-mortem"
 
 grep -q 'autoresearch/\*/handoff.json' "$SKILL_DIR/improve.md" \
-  && pass "improve.md searches autoresearch/*/handoff.json" \
-  || fail "improve.md missing autoresearch/*/handoff.json"
+  && grep -q "Verification Bridge" "$SKILL_DIR/improve.md" \
+  && grep -q "experiment_seed" "$SKILL_DIR/improve.md" \
+  && grep -q "Upstream Handoff Ingestion" "$SKILL_DIR/plan.md" \
+  && pass "M7: improve.md and plan.md include Verification Bridge + experiment_seed ingestion" \
+  || fail "M7: improve.md or plan.md bridge incomplete"
 
 grep -q "Early Rollback Dispatch" "$SKILL_DIR/ship.md" \
   && pass "ship.md has early rollback guard before Phase 1" \
@@ -124,9 +129,29 @@ assert_eq '{"decision":"allow"}' "$OUT" "eval-guard: allows non-holdout file edi
 OUT=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$TMP_INACTIVE\",\"toolCall\":{\"name\":\"edit_file\",\"args\":{\"Path\":\"$TMP_INACTIVE/data/holdout_eval.jsonl\"}}}")
 assert_eq '{"decision":"allow"}' "$OUT" "eval-guard: allows when no active run"
 
-# 4. iteration-context: injects systemMessage when active, noop when idle, fail-open on bad JSON
+# 4. iteration-context: injects systemMessage when active (dynamic TSV header), noop when idle, fail-open on bad JSON
 OUT=$(run_hook "iteration-context.cjs" "{\"cwd\":\"$TMP_WS\",\"invocationNum\":2}")
-assert_contains 'injectSteps.*autoresearch active.*last_iter=0 metric=0.81' "$OUT" "iteration-context: injects active run context"
+assert_contains 'injectSteps.*autoresearch active.*last_iter=0 metric=0.81 status=baseline' "$OUT" "iteration-context: injects active loop context"
+
+TMP_IMP=$(mktemp -d /tmp/agy-hook-imp-XXXXXX)
+mkdir -p "$TMP_IMP/autoresearch/improve-261130-0001"
+printf '# metric_direction: higher_is_better\niteration\ttimestamp\tcategory\tresearch_question\tstatus\tsource\tinsight_problem\tinsight_mechanism\tconfidence\tclassification\n9\t2026-11-30T00:00:00Z\tMarket trends\tHow do agents close loops?\tfound\tweb\tprob\tmech\tHIGH\tnew\n' \
+  > "$TMP_IMP/autoresearch/improve-261130-0001/improve-results.tsv"
+OUT=$(run_hook "iteration-context.cjs" "{\"cwd\":\"$TMP_IMP\",\"invocationNum\":2}")
+assert_contains 'last_iter=9 status=found category=Market trends' "$OUT" "N2: iteration-context parses improve-results.tsv by header"
+if printf '%s' "$OUT" | grep -q 'metric='; then
+  fail "N2: improve-results.tsv must not emit metric="
+else
+  pass "N2: improve-results.tsv omits metric="
+fi
+
+TMP_RSN=$(mktemp -d /tmp/agy-hook-rsn-XXXXXX)
+mkdir -p "$TMP_RSN/autoresearch/reason-261130-0001"
+printf 'round\ttimestamp\tcandidate_label\tjudge_verdict\tconvergence_count\tdescription\n1\t2026-11-30T00:00:00Z\tCandidate-AB\twinner\t1\thybrid\n' \
+  > "$TMP_RSN/autoresearch/reason-261130-0001/reason-results.tsv"
+OUT=$(run_hook "iteration-context.cjs" "{\"cwd\":\"$TMP_RSN\",\"invocationNum\":2}")
+assert_contains 'last_iter=1 status=winner' "$OUT" "N2: iteration-context parses reason-results.tsv round/judge_verdict"
+rm -rf "$TMP_IMP" "$TMP_RSN"
 
 OUT=$(run_hook "iteration-context.cjs" "{\"cwd\":\"$TMP_INACTIVE\",\"invocationNum\":2}")
 assert_eq "{}" "$OUT" "iteration-context: noop when no active run"
@@ -231,6 +256,88 @@ HARD_ONLY_OUT=$(bash "$SKILL_DIR/scripts/score-regression.sh" verdict "$TMP_SCRI
 assert_contains "VERDICT: STABLE" "$HARD_ONLY_OUT" "score-regression.sh HARD-only verdict stays STABLE"
 assert_contains "score=N/A" "$HARD_ONLY_OUT" "score-regression.sh HARD-only reports score=N/A"
 assert_contains "score_basis=hard-only" "$HARD_ONLY_OUT" "score-regression.sh HARD-only reports score_basis=hard-only"
+
+printf '\n--- M1 & M4: fork-select.mjs, workflow templates, and learnings.mjs ---\n'
+
+PLAN_SMALL=$(node "$SKILL_DIR/scripts/fork-select.mjs" plan-branches --iterations 12)
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.forks !== 2 || d.branch_budget !== 2 || d.total_round_iterations > 4 || d.execution_mode !== "parallel") process.exit(1);
+' "$PLAN_SMALL" && pass "M1: fork-select plan-branches caps small N=12 to K=2, budget=2" || fail "M1: plan-branches small N failed"
+
+PLAN_SHARED=$(node "$SKILL_DIR/scripts/fork-select.mjs" plan-branches --iterations 25 --shared-resource)
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.forks !== 2 || d.execution_mode !== "pipeline") process.exit(1);
+' "$PLAN_SHARED" && pass "M1: fork-select plan-branches switches to pipeline when --shared-resource" || fail "M1: plan-branches shared-resource failed"
+
+cat > "$TMP_SCRIPTS/fork-res.json" <<'EOF'
+[
+  {"branch_id": "fork-1", "kind": "random", "status": "ok", "best_metric": 0.80, "best_sha": "aaa111", "kept_commits": ["aaa111"]},
+  {"branch_id": "fork-2", "kind": "guided", "status": "crash", "best_metric": null, "best_sha": null, "kept_commits": []}
+]
+EOF
+SEL_TIE=$(node "$SKILL_DIR/scripts/fork-select.mjs" select "$TMP_SCRIPTS/fork-res.json" --incumbent 0.80 --direction higher_is_better)
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.winner !== "fork-1" || d.beat_incumbent !== false || d.adopt_commits !== true || d.handover_winner !== true) process.exit(1);
+' "$SEL_TIE" && pass "M1: fork-select elects fresh branch on tie and ignores crashed sibling" || fail "M1: select tie failed"
+
+cat > "$TMP_SCRIPTS/fork-crash.json" <<'EOF'
+[
+  {"branch_id": "fork-1", "kind": "random", "status": "error", "best_metric": null}
+]
+EOF
+SEL_CRASH=$(node "$SKILL_DIR/scripts/fork-select.mjs" select "$TMP_SCRIPTS/fork-crash.json" --incumbent 0.80)
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.winner !== null || d.all_failed !== true) process.exit(1);
+' "$SEL_CRASH" && pass "M1: fork-select handles all-crash gracefully" || fail "M1: select all-crash failed"
+
+cat > "$TMP_SCRIPTS/seeds-ok.json" <<'EOF'
+[{"seed": 42, "metric": 0.85}, {"seed": 123, "metric": 0.86}, {"seed": 2026, "metric": 0.85}]
+EOF
+CONF_OK=$(node "$SKILL_DIR/scripts/fork-select.mjs" confirm-seeds "$TMP_SCRIPTS/seeds-ok.json" --incumbent 0.80 --min-delta 0.02)
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.verdict !== "CONFIRMED") process.exit(1);
+' "$CONF_OK" && pass "M1: fork-select confirm-seeds CONFIRMED when mean_delta >= 1.5*std & min-delta" || fail "M1: confirm-seeds OK failed"
+
+cat > "$TMP_SCRIPTS/seeds-noise.json" <<'EOF'
+[{"seed": 42, "metric": 0.90}, {"seed": 123, "metric": 0.72}, {"seed": 2026, "metric": 0.81}]
+EOF
+CONF_NOISE=$(node "$SKILL_DIR/scripts/fork-select.mjs" confirm-seeds "$TMP_SCRIPTS/seeds-noise.json" --incumbent 0.80)
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.verdict !== "DISCARD_NOISE") process.exit(1);
+' "$CONF_NOISE" && pass "M1: fork-select confirm-seeds rejects high-variance gain as DISCARD_NOISE" || fail "M1: confirm-seeds noise failed"
+
+for wf in fork-and-flush.py multi-seed-confirm.py; do
+  grep -q "await parallel" "$SKILL_DIR/workflows/$wf" \
+    && grep -q "await pipeline" "$SKILL_DIR/workflows/$wf" \
+    && grep -q "except Exception" "$SKILL_DIR/workflows/$wf" \
+    && pass "M1: workflow $wf enforces parallel/pipeline fallback and branch fault isolation" \
+    || fail "M1: workflow $wf missing isolation or parallel/pipeline contract"
+done
+
+Q_EMPTY=$(node "$SKILL_DIR/scripts/learnings.mjs" query "$TMP_SCRIPTS/LEARNINGS.md" --query "reranker")
+node -e 'const d = JSON.parse(process.argv[1]); if (d.total !== 0) process.exit(1);' "$Q_EMPTY" \
+  && pass "M4: learnings.mjs query on missing file exits 0 with total=0" || fail "M4: learnings query missing failed"
+
+APP1=$(node "$SKILL_DIR/scripts/learnings.mjs" append "$TMP_SCRIPTS/LEARNINGS.md" --type VALIDATED --source loop-261130-01 --summary "Hybrid BM25+reranker improved recall by +8%")
+APP_DUP=$(node "$SKILL_DIR/scripts/learnings.mjs" append "$TMP_SCRIPTS/LEARNINGS.md" --type VALIDATED --source loop-261130-02 --summary "hybrid bm25+reranker improved recall by +8%")
+APP2=$(node "$SKILL_DIR/scripts/learnings.mjs" append "$TMP_SCRIPTS/LEARNINGS.md" --type DEAD_END --source loop-261130-03 --summary "Increasing chunk size to 4096 hurt latency without recall gain")
+Q_HIT=$(node "$SKILL_DIR/scripts/learnings.mjs" query "$TMP_SCRIPTS/LEARNINGS.md" --query "reranker recall" --limit 1)
+node -e '
+const a1 = JSON.parse(process.argv[1]);
+const ad = JSON.parse(process.argv[2]);
+const a2 = JSON.parse(process.argv[3]);
+const q = JSON.parse(process.argv[4]);
+if (a1.status !== "appended" || ad.status !== "duplicate" || a2.total !== 2) process.exit(1);
+if (q.matched !== 1 || !q.entries[0].summary.includes("BM25+reranker")) process.exit(1);
+' "$APP1" "$APP_DUP" "$APP2" "$Q_HIT" \
+  && pass "M4: learnings.mjs append, deduplication, and keyword-ranked query work" \
+  || fail "M4: learnings.mjs append/query failed"
 
 rm -rf "$TMP_SCRIPTS"
 

@@ -31,7 +31,7 @@ For each iteration in the TSV description (or companion `experiments.md`), captu
 To compare two algorithm runs (`A` vs `B`) deterministically with `1.5σ` significance check, run:
 `node scripts/eval-tsv.mjs compare <baseline-results.tsv> <candidate-results.tsv> --format text` (relative to the installed skill directory).
 
-## 5. Parallel Exploration in Antigravity
+## 5. Parallel Exploration & Confirmation in Antigravity
 
-- **Fork-and-Flush rounds**: launch `K` fresh-context subagents via `invoke_subagent` with `Workspace: "share"` (or `"branch"`) from the incumbent SHA; resume the winner via `send_message`.
-- **Hyperparameter / Ablation sweeps**: for grid/multi-seed fan-outs across independent configs, use `run_workflow` (`parallel(...)`) to evaluate variants concurrently and rank against the baseline before committing the winner.
+- **Fork-and-Flush rounds**: prefer `run_workflow(ScriptPath="<skill_dir>/workflows/fork-and-flush.py", Args=...)` (with `workspace_mode: "share"`, `shared_resource: false` unless tests share a DB/port), or `invoke_subagent` with `Workspace: "share"` / `"branch"`, plus `node scripts/fork-select.mjs` for deterministic planning & winner selection.
+- **Multi-seed confirmation (`Confirm:`)**: run `run_workflow(ScriptPath="<skill_dir>/workflows/multi-seed-confirm.py", Args=...)` or evaluate seeds and pipe to `node scripts/fork-select.mjs confirm-seeds <seeds.json> --incumbent <val> --direction <dir> [--min-delta D]` to enforce the `1.5σ` significance gate.

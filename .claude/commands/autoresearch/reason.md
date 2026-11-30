@@ -95,6 +95,7 @@ If bounded: current_round >= max_iterations → exit loop.
 ## Summary
 
 Print: total rounds, convergence status, final winner summary, judge agreement rate.
+Follow `references/knowledge-loop.md` to check prior `[DECISION]`/`[DEAD_END]` records before Round 1 and optionally persist up to 3 distilled architecture/product decisions on convergence.
 
 ## Eval Checkpoint (--evals flag)
 
