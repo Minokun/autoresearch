@@ -4,6 +4,7 @@
 
 | Archetype | Trigger Keywords | Mode | Preset Pipeline |
 |---|---|---|---|
+| `rsi-improve` | rsi, 自我进化, 递归改进, 递归自改进, 模块自迭代, 模块提升闭环 | loop | rsi (audit → lock → loop → critic → brief) |
 | `ship-ready` | ship, release, deploy, publish, production-ready, merge | loop | probe, debug, fix, regression, ship |
 | `optimize-metric` | improve, optimize, increase, reduce, faster, smaller, coverage, score | loop | plan, (classic loop), evals |
 | `fix-broken` | fix, broken, failing, error, crash, bug, can't run, tests fail | loop | debug, fix, regression |
@@ -62,6 +63,7 @@ The `build-feature` archetype has no pre-existing metric, so progress is reframe
 
 | Archetype | Step 1 | Step 2 | Step 3 | Step 4 | Step 5 |
 |---|---|---|---|---|---|
+| rsi-improve | rsi (audit + lock) | rsi (loop) | rsi-critic | rsi-gate brief | — |
 | ship-ready | probe | debug | fix | regression | ship |
 | optimize-metric | plan | (classic loop) | holdout-verify | evals | — |
 | fix-broken | debug | fix | regression | — | — |

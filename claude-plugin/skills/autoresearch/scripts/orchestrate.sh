@@ -17,7 +17,7 @@ set -uo pipefail
 FORK_ROUNDS_BEFORE_PLATEAU=2
 
 # ---------------------------------------------------------------------------
-# classify: map a goal string to one of the 9 Goal archetype labels.
+# classify: map a goal string to one of the 10 Goal archetype labels.
 # Priority order matters: higher-stakes archetypes checked first so that
 # "fix and add the broken feature" → fix-broken, not build-feature.
 # ---------------------------------------------------------------------------
@@ -27,6 +27,12 @@ classify() {
   g=$(printf '%s' "$goal" | tr '[:upper:]' '[:lower:]')
   # Keywords match at a word start, so "prefix" is not "fix" and "address" is not "add".
   # Compounds that should still match (debug, hotfix, rebuild) are listed by name.
+
+  # Explicit RSI module-improvement request — checked first so "用 RSI 优化/修复某模块"
+  # routes to the RSI protocol rather than being swallowed by optimize-metric/fix-broken.
+  if printf '%s' "$g" | grep -qE '(^|[^[:alnum:]_])rsi([^[:alnum:]_]|$)|(自我进化|递归改进|递归自改进|模块自迭代|模块提升闭环)'; then
+    echo "rsi-improve"; return 0
+  fi
 
   # Security/hardening — above build because "secure" is higher stakes than "add"
   if printf '%s' "$g" | grep -qE '(^|[^[:alnum:]_])(security|secure|insecure|harden|vuln)|(安全|漏洞|审计|加固|渗透|鉴权)'; then

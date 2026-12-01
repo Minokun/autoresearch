@@ -1,0 +1,145 @@
+---
+name: autoresearch_rsi
+description: "RSI (Recursive Self-Improvement) & CRSI (Continual RSI) module-improvement system: 4-Gate readiness audit, immutable verifier lock, Self-Improvement Memory (SIM), diagnostics-driven bounded loop, adversarial Critic audit, and human promotion brief"
+argument-hint: "[Goal: <text>] [Scope: <glob>] [Metric: <text>] [Verify: <cmd>] [Confirm: <cmd>] [Guard: <cmd>] [Guard-Metric: <rule>] [Dataset: <label>] [Policy: <label>] [Carry-SIM: auto|none|<path>] [Iterations: N]"
+disable-model-invocation: true
+---
+
+EXECUTE IMMEDIATELY — do not deliberate before reading this protocol and `references/rsi-critic-protocol.md`.
+
+All `scripts/...`, `references/...`, and `workflows/...` paths below resolve relative to the `autoresearch` skill directory (`<skill_dir>`), never the caller's working directory.
+
+## Parse Arguments
+
+Extract from `$ARGUMENTS` (any missing required items are derived in Phases 0–1):
+- `Goal:` — what module/capability to improve (or full `$ARGUMENTS` if unkeyed)
+- `Module:` — short module identifier (optional; derived from `Scope:` if omitted)
+- `Scope:` or `--scope` — editable file globs (white-list)
+- `Metric:` — primary objective metric name
+- `Direction:` — `higher_is_better` (default) or `lower_is_better`
+- `Min-Delta:` — minimum gain required to beat incumbent on `Verify` (default `0`)
+- `Verify:` — fast search-fold evaluation command (Diagnostics JSON or scalar number)
+- `Confirm:` — confirmation command (supports `{seed}` placeholder with `--confirm-seeds`, or held-out dev slice; optional)
+- `Confirm-Seeds:` — comma-separated seeds for built-in multi-seed `1.5σ` confirmation, e.g. `42,123,2026` (optional)
+- `Confirm-Min-Delta:` — minimum gain required on `Confirm` (default `0`)
+- `Guard:` — safety/test/contract command (optional)
+- `Guard-Metric:` — quantitative guardrail bounds, e.g. `latency_ms <= 200; avg_boxes <= 15` (optional)
+- `Protect:` — extra evaluator/fixture paths to SHA256-lock beyond commands (optional)
+- `Holdout:` — holdout paths/patterns forbidden from reads/writes (optional)
+- `Dataset:` — evaluation dataset/split label for SIM provenance (optional, default `default`)
+- `Policy:` — active model/policy label for SIM provenance (optional, default `unspecified`)
+- `Carry-SIM:` — `auto` (default; inherits `autoresearch/sim/<module>.json` if present), `none` (cold start), or explicit path to a prior `sim-memory.json`
+- `Timeout:` — per-command timeout in seconds (default `300`)
+- `Iterations:` or `--iterations` — bounded iteration count (default `20`)
+- `--allow-dirty` — allow starting on a dirty tracked tree (pre-existing edits are hashed and protected from rollback; default refuses dirty trees)
+- `--no-fork`, `Forks: K`, `Guided: R`, `--shared-resource`, `--persist-memory`
+
+## Phase 0: 4-Gate RSI Readiness Audit
+
+1. Read `references/rsi-critic-protocol.md`. Also read:
+   - `references/algorithm-experiment-protocol.md` if the goal targets ML, clustering, ranking, retrieval, prompts, or heuristics;
+   - `references/behavior-preserving-optimization.md` if the goal targets latency, throughput, memory, or runtime.
+2. Inspect the target codebase and existing tests/evals to evaluate **Gates 1–4**:
+   - Gate 1: Mechanical Verifiability
+   - Gate 2: Split & Leakage Firewall (`search_dev` vs `confirm_dev` vs `sealed_holdout`)
+   - Gate 3: Multi-Metric Guardrails (`Guard` / `Guard-Metric` / trivial floor)
+   - Gate 4: Cheap & Reversible Rollback (git-revertable, no irreversible side effects)
+3. Assign **Autonomy Tier**: `L1_AUTO`, `L2_GATED`, or `L3_BLOCKED`.
+4. **Hard Stop on `L3_BLOCKED`**: If Gate 1 or Gate 4 fails, STOP immediately. Never fabricate a proxy metric; report the exact missing prerequisites to unblock RSI.
+
+## Phase 1: Verifier Scaffolding, Safety Screen & Immutable Lock
+
+1. Derive or scaffold clean, read-only verifier scripts (preferring the Diagnostics JSON contract in `references/rsi-critic-protocol.md`: `{metric, guard_passed, guard_metrics, diagnostics}`) if the user only provided a natural-language goal. Never place evaluators inside `Scope`.
+2. **Safety Screen**: run `bash <skill_dir>/scripts/orchestrate.sh screen-cmd "<cmd>"` on every derived `Verify`, `Confirm`, and `Guard` command. Refuse on `refuse`.
+3. **Single Upfront Confirmation (`question`)**: check whether `autoresearch/sim/<module>.json` exists (or explicit `Carry-SIM:`), then present the proposed RSI config in one concise batch for confirmation:
+   - Autonomy Tier (`L1_AUTO` / `L2_GATED`)
+   - Editable `Scope:` whitelist globs
+   - `Metric` + `Direction` + `Min-Delta`
+   - `Verify:` / `Confirm:` / `Guard:` / `Guard-Metric:`
+   - SHA256-locked `Protect:` files & `Holdout:` patterns
+   - SIM / CRSI lineage (`Carry-SIM:` status + `Dataset:` + `Policy:` provenance)
+   - `Iterations:` budget (default 20)
+4. Create an isolated experiment branch (never run RSI directly on `main`/`master`):
+   `git checkout -b rsi/<module>-{YYMMDD}-{HHMM}`
+5. Initialize the immutable control plane (`run_dir = autoresearch/rsi-{YYMMDD}-{HHMM}`):
+   ```bash
+   node <skill_dir>/scripts/rsi-gate.mjs init \
+     --run-dir <run_dir> \
+     --goal "<goal>" --module "<module>" --tier "<L1_AUTO|L2_GATED>" \
+     --scope "<glob1,glob2>" --metric "<metric>" --direction "<dir>" --min-delta "<d>" \
+     --verify "<verify_cmd>" [--confirm "<confirm_cmd>"] \
+     [--confirm-seeds "<42,123,2026>"] [--confirm-min-delta "<cd>"] \
+     [--guard "<guard_cmd>"] [--guard-metric "<rules>"] \
+     [--protect "<paths>"] [--holdout "<patterns>"] [--allow-dirty] \
+     [--dataset "<dataset>"] [--policy "<policy>"] [--carry-sim "<auto|none|path>"] \
+     --timeout "<sec>" --iterations "<N>"
+   ```
+   (If verifier scripts were newly scaffolded, commit or `--protect` them before `init` so `protected_hashes` pins their exact SHA256. Note: `hooks/eval-guard.cjs` enforces at runtime that `read_file` on holdout paths is `deny`, `write_file`/`edit_file` on `rsi-manifest.json`/`rsi-results.tsv`/`sim-memory.json`/verifiers/`autoresearch/sim/` is `deny`, and writes outside `Scope` trigger `ask`.)
+6. Run Iteration 0 Baseline:
+   ```bash
+   node <skill_dir>/scripts/rsi-gate.mjs evaluate --manifest <run_dir>/rsi-manifest.json --baseline
+   ```
+   If baseline crashes or fails `Guard`, abort cleanly and report the broken baseline.
+
+## Phase 2: Diagnostics-Driven Bounded RSI Loop
+
+Before Iteration 1, recall prior lessons (`references/knowledge-loop.md`):
+`node <skill_dir>/scripts/learnings.mjs query autoresearch/LEARNINGS.md --query "<goal>" --limit 5`
+
+For `iteration = 1 .. max_iterations`:
+1. **Fresh-Context Review**: inspect:
+   - `node <skill_dir>/scripts/rsi-gate.mjs sim show --manifest <run_dir>/rsi-manifest.json --format md` (root-cause-grouped SIM history, provenance, and predicted-vs-observed outcomes)
+   - last 15–20 rows of `<run_dir>/rsi-results.tsv` (including negative `discard`/`guard-fail` rows)
+   - `<run_dir>/last_diagnostics.json` (error-bucket breakdown of current incumbent)
+   - `git diff <baseline_sha>..<incumbent_sha>` (or `git show <incumbent_sha>`)
+   - recalled `LEARNINGS.md` `[DEAD_END]` constraints
+
+   **SIM Reasoning Guidelines** (adapted from arXiv:2611.18856 Appendix D.2 & F.6):
+   - Check `provenance` (`dataset`, `policy`, `metric`) before trusting any prior entry.
+   - Reuse the **root-cause rationale** when it still explains current failures, but reassess the **implementation** whenever dataset or model changes.
+   - Explicitly pick `--action add|revise|replace|remove` (prefer `remove` or `revise` when a stronger model renders old workarounds/guardrails counterproductive).
+   - Revisit a previously failed direction only when new evidence justifies it.
+   - Open a new problem entry (`--problem-id new --problem-name "..."`) when existing diagnoses do not fit; merge duplicate entries via `rsi-gate.mjs sim merge --from P_a --into P_b`.
+   - When `Verify` is slow (`> 60s`), draft 2–3 candidate hypotheses and pre-screen them against SIM `missed`/`guard-fail` history before editing & running the strongest one.
+2. **Atomic Modification**: form ONE clear hypothesis targeting a concrete error bucket or bottleneck, and edit ONLY files inside `Scope`. Never touch locked evaluators or holdouts (`hooks/eval-guard.cjs` enforces this at runtime).
+3. **Gate & Commit via `rsi-gate.mjs` ONLY** (never commit manually or skip `rsi-gate.mjs`):
+   ```bash
+   node <skill_dir>/scripts/rsi-gate.mjs evaluate \
+     --manifest <run_dir>/rsi-manifest.json \
+     --iteration <iteration> \
+     --problem-id <P_k|new> \
+     [--problem-name "<concise root-cause hypothesis>"] \
+     --action <add|revise|replace|remove> \
+     [--predict-buckets "<b1,b2>"] \
+     [--predict-cases "<c1,c2>"] \
+     --description "[Hypothesis] <why> | [Knob] <exact change>"
+   ```
+   `rsi-gate.mjs` automatically enforces scope check, SHA256 verifier integrity, Verify → Confirm → Guard/Guard-Metric, deterministic `fixed`/`missed`/`regressed` SIM attribution, atomic commit on `keep`, and automatic rollback on `discard` / `discard-noise` / `guard-fail` / `scope-violation` / `verifier-tampered` / `crash`.
+4. **Escape Local Optima (`Fork-and-Flush`)**: unless `--no-fork`, at 33% / 66% of `N` (or 50% when `N < 12`, or after 5 consecutive non-`keep` iterations), run `workflows/fork-and-flush.py` (`references/fork-and-flush.md`), passing `sim_memory_path: "<run_dir>/sim-memory.json"` so fresh branches keep load-bearing logic while escaping local optima. To promote a winning branch safely without triggering `history-tampered`, bring its changes in via `git merge --squash <winner_sha>` and run `node <skill_dir>/scripts/rsi-gate.mjs evaluate --manifest <run_dir>/rsi-manifest.json --iteration <next_iter> --problem-id <P_k|new> --action <add|revise|replace|remove> [--predict-buckets "<b1,b2>"] --description "fork winner: ..."` so Confirm + Guard + SHA256 integrity + SIM recording are enforced identically.
+
+## Phase 3: Independent Adversarial Critic Audit
+
+When the loop finishes, if `incumbent.sha != baseline.sha`:
+- Run the zero-history Critic workflow (which runs a read-only `research` workflow agent):
+  `run_workflow(ScriptPath="<skill_dir>/workflows/rsi-critic.py", Args={"manifest_path": "<run_dir>/rsi-manifest.json"})`
+- If `run_workflow` is unavailable in the host (or for single-critic audits), generate the deterministic audit packet via:
+  `node <skill_dir>/scripts/rsi-gate.mjs critic-packet --manifest <run_dir>/rsi-manifest.json`
+  and pass that packet to a fresh `research` subagent (`invoke_subagent`) with the 7-Point Anti-Goodhart & SIM Integrity Checklist (`causal_and_sim_consistency` included) from `references/rsi-critic-protocol.md`, writing `<run_dir>/critic-report.json`.
+
+## Phase 4: Human Promotion Brief & Knowledge Compounding
+
+1. Generate the 1-page Promotion Brief (this also re-verifies evaluator SHA256 integrity and summarizes SIM evolution):
+   ```bash
+   node <skill_dir>/scripts/rsi-gate.mjs brief --manifest <run_dir>/rsi-manifest.json
+   ```
+2. Present `<run_dir>/promotion-brief.md` to the user:
+   - Baseline vs Incumbent metric + Guard-Metric compliance
+   - SIM evolution summary & any causal zero-hit warnings
+   - Independent Critic verdict (`APPROVE` / `NEEDS_HUMAN_REVIEW` / `REJECT_CHEAT`) and any findings
+   - Exact `git diff` / manual merge commands
+   - **Never auto-merge, push, or deploy.**
+3. **SIM Publish Gate (for future CRSI runs)**:
+   - If `consolidation_recommended: true` (`> 30` problems or `> 60` attempts), run `node <skill_dir>/scripts/rsi-gate.mjs sim consolidate --manifest <run_dir>/rsi-manifest.json` first.
+   - If Critic verdict is NOT `REJECT_CHEAT`, confirm with the user via `question` (unless `--persist-memory` was passed) and publish to `autoresearch/sim/<module>.json`:
+     `node <skill_dir>/scripts/rsi-gate.mjs sim publish --manifest <run_dir>/rsi-manifest.json`
+4. Run end-of-run knowledge distillation (`references/knowledge-loop.md`) to persist up to 3 high-level `[VALIDATED]` / `[DEAD_END]` / `[DECISION]` entries to `autoresearch/LEARNINGS.md` (with user confirmation unless `--persist-memory`), and write `<run_dir>/handoff.json`.

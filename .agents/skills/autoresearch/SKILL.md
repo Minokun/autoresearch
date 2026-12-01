@@ -1,7 +1,7 @@
 ---
 name: autoresearch
-description: "Autonomous iteration loop: modify, verify, keep/discard against any metric"
-version: 2.3.01
+description: "Autonomous iteration & RSI (Recursive Self-Improvement) loop: 4-gate readiness audit, immutable verifier lock, Self-Improvement Memory (SIM), modify, verify, keep/discard, and adversarial critic review against any metric"
+version: 2.3.03
 ---
 
 # Autoresearch — Autonomous Goal-directed Iteration
@@ -20,17 +20,19 @@ Parse the invocation in this order (first match wins):
 |---|---|
 | `--classic` flag | Force Classic regardless of goal text |
 | `--auto` flag | Force Orchestrator regardless of goal text |
+| `rsi` keyword/subcommand or goal explicitly requesting RSI / 自我进化 / 模块提升闭环 | **RSI** — follow `$autoresearch rsi` (4-gate audit + immutable verifier lock + SIM/CRSI + diagnostics loop + critic + brief) |
 | `Metric:` or `Verify:` present | **Classic** — existing metric loop, unchanged |
 | Free-form natural-language goal, no metric/verify | **Orchestrator** — see Orchestrator section |
 | Nothing | **Setup wizard** — interactive config builder |
 
-Print a banner on every invocation: `[autoresearch] mode: classic | orchestrator | wizard`.
+Print a banner on every invocation: `[autoresearch] mode: classic | orchestrator | rsi | wizard`.
 
 ## Subcommands
 
 | Command | Does | Default Iterations |
 |---|---|---|
 | `$autoresearch` | Iterate against a metric: modify → verify → keep/discard | 25 |
+| `$autoresearch rsi` | RSI/CRSI module-improvement loop: 4-gate audit → immutable verifier lock → SIM-guided diagnostics loop → adversarial critic → promotion brief | 20 |
 | `$autoresearch plan` | Convert a goal into validated Scope, Metric, Verify config | N/A |
 | `$autoresearch debug` | Hunt bugs: hypothesize → test → falsify → repeat | 15 |
 | `$autoresearch fix` | Crush errors one-by-one until zero remain | 20 |
@@ -100,8 +102,10 @@ rules, RICE matrix, hypothesis cards, and PRD templates).
 For cross-session knowledge recall and end-of-run distillation (`autoresearch/LEARNINGS.md`
 + optional Wiki/Memory MCP), follow `references/knowledge-loop.md`.
 
+For RSI module-improvement loops with immutable verifier locks, structured error-bucket diagnostics, Self-Improvement Memory (SIM/CRSI), and adversarial Critic review, follow `$autoresearch rsi` and `references/rsi-critic-protocol.md`.
+
 **Two modes based on archetype:**
-- **Orchestration loop** — predicate-bearing archetypes (ship-ready, optimize-metric, fix-broken, harden, build-feature, explore). Goal has a mechanical Success predicate; the loop runs until that predicate is met.
+- **Orchestration loop** — predicate-bearing archetypes (ship-ready, rsi-improve, optimize-metric, fix-broken, harden, build-feature, explore). Goal has a mechanical Success predicate; the loop runs until that predicate is met.
 - **Single-pass dispatch** — subjective/terminal archetypes (document, what-to-build, decide-design). Routes once to the fitting subcommand (learn / improve / reason), lets it self-terminate, then reports. No loop, no Plateau, no ship gate.
 
 ### Orchestration Loop Steps

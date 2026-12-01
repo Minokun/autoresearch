@@ -86,7 +86,9 @@ The orchestrator has no fixed iteration budget, so it uses its plateau signal in
    guided branch. See Advisor below.
 4. **Flush: what a branch is told.**
    - Give it: Goal, Scope, Metric, Direction, Verify, Guard, its iteration budget, the path of the results TSV,
-     and the rule that the incumbent tag is protected.
+     and the rule that the incumbent tag is protected. For RSI runs with `sim-memory.json`, also pass
+     `sim_memory_path` as a read-only artifact so fresh branches see why inherited mechanisms exist and avoid
+     breaking load-bearing fixes or repeating documented dead-ends.
    - A guided branch also gets its assigned experiment. Its first iteration tests that experiment. If it is
      kept, later iterations build on it; if not, the branch continues freely for the rest of its budget.
    - Do not give it: the leader's hypotheses, plans, ranking of ideas, or a summary of the conversation. The
@@ -117,8 +119,9 @@ The loop's final result is the best metric any branch or the leader ever reached
 
 A fresh-context sub-agent, called once per round before the branches start. It plans; it never edits files.
 
-- **Reads:** Goal, Scope, Metric, Direction, the results TSV, `git log`, and the incumbent's diff against the
-  baseline. Not the leader's conversation, hypotheses, or plans: the Advisor is flushed too.
+- **Reads:** Goal, Scope, Metric, Direction, the results TSV, `git log`, the incumbent's diff against the
+  baseline, and (for RSI runs) `sim-memory.json` as a read-only artifact (checking provenance before trusting
+  prior entries). Not the leader's conversation, hypotheses, or plans: the Advisor is flushed too.
 - **Returns:** exactly one experiment per guided branch. Each is one change, stated concretely enough to make in
   one iteration (what to change, where, and the expected effect on the metric).
 - **Rules:** the experiments differ from each other, and none repeats a change the TSV already records as

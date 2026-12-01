@@ -70,7 +70,7 @@ sync_runtime_helpers() {
   for dst in "${destinations[@]}"; do
     rm -rf "$dst/scripts"
     mkdir -p "$dst/scripts"
-    for helper in orchestrate.sh score-regression.sh eval-tsv.mjs blind-judge.mjs fork-select.mjs learnings.mjs; do
+    for helper in orchestrate.sh score-regression.sh eval-tsv.mjs blind-judge.mjs fork-select.mjs learnings.mjs rsi-gate.mjs; do
       cp "$REPO_ROOT/scripts/$helper" "$dst/scripts/$helper"
       chmod +x "$dst/scripts/$helper"
     done
@@ -109,6 +109,7 @@ transform_opencode() {
       -e 's/`AskUserQuestion`/`question`/g' \
       -e 's/AskUserQuestion/question/g' \
       -e 's|/autoresearch:plan|/autoresearch_plan|g' \
+      -e 's|/autoresearch:rsi|/autoresearch_rsi|g' \
       -e 's|/autoresearch:debug|/autoresearch_debug|g' \
       -e 's|/autoresearch:fix|/autoresearch_fix|g' \
       -e 's|/autoresearch:security|/autoresearch_security|g' \
@@ -122,6 +123,7 @@ transform_opencode() {
       -e 's|/autoresearch:improve|/autoresearch_improve|g' \
       -e 's|/autoresearch:regression|/autoresearch_regression|g' \
       -e 's|name: autoresearch:plan|name: autoresearch_plan|g' \
+      -e 's|name: autoresearch:rsi|name: autoresearch_rsi|g' \
       -e 's|name: autoresearch:debug|name: autoresearch_debug|g' \
       -e 's|name: autoresearch:fix|name: autoresearch_fix|g' \
       -e 's|name: autoresearch:security|name: autoresearch_security|g' \
@@ -180,6 +182,7 @@ transform_codex() {
       -e 's/`AskUserQuestion`/`request_user_input`/g' \
       -e 's/AskUserQuestion/request_user_input/g' \
       -e 's|/autoresearch:plan|\$autoresearch plan|g' \
+      -e 's|/autoresearch:rsi|\$autoresearch rsi|g' \
       -e 's|/autoresearch:debug|\$autoresearch debug|g' \
       -e 's|/autoresearch:fix|\$autoresearch fix|g' \
       -e 's|/autoresearch:security|\$autoresearch security|g' \
@@ -261,6 +264,7 @@ transform_muse() {
       -e 's/`AskUserQuestion`/`request_user_input`/g' \
       -e 's/AskUserQuestion/request_user_input/g' \
       -e 's|/autoresearch:plan|autoresearch plan|g' \
+      -e 's|/autoresearch:rsi|autoresearch rsi|g' \
       -e 's|/autoresearch:debug|autoresearch debug|g' \
       -e 's|/autoresearch:fix|autoresearch fix|g' \
       -e 's|/autoresearch:security|autoresearch security|g' \
@@ -351,6 +355,7 @@ transform_pi() {
       -e 's/`AskUserQuestion`/`ctx.ui`/g' \
       -e 's/AskUserQuestion/ctx.ui/g' \
       -e 's|/autoresearch:plan|/autoresearch_plan|g' \
+      -e 's|/autoresearch:rsi|/autoresearch_rsi|g' \
       -e 's|/autoresearch:debug|/autoresearch_debug|g' \
       -e 's|/autoresearch:fix|/autoresearch_fix|g' \
       -e 's|/autoresearch:security|/autoresearch_security|g' \
@@ -364,6 +369,7 @@ transform_pi() {
       -e 's|/autoresearch:improve|/autoresearch_improve|g' \
       -e 's|/autoresearch:regression|/autoresearch_regression|g' \
       -e 's|name: autoresearch:plan|name: autoresearch_plan|g' \
+      -e 's|name: autoresearch:rsi|name: autoresearch_rsi|g' \
       -e 's|name: autoresearch:debug|name: autoresearch_debug|g' \
       -e 's|name: autoresearch:fix|name: autoresearch_fix|g' \
       -e 's|name: autoresearch:security|name: autoresearch_security|g' \
@@ -428,6 +434,7 @@ transform_antigravity() {
       -e 's/`WebSearch`/`search_web`/g' \
       -e 's/WebSearch/search_web/g' \
       -e 's|/autoresearch:plan|autoresearch plan|g' \
+      -e 's|/autoresearch:rsi|autoresearch rsi|g' \
       -e 's|/autoresearch:debug|autoresearch debug|g' \
       -e 's|/autoresearch:fix|autoresearch fix|g' \
       -e 's|/autoresearch:security|autoresearch security|g' \

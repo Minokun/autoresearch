@@ -173,12 +173,12 @@ grep -q 'question (single batch)' "$OPENCODE_MIRROR" && ! grep -q 'AskUserQuesti
   || fail "host syntax: .opencode command has invalid interaction token"
 
 # ============================================================================
-printf '\n--- distribution: manifest command count = 14 + regression listed ---\n'
+printf '\n--- distribution: manifest command count = 15 + regression listed ---\n'
 # ============================================================================
 
 for mf in "$REPO_ROOT/.claude-plugin/marketplace.json" "$REPO_ROOT/claude-plugin/.claude-plugin/plugin.json" "$REPO_ROOT/plugins/autoresearch/.codex-plugin/plugin.json"; do
   name="${mf#$REPO_ROOT/}"
-  grep -q "14 commands" "$mf" && pass "manifest count 14: $name" || fail "manifest count 14: $name"
+  grep -q "15 commands" "$mf" && pass "manifest count 15: $name" || fail "manifest count 15: $name"
   grep -q "regression" "$mf"  && pass "manifest lists regression: $name" || fail "manifest lists regression: $name"
 done
 

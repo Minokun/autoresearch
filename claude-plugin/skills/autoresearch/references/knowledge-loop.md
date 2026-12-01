@@ -2,6 +2,10 @@
 
 Use this protocol at the **start** and **end** of `autoresearch`, `improve`, `reason`, `debug`, and `learn` runs so validated breakthroughs and falsified dead-ends compound across sessions instead of getting buried in old TSV files.
 
+> **Two-Tier Memory Hierarchy:**
+> - **Project-wide takeaways (`autoresearch/LEARNINGS.md`)**: concise cross-cutting `[VALIDATED]` / `[DEAD_END]` / `[DECISION]` rules shared across all subcommands.
+> - **Module-level Continual RSI memory (`autoresearch/sim/<module>.json`)**: structured **Self-Improvement Memory (SIM)** managed by `rsi-gate.mjs` for `autoresearch:rsi` runs, tracking root-cause problems, `predicted` vs `fixed`/`missed` evidence, file diffs, and `dataset`/`policy` provenance across runs.
+
 ## 1. Start-of-Run Recall (启动前检索避坑)
 
 Before forming hypotheses or running Phase 1:
