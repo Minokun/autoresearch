@@ -72,6 +72,16 @@ try {
     }
   }
 
+  const simFilePath = path.join(active.dir, 'sim-memory.json');
+  if (fs.existsSync(simFilePath)) {
+    try {
+      const sim = JSON.parse(fs.readFileSync(simFilePath, 'utf8'));
+      const probs = Array.isArray(sim?.problems) ? sim.problems : [];
+      const attempts = probs.reduce((acc, p) => acc + (Array.isArray(p?.attempts) ? p.attempts.length : 0), 0);
+      parts.push(`sim_problems=${probs.length} sim_attempts=${attempts}`);
+    } catch { /* ignore unreadable sim */ }
+  }
+
   parts.push('Invariants: keep holdout sets untouched; never push/deploy without explicit approval.');
   emitInjectSystemMessage(parts.join(' | '));
 } catch {

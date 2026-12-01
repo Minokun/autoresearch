@@ -27,12 +27,13 @@ if (!g || !Array.isArray(g.PreToolUse) || !Array.isArray(g.PreInvocation)) proce
   && pass "plugin.json and hooks.json are valid JSON with expected structure" \
   || fail "plugin.json or hooks.json invalid"
 
-for f in SKILL.md autoresearch.md plan.md debug.md fix.md security.md ship.md \
+for f in SKILL.md autoresearch.md rsi.md plan.md debug.md fix.md security.md ship.md \
   scenario.md predict.md learn.md reason.md probe.md improve.md evals.md regression.md \
-  references/algorithm-experiment-protocol.md references/product-optimization-zh.md references/knowledge-loop.md \
-  workflows/fork-and-flush.py workflows/multi-seed-confirm.py \
+  references/algorithm-experiment-protocol.md references/product-optimization-zh.md \
+  references/knowledge-loop.md references/rsi-critic-protocol.md \
+  workflows/fork-and-flush.py workflows/multi-seed-confirm.py workflows/rsi-critic.py \
   scripts/orchestrate.sh scripts/score-regression.sh scripts/eval-tsv.mjs scripts/blind-judge.mjs \
-  scripts/fork-select.mjs scripts/learnings.mjs; do
+  scripts/fork-select.mjs scripts/learnings.mjs scripts/rsi-gate.mjs; do
   [[ -f "$SKILL_DIR/$f" ]] && pass "skill file exists: $f" || fail "missing skill file: $f"
 done
 

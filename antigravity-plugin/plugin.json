@@ -1,8 +1,8 @@
 {
   "name": "autoresearch",
   "displayName": "Autoresearch",
-  "description": "Autonomous goal-directed iteration, algorithm experiment loops, and product optimization workflows with safety guardrails.",
-  "version": "2.3.01-agy.1",
+  "description": "Autonomous goal-directed iteration, RSI (Recursive Self-Improvement) module loops with immutable verifier locks and adversarial critic review, algorithm experiments, and product optimization workflows.",
+  "version": "2.3.02-agy.1",
   "author": {
     "name": "Minokun (fork of uditgoenka/autoresearch)",
     "url": "https://github.com/Minokun/autoresearch"
@@ -11,6 +11,7 @@
   "license": "MIT",
   "keywords": [
     "autoresearch",
+    "rsi",
     "experiments",
     "product",
     "optimization",

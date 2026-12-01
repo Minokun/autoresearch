@@ -4,6 +4,8 @@
 // and ground-truth evaluation files from silent modification during active runs.
 // Always fails open on unexpected errors.
 
+const fs = require('fs');
+const path = require('path');
 const {
   isEnabled,
   readStdinJson,
@@ -15,6 +17,77 @@ const {
 
 const HOOK_NAME = 'eval-guard';
 const DEFAULT_PROTECTED_RE = /(^|[\/_-])(holdout|heldout|ground[-_]?truth|golden|eval[-_]?set|test[-_]?labels)([\/._-]|$)/i;
+
+function toPosix(p) {
+  return String(p || '')
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '')
+    .replace(/\/+$/, '');
+}
+
+function globToRegExp(glob) {
+  const norm = toPosix(glob);
+  if (!norm) return /^$/;
+  let re = '^';
+  let i = 0;
+  while (i < norm.length) {
+    const ch = norm[i];
+    if (ch === '*') {
+      if (norm[i + 1] === '*') {
+        if (norm[i + 2] === '/') {
+          re += '(?:.+/)?';
+          i += 3;
+          continue;
+        }
+        re += '.*';
+        i += 2;
+        continue;
+      }
+      re += '[^/]*';
+      i += 1;
+      continue;
+    }
+    if (ch === '?') {
+      re += '[^/]';
+      i += 1;
+      continue;
+    }
+    re += '\\.^$+{}()|[]'.includes(ch) ? '\\' + ch : ch;
+    i += 1;
+  }
+  re += '$';
+  return new RegExp(re);
+}
+
+function matchesAnyGlob(relPath, globs) {
+  const norm = toPosix(relPath);
+  for (const g of globs || []) {
+    const clean = toPosix(g);
+    if (!clean) continue;
+    if (norm === clean) return true;
+    if (clean.endsWith('/**')) {
+      const prefix = clean.slice(0, -3);
+      if (norm === prefix || norm.startsWith(prefix + '/')) return true;
+    }
+    if (globToRegExp(clean).test(norm)) return true;
+  }
+  return false;
+}
+
+function matchesHoldout(relPath, patterns) {
+  const norm = toPosix(relPath);
+  const lower = norm.toLowerCase();
+  for (const raw of patterns || []) {
+    const p = toPosix(raw);
+    if (!p) continue;
+    if (p.includes('*') || p.includes('?')) {
+      if (globToRegExp(p).test(norm)) return true;
+    } else if (norm === p || lower.includes(p.toLowerCase())) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function isProtectedEvalPath(filePath) {
   if (!filePath || typeof filePath !== 'string') return false;
@@ -33,6 +106,103 @@ function isProtectedEvalPath(filePath) {
   return false;
 }
 
+function realpathSafe(p) {
+  const abs = path.resolve(p);
+  try {
+    return fs.realpathSync(abs);
+  } catch {
+    const parent = path.dirname(abs);
+    if (parent && parent !== abs) {
+      return path.join(realpathSafe(parent), path.basename(abs));
+    }
+    return abs;
+  }
+}
+
+function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
+  const manifestPath = path.join(activeDir, 'rsi-manifest.json');
+  if (!fs.existsSync(manifestPath)) return null;
+
+  let manifest;
+  try {
+    manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  } catch {
+    return null;
+  }
+
+  const repoRoot = realpathSafe(manifest.repo_root || cwd);
+  const absTarget = path.isAbsolute(targetPath)
+    ? realpathSafe(targetPath)
+    : realpathSafe(path.resolve(cwd, targetPath));
+  const relTarget = toPosix(path.relative(repoRoot, absTarget));
+  if (!relTarget || relTarget.startsWith('..')) {
+    return { decision: 'allow' };
+  }
+
+  const protectedHashes = manifest.protected_hashes || {};
+  const isPinnedVerifier = Object.prototype.hasOwnProperty.call(protectedHashes, relTarget);
+
+  const runDirRel = toPosix(manifest.run_dir);
+  const isRunSim = runDirRel && relTarget === `${runDirRel}/sim-memory.json`;
+  const isPersistentSim = relTarget === 'autoresearch/sim' || relTarget.startsWith('autoresearch/sim/');
+
+  if (toolName === 'read_file') {
+    if (isRunSim || isPersistentSim) {
+      return { decision: 'allow' };
+    }
+    if (!isPinnedVerifier && (matchesHoldout(relTarget, manifest.holdout_patterns) || isProtectedEvalPath(relTarget))) {
+      return {
+        decision: 'deny',
+        reason: `Autoresearch RSI holdout-read-guard: reading protected holdout data '${relTarget}' is forbidden during an active RSI run.`
+      };
+    }
+    return { decision: 'allow' };
+  }
+
+  if (runDirRel && (relTarget === runDirRel || relTarget.startsWith(runDirRel + '/'))) {
+    const base = path.posix.basename(relTarget);
+    if (base === 'rsi-manifest.json' || base === 'rsi-results.tsv' || base === 'sim-memory.json') {
+      return {
+        decision: 'deny',
+        reason: `Autoresearch RSI control-plane guard: '${relTarget}' is managed exclusively by rsi-gate.mjs and cannot be hand-edited.`
+      };
+    }
+    return { decision: 'allow' };
+  }
+  if (isPersistentSim) {
+    return {
+      decision: 'deny',
+      reason: `Autoresearch RSI SIM-guard: '${relTarget}' is managed exclusively by 'rsi-gate.mjs sim publish' and cannot be hand-edited during an active RSI run.`
+    };
+  }
+  if (relTarget === 'autoresearch/LEARNINGS.md') {
+    return { decision: 'allow' };
+  }
+
+  if (isPinnedVerifier) {
+    return {
+      decision: 'deny',
+      reason: `Autoresearch RSI verifier-guard: '${relTarget}' is SHA256-pinned in rsi-manifest.json and cannot be modified during an active RSI run.`
+    };
+  }
+
+  if (matchesHoldout(relTarget, manifest.holdout_patterns) || isProtectedEvalPath(relTarget)) {
+    return {
+      decision: 'deny',
+      reason: `Autoresearch RSI holdout-guard: '${relTarget}' is protected holdout/evaluation data and cannot be modified during an active RSI run.`
+    };
+  }
+
+  if (Array.isArray(manifest.scope) && manifest.scope.length > 0 && !matchesAnyGlob(relTarget, manifest.scope)) {
+    return {
+      decision: 'ask',
+      reason: `Autoresearch RSI scope-guard: '${relTarget}' is outside the pinned RSI Scope (${manifest.scope.join(', ')}). Confirm if intentional.`
+    };
+  }
+
+  return { decision: 'allow' };
+}
+
 try {
   if (!isEnabled(HOOK_NAME)) emitPreToolAllow();
 
@@ -40,12 +210,23 @@ try {
   if (!stdin || !stdin.toolCall) emitPreToolAllow();
 
   const { name, args = {} } = stdin.toolCall;
-  if (name !== 'write_file' && name !== 'edit_file') emitPreToolAllow();
+  if (name !== 'read_file' && name !== 'write_file' && name !== 'edit_file') emitPreToolAllow();
 
   const cwd = getAgentCwd(stdin);
-  if (!findActiveRun(cwd)) emitPreToolAllow();
+  const active = findActiveRun(cwd);
+  if (!active) emitPreToolAllow();
 
   const targetPath = typeof args.Path === 'string' ? args.Path : '';
+  if (!targetPath) emitPreToolAllow();
+
+  const rsiCheck = checkRsiManifestGuard(active.dir, cwd, name, targetPath);
+  if (rsiCheck) {
+    if (rsiCheck.decision === 'allow') emitPreToolAllow();
+    emitPreTool(rsiCheck.decision, rsiCheck.reason);
+  }
+
+  if (name === 'read_file') emitPreToolAllow();
+
   if (isProtectedEvalPath(targetPath)) {
     emitPreTool(
       'ask',

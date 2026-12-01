@@ -11,6 +11,7 @@ guard_cmd = args.get("guard_cmd", "")
 incumbent_sha = args["incumbent_sha"]
 incumbent_metric = float(args["incumbent_metric"])
 results_tsv = args["results_tsv"]
+sim_memory_path = args.get("sim_memory_path", "")
 budget = int(args.get("budget", 2))
 branches = args["branches"]
 shared_resource = bool(args.get("shared_resource", False))
@@ -39,6 +40,13 @@ def build_prompt(branch):
         if kind == "guided" and assigned
         else "\nYou are a random fresh-context branch: inspect the code, git log, and TSV, then choose your own ideas.\n"
     )
+    sim_block = (
+        f"SIM Memory (read-only historical artifact): {sim_memory_path}\n"
+        "  - Check provenance (dataset/policy/metric) before trusting an entry; reuse root-cause rationale while reassessing implementation.\n"
+        "  - Retain, revise, replace, or remove prior fixes based on evidence; avoid repeating documented dead-ends without new justification.\n"
+        if sim_memory_path
+        else ""
+    )
     return (
         f"Autoresearch Fork-and-Flush Branch {branch['branch_id']} ({kind})\n"
         f"Run up to {int(branch.get('budget', budget))} iterations from incumbent commit {incumbent_sha}.\n"
@@ -48,6 +56,7 @@ def build_prompt(branch):
         f"Verify: {verify_cmd}\n"
         f"Guard: {guard_cmd or 'none'}\n"
         f"Results TSV (read-only reference): {results_tsv}\n"
+        f"{sim_block}"
         "Rules:\n"
         "1. Verify-before-Commit: only commit changes that improve the metric and pass Guard.\n"
         "2. Never reset, amend, or overwrite tag `autoresearch/incumbent`.\n"
