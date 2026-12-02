@@ -30,6 +30,74 @@ function getAgentCwd(stdin) {
   return process.cwd();
 }
 
+function realpathSafe(p) {
+  const abs = path.resolve(p);
+  try {
+    return fs.realpathSync(abs);
+  } catch {
+    const parent = path.dirname(abs);
+    if (parent && parent !== abs) {
+      return path.join(realpathSafe(parent), path.basename(abs));
+    }
+    return abs;
+  }
+}
+
+function isClosedRsiDir(subdir) {
+  const manifestPath = path.join(subdir, 'rsi-manifest.json');
+  if (!fs.existsSync(manifestPath)) return false;
+  try {
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    if (manifest.status === 'closed' || Boolean(manifest.closed_at)) return true;
+  } catch {
+    // ignore malformed manifest
+  }
+  if (!fs.existsSync(path.join(subdir, '.ar-active'))) return true;
+  return false;
+}
+
+function scanCandidateDir(subdir, now, maxAge, isWorktree = false) {
+  let stat;
+  try {
+    stat = fs.statSync(subdir);
+  } catch {
+    return null;
+  }
+  if (!stat.isDirectory()) return null;
+  if (isClosedRsiDir(subdir)) return null;
+
+  let files;
+  try {
+    files = fs.readdirSync(subdir);
+  } catch {
+    return null;
+  }
+
+  let stateFile = null;
+  let tsvFile = null;
+  let dirLatest = 0;
+
+  for (const f of files) {
+    if (f !== '.ar-active' && f !== 'orchestrator-state.json' && !f.endsWith('-results.tsv') && !f.endsWith('.tsv')) {
+      continue;
+    }
+    const fp = path.join(subdir, f);
+    let fstat;
+    try {
+      fstat = fs.statSync(fp);
+    } catch {
+      continue;
+    }
+    if (now - fstat.mtimeMs > maxAge) continue;
+    if (fstat.mtimeMs > dirLatest) dirLatest = fstat.mtimeMs;
+    if (f === 'orchestrator-state.json') stateFile = fp;
+    if (f.endsWith('.tsv')) tsvFile = fp;
+  }
+
+  if (dirLatest <= 0) return null;
+  return { dir: subdir, stateFile, tsvFile, mtime: dirLatest, isWorktree };
+}
+
 function findActiveRun(cwd, ttlMs) {
   if (process.env.AR_ACTIVE === '1') {
     return { dir: path.join(cwd, 'autoresearch'), stateFile: null, tsvFile: null };
@@ -39,58 +107,50 @@ function findActiveRun(cwd, ttlMs) {
     : Number(process.env.AR_ACTIVE_TTL_MS || 2 * 60 * 60 * 1000);
   const now = Date.now();
   const arDir = path.join(cwd, 'autoresearch');
-  let entries;
-  try {
-    entries = fs.readdirSync(arDir);
-  } catch {
-    return null;
-  }
 
   let best = null;
   let bestMtime = 0;
+  const seenDirs = new Set();
 
-  for (const name of entries) {
-    const subdir = path.join(arDir, name);
-    let stat;
-    try {
-      stat = fs.statSync(subdir);
-    } catch {
-      continue;
+  const consider = (cand) => {
+    if (!cand) return;
+    const key = realpathSafe(cand.dir);
+    if (seenDirs.has(key)) return;
+    seenDirs.add(key);
+    if (cand.mtime > bestMtime) {
+      bestMtime = cand.mtime;
+      best = {
+        dir: cand.dir,
+        stateFile: cand.stateFile,
+        tsvFile: cand.tsvFile,
+        ...(cand.isWorktree ? { isWorktree: true } : {}),
+      };
     }
-    if (!stat.isDirectory()) continue;
+  };
 
-    let files;
-    try {
-      files = fs.readdirSync(subdir);
-    } catch {
-      continue;
+  try {
+    for (const name of fs.readdirSync(arDir)) {
+      consider(scanCandidateDir(path.join(arDir, name), now, maxAge, false));
     }
+  } catch {
+    // arDir may not exist locally when running in a linked worktree
+  }
 
-    let stateFile = null;
-    let tsvFile = null;
-    let dirLatest = 0;
-
-    for (const f of files) {
-      if (f !== '.ar-active' && f !== 'orchestrator-state.json' && !f.endsWith('-results.tsv') && !f.endsWith('.tsv')) {
-        continue;
+  // Also inspect linked worktree runs registered by rsi-gate.mjs init
+  const regPath = path.join(arDir, '.worktree-runs.json');
+  try {
+    if (fs.existsSync(regPath)) {
+      const entries = JSON.parse(fs.readFileSync(regPath, 'utf8'));
+      if (Array.isArray(entries)) {
+        for (const entry of entries) {
+          if (entry && typeof entry.run_dir_abs === 'string') {
+            consider(scanCandidateDir(entry.run_dir_abs, now, maxAge, true));
+          }
+        }
       }
-      const fp = path.join(subdir, f);
-      let fstat;
-      try {
-        fstat = fs.statSync(fp);
-      } catch {
-        continue;
-      }
-      if (now - fstat.mtimeMs > maxAge) continue;
-      if (fstat.mtimeMs > dirLatest) dirLatest = fstat.mtimeMs;
-      if (f === 'orchestrator-state.json') stateFile = fp;
-      if (f.endsWith('.tsv')) tsvFile = fp;
     }
-
-    if (dirLatest > 0 && dirLatest > bestMtime) {
-      bestMtime = dirLatest;
-      best = { dir: subdir, stateFile, tsvFile };
-    }
+  } catch {
+    // ignore unreadable worktree registry
   }
 
   return best;

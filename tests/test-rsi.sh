@@ -451,11 +451,160 @@ assert_eq '{"decision":"allow"}' "$EG_READ_PERSIST_SIM" "eval-guard allows read_
 
 IC_OUT=$(run_hook "iteration-context.cjs" "{\"cwd\":\"$R1\",\"invocationNum\":2}")
 assert_contains 'sim_problems=1 sim_attempts=5' "$IC_OUT" "iteration-context injects sim_problems and sim_attempts counts"
+assert_contains 'eval_flags: --iteration --problem-id --action --predict-buckets --description' "$IC_OUT" "iteration-context injects RSI eval_flags reminder"
+
+# Dedup test: 2nd unchanged invocation returns {}, state change injects immediately
+IC_OUT2=$(run_hook "iteration-context.cjs" "{\"cwd\":\"$R1\",\"invocationNum\":3}")
+assert_eq "{}" "$IC_OUT2" "iteration-context deduplicates consecutive identical invocation"
 
 grep -q 'type_name="research"' "$SKILL_DIR/workflows/rsi-critic.py" \
   && grep -q 'causal_and_sim_consistency' "$SKILL_DIR/workflows/rsi-critic.py" \
   && pass "rsi-critic.py uses read-only type_name=research and checks causal_and_sim_consistency" \
   || fail "rsi-critic.py missing type_name=research or causal_and_sim_consistency"
+
+printf '\n--- Fixes Verification: CLI Flags, Help, Slim Manifest, Holdout Lock, Finalize, Worktree ---\n'
+
+# 1. --help / -h exits 0 and documents flags
+HELP_TOP=$(node "$RSI_GATE" --help)
+assert_contains "finalize" "$HELP_TOP" "--help documents finalize subcommand"
+HELP_EVAL=$(node "$RSI_GATE" evaluate --help)
+assert_contains "\-\-description" "$HELP_EVAL" "evaluate --help documents --description"
+
+# 2. Unknown flags like --hypothesis / --notes fail fast with exit 64 and hint without appending TSV/SIM rows
+BEFORE_TSV_LINES=$(wc -l < "$R1/autoresearch/rsi-run2/rsi-results.tsv")
+BAD_FLAG_OUT=""
+BAD_FLAG_CODE=0
+BAD_FLAG_OUT=$(cd "$R1" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-run2/rsi-manifest.json --iteration 2 --hypothesis "wrong flag" 2>&1) || BAD_FLAG_CODE=$?
+assert_eq 64 "$BAD_FLAG_CODE" "unknown --hypothesis flag exits 64"
+assert_contains "did you mean --description" "$BAD_FLAG_OUT" "unknown --hypothesis prints --description hint"
+AFTER_TSV_LINES=$(wc -l < "$R1/autoresearch/rsi-run2/rsi-results.tsv")
+assert_eq "$BEFORE_TSV_LINES" "$AFTER_TSV_LINES" "unknown flag does not append row to rsi-results.tsv"
+
+# 3. Slim manifest + initial-untracked.json sidecar + eval-guard denies editing it + rollback preserves pre-existing untracked
+R3="$TMP_ROOT/repo3"
+init_test_repo "$R3"
+mkdir -p "$R3/tmp_data" "$R3/holdout_dir"
+printf 'keep me\n' > "$R3/tmp_data/existing.txt"
+printf '{"secret":"holdout"}\n' > "$R3/holdout_dir/sealed.json"
+cat > "$R3/eval/holdout_eval.mjs" <<'EOF'
+import fs from 'node:fs';
+const s = JSON.parse(fs.readFileSync('holdout_dir/sealed.json', 'utf8'));
+const cfg = JSON.parse(fs.readFileSync('src/mod.json', 'utf8'));
+console.log(JSON.stringify({ metric: cfg.score, guard_passed: Boolean(s.secret), guard_metrics: { latency_ms: 40 } }));
+EOF
+git -C "$R3" add eval/holdout_eval.mjs && git -C "$R3" commit -q -m "add holdout eval"
+
+(cd "$R3" && node "$RSI_GATE" init \
+  --run-dir autoresearch/rsi-r3 \
+  --goal "Test slim manifest & holdout" \
+  --module mod3 \
+  --tier L2_GATED \
+  --scope "src/**" \
+  --metric accuracy \
+  --verify "node eval/verify.mjs" \
+  --guard-metric "latency_ms <= 100" \
+  --holdout "holdout_dir/**" \
+  --protect "holdout_dir/sealed.json" \
+  --holdout-cmd "node eval/holdout_eval.mjs" >/dev/null)
+
+node -e '
+const fs = require("fs");
+const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+if (Object.prototype.hasOwnProperty.call(m, "initial_untracked")) process.exit(1);
+if (m.initial_untracked_file !== "initial-untracked.json" || m.initial_untracked_count < 1) process.exit(1);
+if (m.status !== "active") process.exit(1);
+' "$R3/autoresearch/rsi-r3/rsi-manifest.json" && pass "init stores initial_untracked_file sidecar instead of inline array" || fail "slim manifest check failed"
+
+EG_INIT_UNTRACKED=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$R3\",\"toolCall\":{\"name\":\"write_file\",\"args\":{\"Path\":\"$R3/autoresearch/rsi-r3/initial-untracked.json\"}}}")
+assert_contains '"decision":"deny"' "$EG_INIT_UNTRACKED" "eval-guard denies hand-editing initial-untracked.json"
+
+# 4. eval-guard denies read_file on holdout path even when also listed in protected_hashes
+EG_READ_HOLDOUT=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$R3\",\"toolCall\":{\"name\":\"read_file\",\"args\":{\"Path\":\"$R3/holdout_dir/sealed.json\"}}}")
+assert_contains '"decision":"deny"' "$EG_READ_HOLDOUT" "eval-guard denies read_file on holdout even if protected_hashes includes it"
+
+# Rollback preserves pre-existing tmp_data/existing.txt and removes newly created untracked file
+(cd "$R3" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r3/rsi-manifest.json --baseline >/dev/null)
+printf 'temp\n' > "$R3/src/new_bad.json"
+printf '{"score":0.10,"guard_ok":true,"mode":"discard_worse"}\n' > "$R3/src/mod.json"
+(cd "$R3" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r3/rsi-manifest.json --iteration 1 --description "discard test" >/dev/null)
+[[ -f "$R3/tmp_data/existing.txt" && ! -f "$R3/src/new_bad.json" ]] \
+  && pass "rollback with initial-untracked.json preserves pre-existing untracked and deletes new untracked" \
+  || fail "rollback with initial-untracked.json failed"
+
+# Keep one improvement, inspect brief deltas & sim show regressed, then finalize
+printf '{"score":0.85,"guard_ok":true,"latency_ms":35,"mode":"fix_a_regress_b"}\n' > "$R3/src/mod.json"
+(cd "$R3" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r3/rsi-manifest.json --iteration 2 --problem-id new --problem-name "fix_a" --action add --predict-buckets "bucket_a" --description "improve mod" >/dev/null)
+SHOW_R3=$(cd "$R3" && node "$RSI_GATE" sim show --manifest autoresearch/rsi-r3/rsi-manifest.json --format md)
+assert_contains "regressed=\[.*bucket_b" "$SHOW_R3" "sim show displays regressed buckets"
+
+FIN_OUT=$(cd "$R3" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-r3/rsi-manifest.json)
+node -e '
+const fs = require("fs");
+const d = JSON.parse(process.argv[1]);
+if (!d.ok || d.status !== "closed" || !d.active_marker_removed) process.exit(1);
+if (!d.holdout_result || !d.holdout_result.ok || d.holdout_result.metric !== 0.85) process.exit(1);
+if (fs.existsSync(process.argv[2])) process.exit(1);
+const brief = fs.readFileSync(d.brief_path, "utf8");
+if (!brief.includes("Sealed Holdout Verification")) process.exit(1);
+if (!brief.includes("| Guard `latency_ms` | 50 | 35 | -15 |")) process.exit(1);
+if (!brief.includes("Fixed / Missed / Regr")) process.exit(1);
+' "$FIN_OUT" "$R3/autoresearch/rsi-r3/.ar-active" \
+  && pass "finalize executes one-shot holdout, closes run, removes .ar-active, and brief shows numeric Guard deltas & Regr" \
+  || fail "finalize / brief check failed"
+
+# After finalize, hooks deactivate immediately even with fresh TSV, and evaluate refuses
+EG_POST_FIN=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$R3\",\"toolCall\":{\"name\":\"read_file\",\"args\":{\"Path\":\"$R3/holdout_dir/sealed.json\"}}}")
+assert_eq '{"decision":"allow"}' "$EG_POST_FIN" "eval-guard deactivates immediately after finalize"
+IC_POST_FIN=$(run_hook "iteration-context.cjs" "{\"cwd\":\"$R3\",\"invocationNum\":4}")
+assert_eq "{}" "$IC_POST_FIN" "iteration-context deactivates immediately after finalize"
+
+POST_FIN_EVAL_CODE=0
+(cd "$R3" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r3/rsi-manifest.json --iteration 3 --description "after close" >/dev/null 2>&1) || POST_FIN_EVAL_CODE=$?
+assert_eq 2 "$POST_FIN_EVAL_CODE" "evaluate refuses on closed run"
+
+# 6. Linked git worktree detection, hook visibility from origin repo, sim publish sync, and finalize ledger sync
+R_WT_MAIN="$TMP_ROOT/repo_wt_main"
+R_WT_WORK="$TMP_ROOT/repo_wt_work"
+init_test_repo "$R_WT_MAIN"
+git -C "$R_WT_MAIN" worktree add -q -b rsi/wt-test "$R_WT_WORK" HEAD
+(cd "$R_WT_WORK" && node "$RSI_GATE" init \
+  --run-dir autoresearch/rsi-wt \
+  --goal "Worktree RSI test" \
+  --module wtmod \
+  --tier L2_GATED \
+  --scope "src/**" \
+  --metric accuracy \
+  --verify "node eval/verify.mjs" >/dev/null)
+
+[[ -f "$R_WT_MAIN/autoresearch/.worktree-runs.json" ]] \
+  && pass "worktree init registers pointer in origin repo autoresearch/.worktree-runs.json" \
+  || fail "worktree registry missing"
+
+EG_WT=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$R_WT_MAIN\",\"toolCall\":{\"name\":\"write_file\",\"args\":{\"Path\":\"$R_WT_WORK/autoresearch/rsi-wt/sim-memory.json\"}}}")
+assert_contains '"decision":"deny"' "$EG_WT" "eval-guard invoked with origin cwd detects and enforces linked worktree RSI run"
+
+IC_WT=$(run_hook "iteration-context.cjs" "{\"cwd\":\"$R_WT_MAIN\",\"invocationNum\":2}")
+assert_contains "\(worktree\)" "$IC_WT" "iteration-context invoked with origin cwd sees linked worktree RSI run"
+
+(cd "$R_WT_WORK" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-wt/rsi-manifest.json --baseline >/dev/null)
+printf '{"score":0.75,"guard_ok":true,"mode":"fix_a_regress_b"}\n' > "$R_WT_WORK/src/mod.json"
+(cd "$R_WT_WORK" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-wt/rsi-manifest.json --iteration 1 --problem-id new --problem-name "wt fix" --action add --predict-buckets "bucket_a" --description "wt gain" >/dev/null)
+PUB_WT=$(cd "$R_WT_WORK" && node "$RSI_GATE" sim publish --manifest autoresearch/rsi-wt/rsi-manifest.json)
+[[ -f "$R_WT_MAIN/autoresearch/sim/wtmod.json" ]] \
+  && pass "sim publish in worktree syncs persistent SIM to origin repo" \
+  || fail "worktree sim publish sync failed"
+
+FIN_WT=$(cd "$R_WT_WORK" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-wt/rsi-manifest.json)
+[[ -f "$R_WT_MAIN/autoresearch/rsi-wt/promotion-brief.md" && ! -f "$R_WT_MAIN/autoresearch/rsi-wt/.ar-active" && ! -f "$R_WT_MAIN/autoresearch/.worktree-runs.json" ]] \
+  && pass "finalize syncs worktree ledger back to origin repo and unregisters pointer" \
+  || fail "worktree finalize sync failed"
+
+# 9. fork-and-flush.py workflow includes origin_repo, symlink_paths, and tag.gpgsign=false
+grep -q "origin_repo" "$SKILL_DIR/workflows/fork-and-flush.py" \
+  && grep -q "symlink_paths" "$SKILL_DIR/workflows/fork-and-flush.py" \
+  && grep -q "tag.gpgsign=false" "$SKILL_DIR/workflows/fork-and-flush.py" \
+  && pass "fork-and-flush.py supports origin_repo, symlink_paths, and tag.gpgsign=false" \
+  || fail "fork-and-flush.py missing worktree/gpg fixes"
 
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

@@ -4,7 +4,9 @@
 // iteration/metric and safety invariants) only when an autoresearch run is active.
 // Always fails open on unexpected errors.
 
+const crypto = require('crypto');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const {
   isEnabled,
@@ -18,6 +20,38 @@ const {
 
 const HOOK_NAME = 'iteration-context';
 
+function realpathSafe(p) {
+  try {
+    return fs.realpathSync(path.resolve(p));
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+function shouldSkipDuplicate(activeDir, fingerprint) {
+  if (process.env.AR_DISABLE_DEDUP === '1') return false;
+  try {
+    const key = crypto.createHash('sha256').update(realpathSafe(activeDir)).digest('hex').slice(0, 16);
+    const cachePath = path.join(os.tmpdir(), `ar-ic-${key}.json`);
+    let prev = null;
+    if (fs.existsSync(cachePath)) {
+      try {
+        prev = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+      } catch {
+        prev = null;
+      }
+    }
+    if (prev && prev.fingerprint === fingerprint && (prev.skips || 0) < 4) {
+      fs.writeFileSync(cachePath, JSON.stringify({ fingerprint, skips: (prev.skips || 0) + 1 }), 'utf8');
+      return true;
+    }
+    fs.writeFileSync(cachePath, JSON.stringify({ fingerprint, skips: 0 }), 'utf8');
+  } catch {
+    // non-fatal
+  }
+  return false;
+}
+
 try {
   if (!isEnabled(HOOK_NAME)) emitInvocationNoop();
 
@@ -29,7 +63,7 @@ try {
   if (!active) emitInvocationNoop();
 
   const relDir = path.relative(cwd, active.dir) || 'autoresearch';
-  const parts = [`[autoresearch active: ${relDir}]`];
+  const parts = [`[autoresearch active: ${relDir}${active.isWorktree ? ' (worktree)' : ''}]`];
 
   if (active.stateFile) {
     try {
@@ -72,6 +106,7 @@ try {
     }
   }
 
+  const isRsiRun = fs.existsSync(path.join(active.dir, 'rsi-manifest.json'));
   const simFilePath = path.join(active.dir, 'sim-memory.json');
   if (fs.existsSync(simFilePath)) {
     try {
@@ -82,8 +117,16 @@ try {
     } catch { /* ignore unreadable sim */ }
   }
 
+  if (isRsiRun) {
+    parts.push('eval_flags: --iteration --problem-id --action --predict-buckets --description');
+  }
   parts.push('Invariants: keep holdout sets untouched; never push/deploy without explicit approval.');
-  emitInjectSystemMessage(parts.join(' | '));
+
+  const msg = parts.join(' | ');
+  if (shouldSkipDuplicate(active.dir, msg)) {
+    emitInvocationNoop();
+  }
+  emitInjectSystemMessage(msg);
 } catch {
   emitInvocationNoop();
 }

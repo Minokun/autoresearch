@@ -13,6 +13,7 @@
 //   rsi-gate.mjs sim <show|merge|consolidate|publish> --manifest <path> [options]
 //   rsi-gate.mjs critic-packet --manifest <path> [--max-diff-chars 40000] [--max-verifier-chars 8000] [--max-sim-chars 12000]
 //   rsi-gate.mjs brief --manifest <path> [--critic <path>] [--out <path>]
+//   rsi-gate.mjs finalize --manifest <path> [--holdout-cmd <cmd>] [--skip-holdout] [--sync-to <dir>] [--force]
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -405,15 +406,143 @@ function extractExistingFilesFromCmd(cmd, repoRoot) {
   return Array.from(new Set(found));
 }
 
-function parseCliFlags(argv, repeatableKeys = []) {
+const DEFAULT_BOOLEAN_FLAGS = new Set([
+  'baseline',
+  'no-commit',
+  'no-rollback',
+  'allow-dirty',
+  'no-sim',
+  'force',
+  'skip-holdout',
+  'help',
+]);
+
+const SUBCOMMAND_HELP = {
+  init: [
+    'Usage: rsi-gate.mjs init --run-dir <dir> --goal <text> --scope <glob> --metric <name> --verify <cmd> [options]',
+    '',
+    'Required:',
+    '  --run-dir <dir>              Run artifact directory inside repo (e.g. autoresearch/rsi-261202-1100)',
+    '  --goal <text>                Optimization goal description',
+    '  --scope <glob>               Editable file globs (comma-separated or repeatable)',
+    '  --metric <name>              Primary metric name',
+    '  --verify <cmd>               Fast search-fold evaluator command',
+    '',
+    'Optional:',
+    '  --module <slug>              Module identifier for SIM (default: derived from scope)',
+    '  --tier <L1_AUTO|L2_GATED>    Autonomy tier (default: L2_GATED)',
+    '  --direction <dir>            higher_is_better (default) | lower_is_better',
+    '  --min-delta <num>            Minimum Verify gain required (default: 0)',
+    '  --confirm <cmd>              Confirmation evaluator command (supports {seed})',
+    '  --confirm-seeds <list>       Comma-separated seeds for multi-seed 1.5σ check',
+    '  --confirm-min-delta <num>    Minimum Confirm gain required (default: 0)',
+    '  --guard <cmd>                Guard test/contract command',
+    '  --guard-metric <rules>       Guard-Metric bounds joined by ";" or repeatable',
+    '  --protect <paths>            Extra evaluator/fixture paths to SHA256-lock',
+    '  --holdout <patterns>         Holdout path/glob patterns forbidden from reads/writes',
+    '  --holdout-cmd <cmd>          One-shot sealed holdout command executed only by finalize',
+    '  --dataset <label>            Dataset/split label for SIM provenance (default: default)',
+    '  --policy <label>             Active model/policy label for SIM provenance',
+    '  --carry-sim <auto|none|path> Carry prior SIM memory (default: auto)',
+    '  --timeout <sec>              Per-command timeout in seconds (default: 300)',
+    '  --iterations <N>             Bounded iteration budget (default: 20)',
+    '  --allow-dirty                Allow starting on dirty tracked files (locks pre-existing edits)',
+  ],
+  'check-scope': [
+    'Usage: rsi-gate.mjs check-scope --manifest <path>',
+  ],
+  rollback: [
+    'Usage: rsi-gate.mjs rollback --manifest <path>',
+  ],
+  evaluate: [
+    'Usage: rsi-gate.mjs evaluate --manifest <path> (--baseline | --iteration <N>) [options]',
+    '',
+    'Required:',
+    '  --manifest <path>            Path to rsi-manifest.json',
+    '  --baseline                   Evaluate initial baseline (iteration 0)',
+    '  --iteration <N>              Iteration number (>= 1)',
+    '',
+    'Optional:',
+    '  --description <text>         Hypothesis + knob description (NOT --hypothesis / --notes)',
+    '  --problem-id <P_k|new>       Existing SIM problem ID (or "new")',
+    '  --problem-name <text>        Concise root-cause hypothesis when opening a problem',
+    '  --action <kind>              add (default) | revise | replace | remove',
+    '  --predict-buckets <list>     Comma-separated/repeatable predicted error buckets',
+    '  --predict-cases <list>       Comma-separated/repeatable predicted failing case IDs',
+    '  --no-commit                  Skip git commit on keep',
+    '  --no-rollback                Skip automatic rollback on discard/fail',
+    '  --no-sim                     Skip recording attempt into sim-memory.json',
+  ],
+  sim: [
+    'Usage: rsi-gate.mjs sim <show|merge|consolidate|publish> --manifest <path> [options]',
+    '',
+    'Subcommands:',
+    '  show         --manifest <path> [--format md|json] [--max-attempts 6]',
+    '  merge        --manifest <path> --from <P_a> --into <P_b>',
+    '  consolidate  --manifest <path> [--max-attempts-per-problem 6]',
+    '  publish      --manifest <path> [--out <path>] [--force]',
+  ],
+  'critic-packet': [
+    'Usage: rsi-gate.mjs critic-packet --manifest <path> [--max-diff-chars 40000] [--max-verifier-chars 8000] [--max-sim-chars 12000]',
+  ],
+  brief: [
+    'Usage: rsi-gate.mjs brief --manifest <path> [--critic <path>] [--out <path>]',
+  ],
+  finalize: [
+    'Usage: rsi-gate.mjs finalize --manifest <path> [options]',
+    '',
+    'Closes the RSI run, removes .ar-active, optionally executes one-shot --holdout-cmd,',
+    'regenerates promotion-brief.md, and syncs run artifacts back to origin repo if in a worktree.',
+    '',
+    'Options:',
+    '  --manifest <path>            Path to rsi-manifest.json (required)',
+    '  --holdout-cmd <cmd>          Override/supply sealed holdout command to run once',
+    '  --skip-holdout               Close run without running manifest.holdout_cmd',
+    '  --sync-to <dir>              Target repo root to copy run ledger artifacts into',
+    '  --force                      Proceed even if protected_hashes integrity check fails',
+  ],
+};
+
+function printHelp(subcmd) {
+  const key = subcmd ? String(subcmd).trim() : '';
+  if (key && SUBCOMMAND_HELP[key]) {
+    console.log(SUBCOMMAND_HELP[key].join('\n'));
+    return;
+  }
+  console.log([
+    'Usage: rsi-gate.mjs <subcommand> [options]',
+    '',
+    'Subcommands:',
+    '  init            Initialize rsi-manifest.json, initial-untracked.json, sim-memory.json, .ar-active',
+    '  check-scope     Verify scope whitelist and protected_hashes integrity',
+    '  rollback        Revert modified tracked files & newly created untracked files',
+    '  evaluate        Run Verify -> Confirm -> Guard gates, SIM attribution, and atomic commit/rollback',
+    '  sim             Manage Self-Improvement Memory: show | merge | consolidate | publish',
+    '  critic-packet   Generate deterministic audit bundle for Independent Critic',
+    '  brief           Generate 1-page promotion-brief.md',
+    '  finalize        Execute optional one-shot holdout, close run, remove .ar-active, sync worktree ledger',
+    '',
+    "Run 'rsi-gate.mjs <subcommand> --help' for exact flags.",
+  ].join('\n'));
+}
+
+function parseCliFlags(argv, options = {}) {
+  const cfg = Array.isArray(options) ? { repeatableKeys: options } : (options || {});
+  const rep = new Set(cfg.repeatableKeys || []);
+  const allowedKeys = cfg.allowedKeys ? new Set(cfg.allowedKeys) : null;
+  const booleanKeys = cfg.booleanKeys ? new Set(cfg.booleanKeys) : DEFAULT_BOOLEAN_FLAGS;
+  const subcommand = cfg.subcommand || 'rsi-gate';
   const flags = {};
-  const rep = new Set(repeatableKeys);
   for (const k of rep) flags[k] = [];
 
   for (let i = 0; i < argv.length; i++) {
     const tok = argv[i];
+    if (tok === '-h' || tok === '--help') {
+      flags.help = true;
+      continue;
+    }
     if (!tok.startsWith('--')) {
-      die(`Unexpected positional argument: ${tok}`);
+      die(`Unexpected positional argument: ${tok}`, 64);
     }
     const eq = tok.indexOf('=');
     let key;
@@ -423,12 +552,19 @@ function parseCliFlags(argv, repeatableKeys = []) {
       val = tok.slice(eq + 1);
     } else {
       key = tok.slice(2);
-      if (['baseline', 'no-commit', 'no-rollback', 'allow-dirty', 'no-sim', 'force'].includes(key)) {
+      if (booleanKeys.has(key)) {
         val = true;
       } else {
-        if (i + 1 >= argv.length) die(`Missing value for --${key}`);
+        if (i + 1 >= argv.length) die(`Missing value for --${key}`, 64);
         val = argv[++i];
       }
+    }
+    if (allowedKeys && !allowedKeys.has(key)) {
+      const hint = (key === 'hypothesis' || key === 'notes')
+        ? ' (did you mean --description?)'
+        : '';
+      const allowedList = Array.from(allowedKeys).sort().map((k) => `--${k}`).join(', ');
+      die(`Unknown flag --${key} for '${subcommand}'${hint}. Allowed flags: ${allowedList}`, 64);
     }
     if (rep.has(key)) {
       flags[key].push(val);
@@ -876,10 +1012,12 @@ function summarizeSimForAudit(sim, currentRunDir) {
     let keptCount = 0;
     let fixedCount = 0;
     let missedCount = 0;
+    let regressedCount = 0;
     for (const a of attempts) {
       if (a.accepted) keptCount += 1;
       fixedCount += (a.fixed || []).length;
       missedCount += (a.missed || []).length;
+      regressedCount += (a.regressed || []).length;
       if (a.accepted && (!currentRunDir || a.run_dir === currentRunDir)) {
         if (!currentRunDir || a.run_dir === currentRunDir) currentRunKept += 1;
         if ((a.predicted || []).length > 0 && (a.fixed || []).length === 0 && (a.missed || []).length > 0) {
@@ -904,6 +1042,7 @@ function summarizeSimForAudit(sim, currentRunDir) {
       kept_count: keptCount,
       fixed_total: fixedCount,
       missed_total: missedCount,
+      regressed_total: regressedCount,
       archived_rejected_count: p.archived_rejected_count || 0,
       latest_status: latest ? latest.status : 'none',
       latest_action: latest ? latest.action : '-',
@@ -953,21 +1092,97 @@ function renderSimMarkdown(sim, maxAttemptsPerProblem = 6) {
       const pred = (a.predicted || []).join(', ') || '-';
       const fixed = (a.fixed || []).join(', ') || '-';
       const missed = (a.missed || []).join(', ') || '-';
+      const regr = (a.regressed || []).length ? ` regressed=[${a.regressed.join(', ')}]` : '';
       const unv = (a.unverified || []).length ? ` | unverified=[${a.unverified.join(', ')}]` : '';
       const files = (a.files || []).join(', ') || '-';
       lines.push(
         `- **r${a.round}** [${a.status} / ${a.action || 'add'}] (${prov.dataset || 'default'} | ${prov.policy || 'unspecified'} | Δ=${a.delta ?? '-'}) ` +
-        `files=\`${files}\` | pred=[${pred}] → fixed=[${fixed}] missed=[${missed}]${unv} — ${a.what}`
+        `files=\`${files}\` | pred=[${pred}] → fixed=[${fixed}] missed=[${missed}]${regr}${unv} — ${a.what}`
       );
     }
   }
   return lines.join('\n');
 }
 
+function loadInitialUntracked(manifest) {
+  if (manifest.initial_untracked_file && manifest.repo_root && manifest.run_dir) {
+    const fp = path.resolve(manifest.repo_root, manifest.run_dir, manifest.initial_untracked_file);
+    if (fs.existsSync(fp)) {
+      try {
+        const arr = JSON.parse(fs.readFileSync(fp, 'utf8'));
+        if (Array.isArray(arr)) return new Set(arr.map(toPosix));
+      } catch {
+        // fall through to inline fallback
+      }
+    }
+  }
+  return new Set((manifest.initial_untracked || []).map(toPosix));
+}
+
+function detectOriginRepoRoot(repoRoot) {
+  const gitDirRes = runGit(['rev-parse', '--git-dir'], repoRoot);
+  const commonDirRes = runGit(['rev-parse', '--git-common-dir'], repoRoot);
+  if (gitDirRes.status !== 0 || commonDirRes.status !== 0) return null;
+  const gitDirAbs = realpathSafe(path.resolve(repoRoot, gitDirRes.stdout.trim()));
+  const commonDirAbs = realpathSafe(path.resolve(repoRoot, commonDirRes.stdout.trim()));
+  if (gitDirAbs === commonDirAbs) return null;
+  return realpathSafe(path.dirname(commonDirAbs));
+}
+
+function worktreeRegistryPath(originRepoRoot) {
+  return path.join(originRepoRoot, 'autoresearch', '.worktree-runs.json');
+}
+
+function registerWorktreeRun(originRepoRoot, runDirAbs, repoRoot) {
+  if (!originRepoRoot) return;
+  try {
+    const regPath = worktreeRegistryPath(originRepoRoot);
+    fs.mkdirSync(path.dirname(regPath), { recursive: true });
+    let entries = [];
+    if (fs.existsSync(regPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(regPath, 'utf8'));
+        if (Array.isArray(parsed)) entries = parsed;
+      } catch {
+        entries = [];
+      }
+    }
+    const targetNorm = realpathSafe(runDirAbs);
+    entries = entries.filter((e) => e && typeof e.run_dir_abs === 'string' && realpathSafe(e.run_dir_abs) !== targetNorm && fs.existsSync(e.run_dir_abs));
+    entries.push({
+      run_dir_abs: targetNorm,
+      repo_root: realpathSafe(repoRoot),
+      created_at: new Date().toISOString(),
+    });
+    fs.writeFileSync(regPath, JSON.stringify(entries, null, 2) + '\n', 'utf8');
+  } catch {
+    // non-fatal
+  }
+}
+
+function unregisterWorktreeRun(originRepoRoot, runDirAbs) {
+  if (!originRepoRoot) return;
+  try {
+    const regPath = worktreeRegistryPath(originRepoRoot);
+    if (!fs.existsSync(regPath)) return;
+    const parsed = JSON.parse(fs.readFileSync(regPath, 'utf8'));
+    if (!Array.isArray(parsed)) return;
+    const targetNorm = realpathSafe(runDirAbs);
+    const remaining = parsed.filter((e) => e && typeof e.run_dir_abs === 'string' && realpathSafe(e.run_dir_abs) !== targetNorm && fs.existsSync(e.run_dir_abs));
+    if (remaining.length === 0) {
+      fs.rmSync(regPath, { force: true });
+    } else {
+      fs.writeFileSync(regPath, JSON.stringify(remaining, null, 2) + '\n', 'utf8');
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
 function computeScopeCheck(manifest) {
   const repoRoot = manifest.repo_root;
   const runDirRel = toPosix(manifest.run_dir);
-  const initialUntracked = new Set((manifest.initial_untracked || []).map(toPosix));
+  const initialUntracked = loadInitialUntracked(manifest);
   const initialDirty = manifest.initial_tracked_dirty || {};
 
   const tamperedFiles = [];
@@ -1034,7 +1249,7 @@ function computeScopeCheck(manifest) {
 function performRollback(manifest) {
   const repoRoot = manifest.repo_root;
   const runDirRel = toPosix(manifest.run_dir);
-  const initialUntracked = new Set((manifest.initial_untracked || []).map(toPosix));
+  const initialUntracked = loadInitialUntracked(manifest);
   const initialDirty = manifest.initial_tracked_dirty || {};
   const st = gitStatusPorcelain(repoRoot);
 
@@ -1071,7 +1286,20 @@ function performRollback(manifest) {
 }
 
 function cmdInit(argv) {
-  const flags = parseCliFlags(argv, ['scope', 'guard-metric', 'protect', 'holdout', 'confirm-seeds']);
+  const flags = parseCliFlags(argv, {
+    subcommand: 'init',
+    repeatableKeys: ['scope', 'guard-metric', 'protect', 'holdout', 'confirm-seeds'],
+    allowedKeys: [
+      'run-dir', 'goal', 'module', 'tier', 'scope', 'metric', 'direction',
+      'min-delta', 'confirm-min-delta', 'verify', 'confirm', 'confirm-seeds',
+      'guard', 'guard-metric', 'protect', 'holdout', 'holdout-cmd', 'dataset',
+      'policy', 'carry-sim', 'timeout', 'iterations', 'allow-dirty',
+    ],
+  });
+  if (flags.help) {
+    printHelp('init');
+    process.exit(0);
+  }
   if (!flags['run-dir']) die('--run-dir is required');
   if (!flags.goal) die('--goal is required');
   if (!flags.metric) die('--metric is required');
@@ -1093,7 +1321,8 @@ function cmdInit(argv) {
   const cwd = process.cwd();
   const topRes = runGit(['rev-parse', '--show-toplevel'], cwd);
   if (topRes.status !== 0) die('Current directory is not inside a git repository');
-  const repoRoot = topRes.stdout.trim();
+  const repoRoot = realpathSafe(topRes.stdout.trim());
+  const originRepoRoot = detectOriginRepoRoot(repoRoot);
 
   const shaRes = runGit(['rev-parse', 'HEAD'], repoRoot);
   if (shaRes.status !== 0) die('Repository has no commits (HEAD unresolvable)');
@@ -1123,16 +1352,19 @@ function cmdInit(argv) {
   }
 
   const initialUntracked = st.untracked.filter((f) => !isIgnoredMetaPath(f, runDirRel));
+  const initialUntrackedFile = 'initial-untracked.json';
 
   const guardMetricRules = splitListValues(flags['guard-metric'], ';');
   const explicitProtect = splitListValues(flags.protect, ',');
   const holdoutPatterns = splitListValues(flags.holdout, ',');
   const confirmSeeds = splitListValues(flags['confirm-seeds'], ',');
+  const holdoutCmd = flags['holdout-cmd'] ? String(flags['holdout-cmd']).trim() : null;
 
   const cmdRefs = [
     ...extractExistingFilesFromCmd(flags.verify, repoRoot),
     ...extractExistingFilesFromCmd(flags.confirm, repoRoot),
     ...extractExistingFilesFromCmd(flags.guard, repoRoot),
+    ...extractExistingFilesFromCmd(holdoutCmd, repoRoot),
   ];
   const protectPaths = Array.from(new Set([...explicitProtect.map(toPosix), ...cmdRefs]));
   const protectedHashes = {};
@@ -1150,13 +1382,16 @@ function cmdInit(argv) {
   const simFile = 'sim-memory.json';
 
   const manifest = {
-    version: '1.2.0',
+    version: '1.3.0',
+    status: 'active',
+    closed_at: null,
     goal: flags.goal,
     module: moduleName,
     dataset,
     policy,
     tier,
     repo_root: repoRoot,
+    ...(originRepoRoot ? { origin_repo_root: originRepoRoot } : {}),
     run_dir: runDirRel,
     sim_file: simFile,
     branch,
@@ -1173,8 +1408,11 @@ function cmdInit(argv) {
     guard_metric_rules: guardMetricRules,
     protected_hashes: protectedHashes,
     holdout_patterns: holdoutPatterns,
+    holdout_cmd: holdoutCmd,
+    holdout_result: null,
     initial_tracked_dirty: initialTrackedDirty,
-    initial_untracked: initialUntracked,
+    initial_untracked_file: initialUntrackedFile,
+    initial_untracked_count: initialUntracked.length,
     timeout_sec: Number(flags.timeout ?? 300),
     max_iterations: Number(flags.iterations ?? 20),
     created_at: new Date().toISOString(),
@@ -1189,6 +1427,9 @@ function cmdInit(argv) {
     const candidate = defaultSimPathForModule(repoRoot, moduleName);
     if (fs.existsSync(candidate)) {
       sourceSimAbs = candidate;
+    } else if (originRepoRoot) {
+      const originCandidate = defaultSimPathForModule(originRepoRoot, moduleName);
+      if (fs.existsSync(originCandidate)) sourceSimAbs = originCandidate;
     }
   } else if (carryModeRaw.toLowerCase() !== 'none' && carryModeRaw !== '') {
     const resolvedCwd = path.resolve(cwd, carryModeRaw);
@@ -1216,13 +1457,18 @@ function cmdInit(argv) {
   }
 
   const manifestPath = path.join(absRunDir, 'rsi-manifest.json');
+  const initialUntrackedPath = path.join(absRunDir, initialUntrackedFile);
   const simPath = path.join(absRunDir, simFile);
   const activePath = path.join(absRunDir, '.ar-active');
   const resultsTsv = path.join(absRunDir, 'rsi-results.tsv');
 
+  fs.writeFileSync(initialUntrackedPath, JSON.stringify(initialUntracked) + '\n', 'utf8');
   saveManifest(manifestPath, manifest);
   saveSim(simPath, sim);
   fs.writeFileSync(activePath, new Date().toISOString() + '\n', 'utf8');
+  if (originRepoRoot) {
+    registerWorktreeRun(originRepoRoot, absRunDir, repoRoot);
+  }
   fs.writeFileSync(
     resultsTsv,
     `# metric_direction: ${direction}\n` +
@@ -1241,6 +1487,7 @@ function cmdInit(argv) {
         sim_problems_count: sim.problems.length,
         protected_count: Object.keys(protectedHashes).length,
         protected_hashes: protectedHashes,
+        ...(originRepoRoot ? { origin_repo_root: originRepoRoot } : {}),
       },
       null,
       2
@@ -1249,7 +1496,8 @@ function cmdInit(argv) {
 }
 
 function cmdCheckScope(argv) {
-  const flags = parseCliFlags(argv);
+  const flags = parseCliFlags(argv, { subcommand: 'check-scope', allowedKeys: ['manifest'] });
+  if (flags.help) { printHelp('check-scope'); process.exit(0); }
   if (!flags.manifest) die('--manifest is required');
   const { manifest } = loadManifest(flags.manifest);
   const res = computeScopeCheck(manifest);
@@ -1258,7 +1506,8 @@ function cmdCheckScope(argv) {
 }
 
 function cmdRollback(argv) {
-  const flags = parseCliFlags(argv);
+  const flags = parseCliFlags(argv, { subcommand: 'rollback', allowedKeys: ['manifest'] });
+  if (flags.help) { printHelp('rollback'); process.exit(0); }
   if (!flags.manifest) die('--manifest is required');
   const { manifest } = loadManifest(flags.manifest);
   const res = performRollback(manifest);
@@ -1266,9 +1515,24 @@ function cmdRollback(argv) {
 }
 
 function cmdEvaluate(argv) {
-  const flags = parseCliFlags(argv, ['predict-buckets', 'predict-cases']);
+  const flags = parseCliFlags(argv, {
+    subcommand: 'evaluate',
+    repeatableKeys: ['predict-buckets', 'predict-cases'],
+    allowedKeys: [
+      'manifest', 'baseline', 'iteration', 'description', 'no-commit',
+      'no-rollback', 'no-sim', 'problem-id', 'problem-name', 'action',
+      'predict-buckets', 'predict-cases',
+    ],
+  });
+  if (flags.help) {
+    printHelp('evaluate');
+    process.exit(0);
+  }
   if (!flags.manifest) die('--manifest is required');
   const { manifestPath, manifest } = loadManifest(flags.manifest);
+  if (manifest.status === 'closed' || manifest.closed_at) {
+    die('RSI run is already closed (finalized). Start a new run with init.');
+  }
 
   const isBaseline = Boolean(flags.baseline);
   const noCommit = Boolean(flags['no-commit']);
@@ -1787,10 +2051,30 @@ function cmdEvaluate(argv) {
 
 function cmdSim(argv) {
   const action = argv[0];
-  if (!action || action.startsWith('--')) {
+  if (!action || action === '--help' || action === '-h' || action === 'help') {
+    printHelp('sim');
+    process.exit(0);
+  }
+  if (action.startsWith('--')) {
     die('Usage: rsi-gate.mjs sim {show|merge|consolidate|publish} --manifest <path> [options]', 64);
   }
-  const flags = parseCliFlags(argv.slice(1));
+  const simAllowedByAction = {
+    show: ['manifest', 'format', 'max-attempts'],
+    merge: ['manifest', 'from', 'into'],
+    consolidate: ['manifest', 'max-attempts-per-problem'],
+    publish: ['manifest', 'out', 'force'],
+  };
+  if (!Object.prototype.hasOwnProperty.call(simAllowedByAction, action)) {
+    die(`Unknown sim subcommand: ${action}. Expected show|merge|consolidate|publish`, 64);
+  }
+  const flags = parseCliFlags(argv.slice(1), {
+    subcommand: `sim ${action}`,
+    allowedKeys: simAllowedByAction[action],
+  });
+  if (flags.help) {
+    printHelp('sim');
+    process.exit(0);
+  }
   if (!flags.manifest) die('--manifest is required');
   const { manifest } = loadManifest(flags.manifest);
   const simPath = simPathForManifest(manifest);
@@ -1928,12 +2212,22 @@ function cmdSim(argv) {
       ? path.resolve(flags.out)
       : defaultSimPathForModule(manifest.repo_root, manifest.module);
     saveSim(outPath, sim);
+    let syncedOriginSim = null;
+    if (
+      !flags.out &&
+      manifest.origin_repo_root &&
+      realpathSafe(manifest.origin_repo_root) !== realpathSafe(manifest.repo_root)
+    ) {
+      syncedOriginSim = defaultSimPathForModule(manifest.origin_repo_root, manifest.module);
+      saveSim(syncedOriginSim, sim);
+    }
     const totalAttempts = (sim.problems || []).reduce((acc, p) => acc + ((p.attempts && p.attempts.length) || 0), 0);
     console.log(
       JSON.stringify(
         {
           ok: true,
           published_to: outPath,
+          ...(syncedOriginSim ? { synced_origin_sim: syncedOriginSim } : {}),
           problems_count: (sim.problems || []).length,
           total_attempts: totalAttempts,
         },
@@ -1943,12 +2237,17 @@ function cmdSim(argv) {
     );
     return;
   }
-
-  die(`Unknown sim subcommand: ${action}. Expected show|merge|consolidate|publish`, 64);
 }
 
 function cmdCriticPacket(argv) {
-  const flags = parseCliFlags(argv);
+  const flags = parseCliFlags(argv, {
+    subcommand: 'critic-packet',
+    allowedKeys: ['manifest', 'max-diff-chars', 'max-verifier-chars', 'max-sim-chars'],
+  });
+  if (flags.help) {
+    printHelp('critic-packet');
+    process.exit(0);
+  }
   if (!flags.manifest) die('--manifest is required');
   const { manifest } = loadManifest(flags.manifest);
 
@@ -2053,14 +2352,20 @@ function cmdCriticPacket(argv) {
   );
 }
 
-function cmdBrief(argv) {
-  const flags = parseCliFlags(argv);
-  if (!flags.manifest) die('--manifest is required');
-  const { manifest } = loadManifest(flags.manifest);
+function formatNumericDelta(baseVal, incVal) {
+  if (typeof baseVal !== 'number' || typeof incVal !== 'number') return '-';
+  if (!Number.isFinite(baseVal) || !Number.isFinite(incVal)) return '-';
+  const diff = incVal - baseVal;
+  if (Math.abs(diff) < 1e-12) return '0';
+  const rounded = Number(diff.toFixed(6));
+  const str = String(rounded);
+  return rounded > 0 ? `+${str}` : str;
+}
 
+function generateBrief(manifest, opts = {}) {
   const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
   const tsvPath = path.join(runDirAbs, 'rsi-results.tsv');
-  const outPath = flags.out ? path.resolve(flags.out) : path.join(runDirAbs, 'promotion-brief.md');
+  const outPath = opts.out ? path.resolve(opts.out) : path.join(runDirAbs, 'promotion-brief.md');
 
   // Re-verify protected evaluator SHA256 hashes
   const tampered = [];
@@ -2093,8 +2398,8 @@ function cmdBrief(argv) {
   }
 
   let critic = null;
-  const criticPath = flags.critic
-    ? path.resolve(flags.critic)
+  const criticPath = opts.critic
+    ? path.resolve(opts.critic)
     : path.join(runDirAbs, 'critic-report.json');
   if (fs.existsSync(criticPath)) {
     try {
@@ -2117,6 +2422,7 @@ function cmdBrief(argv) {
   linesOut.push(`# RSI Promotion Brief — \`${manifest.module}\``);
   linesOut.push('');
   linesOut.push(`- **Goal**: ${manifest.goal}`);
+  linesOut.push(`- **Status**: \`${manifest.status || 'active'}\`${manifest.closed_at ? ` (closed at \`${manifest.closed_at}\`)` : ''}`);
   linesOut.push(`- **Autonomy Tier**: \`${manifest.tier}\``);
   linesOut.push(`- **Branch**: \`${manifest.branch}\``);
   linesOut.push(`- **Commit Range**: \`${String(base.sha).slice(0, 12)}\` → \`${String(inc.sha).slice(0, 12)}\``);
@@ -2128,17 +2434,32 @@ function cmdBrief(argv) {
   linesOut.push('|---|---:|---:|---:|');
   linesOut.push(`| Primary (\`${manifest.metric}\`, ${manifest.direction}) | ${base.metric ?? 'N/A'} | ${inc.metric ?? 'N/A'} | ${totalDelta !== null ? `${totalDelta >= 0 ? '+' : ''}${totalDelta.toFixed(6)} (${pctChange})` : 'N/A'} |`);
   if (manifest.confirm_cmd) {
-    linesOut.push(`| Confirm | ${base.confirm_metric ?? 'pass'} | ${inc.confirm_metric ?? 'pass'} | - |`);
+    linesOut.push(`| Confirm | ${base.confirm_metric ?? 'pass'} | ${inc.confirm_metric ?? 'pass'} | ${formatNumericDelta(base.confirm_metric, inc.confirm_metric)} |`);
   }
   const allGmKeys = Array.from(new Set([...Object.keys(base.guard_metrics || {}), ...Object.keys(inc.guard_metrics || {})]));
   for (const k of allGmKeys) {
     const bv = base.guard_metrics?.[k] ?? '-';
     const iv = inc.guard_metrics?.[k] ?? '-';
-    linesOut.push(`| Guard \`${k}\` | ${bv} | ${iv} | - |`);
+    linesOut.push(`| Guard \`${k}\` | ${bv} | ${iv} | ${formatNumericDelta(bv, iv)} |`);
   }
   if (manifest.guard_metric_rules?.length) {
     linesOut.push('');
     linesOut.push(`- **Enforced Guard-Metric Bounds**: \`${manifest.guard_metric_rules.join(' ; ')}\``);
+  }
+  if (manifest.holdout_result) {
+    const hr = manifest.holdout_result;
+    linesOut.push('');
+    linesOut.push('### Sealed Holdout Verification (One-Shot)');
+    linesOut.push('');
+    linesOut.push(`- **Executed At**: \`${hr.executed_at || '-'}\` (runtime: ${hr.runtime_sec ?? '-'}s)`);
+    linesOut.push(`- **Outcome**: ${hr.ok ? 'PASS' : 'FAIL'} (exit=${hr.exit_code}, guard_passed=${hr.guard_passed})`);
+    if (hr.metric !== null && hr.metric !== undefined) {
+      linesOut.push(`- **Holdout Metric**: \`${hr.metric}\``);
+    }
+    const gmEntries = Object.entries(hr.guard_metrics || {});
+    if (gmEntries.length > 0) {
+      linesOut.push(`- **Holdout Guard Metrics**: ${gmEntries.map(([k, v]) => `\`${k}=${v}\``).join(', ')}`);
+    }
   }
   linesOut.push('');
   linesOut.push('## 2. Iteration Ledger');
@@ -2177,10 +2498,10 @@ function cmdBrief(argv) {
       linesOut.push(`> **Causal Warning**: ${simSummary.zero_hit_kept_attempts.length} kept attempt(s) in this run missed all predicted targets (${simSummary.zero_hit_kept_attempts.map((z) => `${z.problem_id}@r${z.round}`).join(', ')}). Verify against noise/Goodhart.`);
     }
     linesOut.push('');
-    linesOut.push('| ID | Root Cause | Kept / Total | Pred Fixed / Missed | Latest Status |');
+    linesOut.push('| ID | Root Cause | Kept / Total | Fixed / Missed / Regr | Latest Status |');
     linesOut.push('|---|---|---:|---:|---|');
     for (const p of simSummary.problems) {
-      linesOut.push(`| \`${p.id}\` | ${sanitizeTsvCell(p.name)} | ${p.kept_count} / ${p.attempts_total} | ${p.fixed_total} / ${p.missed_total} | ${p.latest_status} (${p.latest_action}) |`);
+      linesOut.push(`| \`${p.id}\` | ${sanitizeTsvCell(p.name)} | ${p.kept_count} / ${p.attempts_total} | ${p.fixed_total} / ${p.missed_total} / ${p.regressed_total} | ${p.latest_status} (${p.latest_action}) |`);
     }
   }
   linesOut.push('');
@@ -2222,14 +2543,152 @@ function cmdBrief(argv) {
   linesOut.push('```');
 
   fs.writeFileSync(outPath, linesOut.join('\n') + '\n', 'utf8');
+  return {
+    ok: true,
+    brief_path: outPath,
+    verifier_integrity_ok: verifierIntegrityOk,
+    tampered_files: tampered,
+    critic_verdict: critic ? critic.verdict : null,
+    sim_problems_count: simSummary ? simSummary.problems_count : 0,
+  };
+}
+
+function cmdBrief(argv) {
+  const flags = parseCliFlags(argv, {
+    subcommand: 'brief',
+    allowedKeys: ['manifest', 'out', 'critic'],
+  });
+  if (flags.help) {
+    printHelp('brief');
+    process.exit(0);
+  }
+  if (!flags.manifest) die('--manifest is required');
+  const { manifest } = loadManifest(flags.manifest);
+  const res = generateBrief(manifest, { out: flags.out, critic: flags.critic });
+  console.log(
+    JSON.stringify(
+      {
+        ok: res.ok,
+        brief_path: res.brief_path,
+        verifier_integrity_ok: res.verifier_integrity_ok,
+        critic_verdict: res.critic_verdict,
+        sim_problems_count: res.sim_problems_count,
+      },
+      null,
+      2
+    )
+  );
+}
+
+function copyRunLedger(srcDir, dstDir) {
+  fs.mkdirSync(dstDir, { recursive: true });
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    if (entry.name === '.ar-active') continue;
+    const srcPath = path.join(srcDir, entry.name);
+    const dstPath = path.join(dstDir, entry.name);
+    if (entry.isDirectory()) {
+      copyRunLedger(srcPath, dstPath);
+    } else if (entry.isFile()) {
+      fs.copyFileSync(srcPath, dstPath);
+    }
+  }
+}
+
+function cmdFinalize(argv) {
+  const flags = parseCliFlags(argv, {
+    subcommand: 'finalize',
+    allowedKeys: ['manifest', 'holdout-cmd', 'skip-holdout', 'sync-to', 'force'],
+  });
+  if (flags.help) {
+    printHelp('finalize');
+    process.exit(0);
+  }
+  if (!flags.manifest) die('--manifest is required');
+  const { manifestPath, manifest } = loadManifest(flags.manifest);
+  const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
+
+  const tampered = [];
+  for (const [relPath, expectedSha] of Object.entries(manifest.protected_hashes || {})) {
+    const actual = sha256File(path.resolve(manifest.repo_root, relPath));
+    if (actual !== expectedSha) {
+      tampered.push({ path: relPath, expected: expectedSha, actual });
+    }
+  }
+  if (tampered.length > 0 && !flags.force) {
+    console.log(
+      JSON.stringify(
+        {
+          ok: false,
+          status: 'verifier-tampered',
+          tampered_files: tampered,
+        },
+        null,
+        2
+      )
+    );
+    process.exit(1);
+  }
+
+  const nowIso = new Date().toISOString();
+  const holdoutCmd = flags['holdout-cmd']
+    ? String(flags['holdout-cmd']).trim()
+    : (manifest.holdout_cmd || null);
+
+  if (holdoutCmd && !flags['skip-holdout']) {
+    const hRun = runShellCmd(holdoutCmd, manifest.repo_root, manifest.timeout_sec);
+    const hParsed = parseEvalOutput(hRun.stdout);
+    const guardPassed = hParsed.guard_passed !== null
+      ? hParsed.guard_passed
+      : (hParsed.passed !== null ? hParsed.passed : (hRun.status === 0 && !hRun.timedOut));
+    manifest.holdout_result = {
+      executed_at: nowIso,
+      exit_code: hRun.status,
+      timed_out: Boolean(hRun.timedOut),
+      ok: hRun.status === 0 && !hRun.timedOut && Boolean(hParsed.ok) && guardPassed !== false,
+      metric: hParsed.ok ? hParsed.metric : null,
+      guard_passed: guardPassed,
+      guard_metrics: hParsed.guard_metrics || {},
+      runtime_sec: Number(((hRun.elapsedMs || 0) / 1000).toFixed(2)),
+    };
+  }
+
+  manifest.status = 'closed';
+  manifest.closed_at = nowIso;
+  saveManifest(manifestPath, manifest);
+
+  const activePath = path.join(runDirAbs, '.ar-active');
+  fs.rmSync(activePath, { force: true });
+
+  if (manifest.origin_repo_root) {
+    unregisterWorktreeRun(manifest.origin_repo_root, runDirAbs);
+  }
+
+  const briefRes = generateBrief(manifest, {});
+
+  let syncedTo = null;
+  const syncTarget = flags['sync-to']
+    ? realpathSafe(path.resolve(flags['sync-to']))
+    : (
+      manifest.origin_repo_root && realpathSafe(manifest.origin_repo_root) !== realpathSafe(manifest.repo_root)
+        ? realpathSafe(manifest.origin_repo_root)
+        : null
+    );
+  if (syncTarget && syncTarget !== realpathSafe(manifest.repo_root)) {
+    const destRunDir = path.join(syncTarget, manifest.run_dir);
+    copyRunLedger(runDirAbs, destRunDir);
+    syncedTo = destRunDir;
+  }
+
   console.log(
     JSON.stringify(
       {
         ok: true,
-        brief_path: outPath,
-        verifier_integrity_ok: verifierIntegrityOk,
-        critic_verdict: critic ? critic.verdict : null,
-        sim_problems_count: simSummary ? simSummary.problems_count : 0,
+        status: manifest.status,
+        closed_at: manifest.closed_at,
+        active_marker_removed: !fs.existsSync(activePath),
+        holdout_result: manifest.holdout_result || null,
+        brief_path: briefRes.brief_path,
+        synced_to: syncedTo,
       },
       null,
       2
@@ -2240,6 +2699,12 @@ function cmdBrief(argv) {
 const subcmd = process.argv[2];
 const rest = process.argv.slice(3);
 switch (subcmd) {
+  case '--help':
+  case '-h':
+  case 'help':
+    printHelp(rest[0]);
+    process.exit(0);
+    break;
   case 'init':
     cmdInit(rest);
     break;
@@ -2261,6 +2726,9 @@ switch (subcmd) {
   case 'brief':
     cmdBrief(rest);
     break;
+  case 'finalize':
+    cmdFinalize(rest);
+    break;
   default:
-    die('Usage: rsi-gate.mjs {init|check-scope|rollback|evaluate|sim|critic-packet|brief} [options]', 64);
+    die('Usage: rsi-gate.mjs {init|check-scope|rollback|evaluate|sim|critic-packet|brief|finalize} [options]', 64);
 }

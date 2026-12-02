@@ -26,6 +26,7 @@ Extract from `$ARGUMENTS` (any missing required items are derived in Phases 0–
 - `Guard-Metric:` — quantitative guardrail bounds, e.g. `latency_ms <= 200; avg_boxes <= 15` (optional)
 - `Protect:` — extra evaluator/fixture paths to SHA256-lock beyond commands (optional)
 - `Holdout:` — holdout paths/patterns forbidden from reads/writes (optional)
+- `Holdout-Cmd:` — optional one-shot sealed holdout command executed ONLY by `rsi-gate.mjs finalize` (never run inside the loop)
 - `Dataset:` — evaluation dataset/split label for SIM provenance (optional, default `default`)
 - `Policy:` — active model/policy label for SIM provenance (optional, default `unspecified`)
 - `Carry-SIM:` — `auto` (default; inherits `autoresearch/sim/<module>.json` if present), `none` (cold start), or explicit path to a prior `sim-memory.json`
@@ -39,7 +40,8 @@ Extract from `$ARGUMENTS` (any missing required items are derived in Phases 0–
 1. Read `references/rsi-critic-protocol.md`. Also read:
    - `references/algorithm-experiment-protocol.md` if the goal targets ML, clustering, ranking, retrieval, prompts, or heuristics;
    - `references/behavior-preserving-optimization.md` if the goal targets latency, throughput, memory, or runtime.
-2. Inspect the target codebase and existing tests/evals to evaluate **Gates 1–4**:
+2. Inspect the target codebase and existing tests/evals to evaluate **Gate 0 (Upstream Input Sanity)** + **Gates 1–4**:
+   - Gate 0 (Upstream Sanity): spot-check 10–20 real failure samples before looping to confirm the bottleneck actually lies inside `Scope` rather than broken upstream inputs/crops/labels or an ill-posed task definition.
    - Gate 1: Mechanical Verifiability
    - Gate 2: Split & Leakage Firewall (`search_dev` vs `confirm_dev` vs `sealed_holdout`)
    - Gate 3: Multi-Metric Guardrails (`Guard` / `Guard-Metric` / trivial floor)
@@ -56,7 +58,7 @@ Extract from `$ARGUMENTS` (any missing required items are derived in Phases 0–
    - Editable `Scope:` whitelist globs
    - `Metric` + `Direction` + `Min-Delta`
    - `Verify:` / `Confirm:` / `Guard:` / `Guard-Metric:`
-   - SHA256-locked `Protect:` files & `Holdout:` patterns
+   - SHA256-locked `Protect:` files, `Holdout:` patterns, & optional one-shot `Holdout-Cmd:`
    - SIM / CRSI lineage (`Carry-SIM:` status + `Dataset:` + `Policy:` provenance)
    - `Iterations:` budget (default 20)
 4. Create an isolated experiment branch (never run RSI directly on `main`/`master`):
@@ -70,7 +72,7 @@ Extract from `$ARGUMENTS` (any missing required items are derived in Phases 0–
      --verify "<verify_cmd>" [--confirm "<confirm_cmd>"] \
      [--confirm-seeds "<42,123,2026>"] [--confirm-min-delta "<cd>"] \
      [--guard "<guard_cmd>"] [--guard-metric "<rules>"] \
-     [--protect "<paths>"] [--holdout "<patterns>"] [--allow-dirty] \
+     [--protect "<paths>"] [--holdout "<patterns>"] [--holdout-cmd "<cmd>"] [--allow-dirty] \
      [--dataset "<dataset>"] [--policy "<policy>"] [--carry-sim "<auto|none|path>"] \
      --timeout "<sec>" --iterations "<N>"
    ```
@@ -114,8 +116,8 @@ For `iteration = 1 .. max_iterations`:
      [--predict-cases "<c1,c2>"] \
      --description "[Hypothesis] <why> | [Knob] <exact change>"
    ```
-   `rsi-gate.mjs` automatically enforces scope check, SHA256 verifier integrity, Verify → Confirm → Guard/Guard-Metric, deterministic `fixed`/`missed`/`regressed` SIM attribution, atomic commit on `keep`, and automatic rollback on `discard` / `discard-noise` / `guard-fail` / `scope-violation` / `verifier-tampered` / `crash`.
-4. **Escape Local Optima (`Fork-and-Flush`)**: unless `--no-fork`, at 33% / 66% of `N` (or 50% when `N < 12`, or after 5 consecutive non-`keep` iterations), run `workflows/fork-and-flush.py` (`references/fork-and-flush.md`), passing `sim_memory_path: "<run_dir>/sim-memory.json"` so fresh branches keep load-bearing logic while escaping local optima. To promote a winning branch safely without triggering `history-tampered`, bring its changes in via `git merge --squash <winner_sha>` and run `node <skill_dir>/scripts/rsi-gate.mjs evaluate --manifest <run_dir>/rsi-manifest.json --iteration <next_iter> --problem-id <P_k|new> --action <add|revise|replace|remove> [--predict-buckets "<b1,b2>"] --description "fork winner: ..."` so Confirm + Guard + SHA256 integrity + SIM recording are enforced identically.
+   `rsi-gate.mjs` automatically enforces strict CLI flags (`--description` required; unknown flags like `--hypothesis` fail fast), scope check, SHA256 verifier integrity, Verify → Confirm → Guard/Guard-Metric, deterministic `fixed`/`missed`/`regressed` SIM attribution, atomic commit on `keep`, and automatic rollback on `discard` / `discard-noise` / `guard-fail` / `scope-violation` / `verifier-tampered` / `crash`. Preserve this exact CLI flag template across plan/execute handoffs.
+4. **Escape Local Optima (`Fork-and-Flush`)**: unless `--no-fork`, at 33% / 66% of `N` (or 50% when `N < 12`, or after 5 consecutive non-`keep` iterations), run `workflows/fork-and-flush.py` (`references/fork-and-flush.md`), passing `sim_memory_path: "<run_dir>/sim-memory.json"` (plus `origin_repo` and `symlink_paths` if evaluators/data live in `.gitignore`d directories) so fresh branches keep load-bearing logic while escaping local optima. To promote a winning branch safely without triggering `history-tampered`, bring its changes in via `git merge --squash <winner_sha>` and run `node <skill_dir>/scripts/rsi-gate.mjs evaluate --manifest <run_dir>/rsi-manifest.json --iteration <next_iter> --problem-id <P_k|new> --action <add|revise|replace|remove> [--predict-buckets "<b1,b2>"] --description "fork winner: ..."` so Confirm + Guard + SHA256 integrity + SIM recording are enforced identically.
 
 ## Phase 3: Independent Adversarial Critic Audit
 
@@ -143,3 +145,7 @@ When the loop finishes, if `incumbent.sha != baseline.sha`:
    - If Critic verdict is NOT `REJECT_CHEAT`, confirm with the user via `request_user_input` (unless `--persist-memory` was passed) and publish to `autoresearch/sim/<module>.json`:
      `node <skill_dir>/scripts/rsi-gate.mjs sim publish --manifest <run_dir>/rsi-manifest.json`
 4. Run end-of-run knowledge distillation (`references/knowledge-loop.md`) to persist up to 3 high-level `[VALIDATED]` / `[DEAD_END]` / `[DECISION]` entries to `autoresearch/LEARNINGS.md` (with user confirmation unless `--persist-memory`), and write `<run_dir>/handoff.json`.
+5. **Finalize & One-Shot Sealed Holdout**: close the RSI run via the control plane (this executes `holdout_cmd` once if configured without leaking holdout data to the agent, removes `.ar-active`, sets `status: "closed"` so runtime hooks deactivate immediately, regenerates `promotion-brief.md` with holdout results, and syncs the run ledger back to the origin repo if executed in a linked worktree):
+   ```bash
+   node <skill_dir>/scripts/rsi-gate.mjs finalize --manifest <run_dir>/rsi-manifest.json [--holdout-cmd "<cmd>"]
+   ```

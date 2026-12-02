@@ -73,7 +73,7 @@ The orchestrator has no fixed iteration budget, so it uses its plateau signal in
 ## One round
 
 1. **Protect the incumbent.** The incumbent is the commit with the best metric so far. Tag it
-   (`git tag -f autoresearch/incumbent <sha>`). No branch may revert or overwrite it.
+   (`git -c tag.gpgsign=false tag -f autoresearch/incumbent <sha>`, safe even when `tag.gpgsign=true` is enabled globally). No branch may revert or overwrite it.
 2. **Fork K branches.** Default K = 4, split into random and guided branches by `Guided: R`. Use K = 2 when `N < 16`, when one Verify run takes more than about 5 minutes, or when
    it needs a single shared resource such as one local stack or one test database. In that shared-resource case run the
    branches one after another.
@@ -85,8 +85,10 @@ The orchestrator has no fixed iteration budget, so it uses its plateau signal in
 3. **Ask the Advisor** (skip when there are no guided branches). One stateless call returns one experiment per
    guided branch. See Advisor below.
 4. **Flush: what a branch is told.**
-   - Give it: Goal, Scope, Metric, Direction, Verify, Guard, its iteration budget, the path of the results TSV,
-     and the rule that the incumbent tag is protected. For RSI runs with `sim-memory.json`, also pass
+   - Give it: Goal, Scope, Metric, Direction, Verify, Guard, its iteration budget, the absolute path of the results TSV,
+     and the rule that the incumbent tag is protected. When evaluators or datasets live in `.gitignore`d directories
+     under `workspace="share"`, pass `origin_repo` and `symlink_paths` (e.g. `["autoresearch/rsi-verifiers", "tmp"]`)
+     so fresh worktrees can read-only symlink them without committing. For RSI runs with `sim-memory.json`, also pass
      `sim_memory_path` as a read-only artifact so fresh branches see why inherited mechanisms exist and avoid
      breaking load-bearing fixes or repeating documented dead-ends.
    - A guided branch also gets its assigned experiment. Its first iteration tests that experiment. If it is

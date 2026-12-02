@@ -130,6 +130,10 @@ function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
     return null;
   }
 
+  if (manifest.status === 'closed' || manifest.closed_at) {
+    return null;
+  }
+
   const repoRoot = realpathSafe(manifest.repo_root || cwd);
   const absTarget = path.isAbsolute(targetPath)
     ? realpathSafe(targetPath)
@@ -150,7 +154,7 @@ function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
     if (isRunSim || isPersistentSim) {
       return { decision: 'allow' };
     }
-    if (!isPinnedVerifier && (matchesHoldout(relTarget, manifest.holdout_patterns) || isProtectedEvalPath(relTarget))) {
+    if (matchesHoldout(relTarget, manifest.holdout_patterns) || (!isPinnedVerifier && isProtectedEvalPath(relTarget))) {
       return {
         decision: 'deny',
         reason: `Autoresearch RSI holdout-read-guard: reading protected holdout data '${relTarget}' is forbidden during an active RSI run.`
@@ -161,7 +165,12 @@ function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
 
   if (runDirRel && (relTarget === runDirRel || relTarget.startsWith(runDirRel + '/'))) {
     const base = path.posix.basename(relTarget);
-    if (base === 'rsi-manifest.json' || base === 'rsi-results.tsv' || base === 'sim-memory.json') {
+    if (
+      base === 'rsi-manifest.json' ||
+      base === 'rsi-results.tsv' ||
+      base === 'sim-memory.json' ||
+      base === 'initial-untracked.json'
+    ) {
       return {
         decision: 'deny',
         reason: `Autoresearch RSI control-plane guard: '${relTarget}' is managed exclusively by rsi-gate.mjs and cannot be hand-edited.`

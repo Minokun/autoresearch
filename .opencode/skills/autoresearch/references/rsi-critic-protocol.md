@@ -40,7 +40,12 @@ Evaluators SHOULD emit a single-line JSON object on the final line of stdout (wh
   },
   "diagnostics": {
     "top_error_buckets": [
-      {"bucket": "oversize_container", "count": 41, "share": 0.55},
+      {
+        "bucket": "oversize_container",
+        "count": 41,
+        "share": 0.55,
+        "samples": ["dev_q012: missed 2nd-hop doc", "dev_q089: over-merged L10-L95"]
+      },
       {"bucket": "partial_crop_shift", "count": 12, "share": 0.16}
     ],
     "case_outcomes": {

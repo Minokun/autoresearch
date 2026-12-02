@@ -1,6 +1,7 @@
 # Antigravity run_workflow template for Fork-and-Flush parallel rounds.
 # Launch via run_workflow(ScriptPath="<skill_dir>/workflows/fork-and-flush.py", Args={...}).
 import json
+import os
 
 goal = args["goal"]
 scope = args["scope"]
@@ -10,8 +11,20 @@ verify_cmd = args["verify_cmd"]
 guard_cmd = args.get("guard_cmd", "")
 incumbent_sha = args["incumbent_sha"]
 incumbent_metric = float(args["incumbent_metric"])
-results_tsv = args["results_tsv"]
-sim_memory_path = args.get("sim_memory_path", "")
+origin_repo = os.path.abspath(args.get("origin_repo") or os.getcwd())
+raw_results_tsv = args["results_tsv"]
+results_tsv = (
+    raw_results_tsv
+    if os.path.isabs(raw_results_tsv)
+    else os.path.abspath(os.path.join(origin_repo, raw_results_tsv))
+)
+raw_sim_path = args.get("sim_memory_path", "")
+sim_memory_path = (
+    (raw_sim_path if os.path.isabs(raw_sim_path) else os.path.abspath(os.path.join(origin_repo, raw_sim_path)))
+    if raw_sim_path
+    else ""
+)
+symlink_paths = args.get("symlink_paths") or []
 budget = int(args.get("budget", 2))
 branches = args["branches"]
 shared_resource = bool(args.get("shared_resource", False))
@@ -47,6 +60,13 @@ def build_prompt(branch):
         if sim_memory_path
         else ""
     )
+    symlink_block = (
+        f"Gitignored Verifier/Data Paths (symlink from Origin Repo if absent in share worktree, NEVER `git add`):\n"
+        f"  - Origin Repo: {origin_repo}\n"
+        f"  - Paths: {json.dumps(symlink_paths)}\n"
+        if symlink_paths
+        else f"Origin Repo (for read-only gitignored verifiers/data if needed): {origin_repo}\n"
+    )
     return (
         f"Autoresearch Fork-and-Flush Branch {branch['branch_id']} ({kind})\n"
         f"Run up to {int(branch.get('budget', budget))} iterations from incumbent commit {incumbent_sha}.\n"
@@ -56,10 +76,11 @@ def build_prompt(branch):
         f"Verify: {verify_cmd}\n"
         f"Guard: {guard_cmd or 'none'}\n"
         f"Results TSV (read-only reference): {results_tsv}\n"
+        f"{symlink_block}"
         f"{sim_block}"
         "Rules:\n"
         "1. Verify-before-Commit: only commit changes that improve the metric and pass Guard.\n"
-        "2. Never reset, amend, or overwrite tag `autoresearch/incumbent`.\n"
+        "2. Never reset, amend, or overwrite tag `autoresearch/incumbent` (if tagging locally, pass `git -c tag.gpgsign=false tag -f`).\n"
         "3. Do NOT push or deploy.\n"
         "4. Return your best metric, best SHA, kept commit SHAs, and a concise summary via finish."
         f"{guided_block}"
