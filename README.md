@@ -1,51 +1,53 @@
 <div align="center">
 
-# Autoresearch
+[English](README.md) · [简体中文](README.zh-CN.md)
 
-**Turn [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [OpenCode](https://opencode.ai), [OpenAI Codex](https://developers.openai.com/codex), [pi](https://github.com/earendil-works/pi-coding-agent), or Muse into a relentless improvement engine.**
+# Autoresearch (`Minokun/autoresearch`)
 
-Based on [Karpathy's autoresearch](https://github.com/karpathy/autoresearch) — constraint + mechanical metric + autonomous iteration = compounding gains.
+**Turn [Google Antigravity](antigravity-plugin/), [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [OpenCode](https://opencode.ai), [OpenAI Codex](https://developers.openai.com/codex), [pi](https://github.com/earendil-works/pi-coding-agent), or Muse into a relentless autonomous improvement & RSI engine.**
 
+Actively maintained fork of [uditgoenka/autoresearch](https://github.com/uditgoenka/autoresearch), based on [Karpathy's autoresearch](https://github.com/karpathy/autoresearch) — constraint + mechanical metric + autonomous iteration = compounding gains.
+
+[![Antigravity](https://img.shields.io/badge/Antigravity-Plugin-4285F4)](antigravity-plugin/)
 [![Claude Code Skill](https://img.shields.io/badge/Claude_Code-Skill-blue?logo=anthropic&logoColor=white)](https://docs.anthropic.com/en/docs/claude-code)
 [![OpenCode](https://img.shields.io/badge/OpenCode-Skill-purple)](https://opencode.ai)
 [![Codex](https://img.shields.io/badge/Codex-Skill-green?logo=openai&logoColor=white)](https://developers.openai.com/codex)
 [![pi](https://img.shields.io/badge/pi-Extension-teal)](https://github.com/earendil-works/pi-coding-agent)
-[![Version](https://img.shields.io/badge/version-2.3.03-blue.svg)](https://github.com/uditgoenka/autoresearch/releases)
+[![Version](https://img.shields.io/badge/version-2.3.03-blue.svg)](https://github.com/Minokun/autoresearch/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-
 [![Based on](https://img.shields.io/badge/Based_on-Karpathy's_Autoresearch-orange)](https://github.com/karpathy/autoresearch)
-[![Follow @iuditg](https://img.shields.io/badge/Follow-@iuditg-000000?style=flat&logo=x&logoColor=white)](https://x.com/intent/follow?screen_name=iuditg)
-[![Support](https://img.shields.io/badge/Support-PayPal-00457C?style=flat&logo=paypal&logoColor=white)](https://paypal.me/uditgoenka)
 
 <br>
 
-*"Set the GOAL → The agent runs the LOOP → You wake up to results"*
+*"Set the GOAL → The agent runs the LOOP → You wake up to verified results"*
 
-*You don't need AGI. You need a goal, a metric, and a loop that never quits.*
+*You don't need AGI. You need a goal, a mechanical verifier, a leakage firewall, and a loop that compounds.*
 
-**Supports Claude Code, OpenCode, OpenAI Codex, pi, and Muse for the core skill, bundled runtime, installation, and verification surface. Hook guardrails ship for Claude Code (native hooks) and pi (extension events).**
+**Supports Google Antigravity, Claude Code, OpenCode, OpenAI Codex, pi, and Muse across the core 15-command skill, deterministic tooling, and verification surface. Native hook guardrails ship for Antigravity, Claude Code, and pi.**
 
-> **Fork-and-flush:** metric loops escape plateaus the way [Cai et al. (arXiv:2610.07447)](https://arxiv.org/abs/2610.07447) do. At 33% and 66% of the budget, or after 5 iterations with no `keep`, the loop forks fresh-context branches from the best commit so far, runs each briefly, and keeps the winner. Half the branches pick their own ideas (randomness); the other half each get a distinct experiment from a stateless Advisor that reads the results log ([Zhang et al., arXiv:2610.07625](https://arxiv.org/abs/2610.07625)); `Guided: R` sets the split. The orchestrator answers a plateau with `FORK` before it gives up. See [guide/autoresearch.md](guide/autoresearch.md#getting-unstuck-fork-and-flush).
+> **v2.3.03 — RSI & CRSI Control Plane + Native Antigravity Plugin:** Adds `/autoresearch:rsi` (4-Gate readiness audit, SHA256 immutable verifier & holdout lock, Self-Improvement Memory SIM/CRSI, 7-point Anti-Goodhart Critic, and human Promotion Brief), a native [Antigravity plugin](antigravity-plugin/) with runtime `eval-guard` hooks & parallel `run_workflow` scripts, deterministic Node CLI tools, and cross-session knowledge compounding.
 
-> **v2.2.0 — Autonomous Orchestrator:** Type a plain-language goal to `/autoresearch` and it classifies your goal, derives a Success predicate, confirms it once, then loops across subcommands until done. No manual chaining required. `Metric:`/`Verify:` invocations run the classic loop unchanged. See [guide/autoresearch-orchestrator.md](guide/autoresearch-orchestrator.md).
+> **Fork-and-flush:** metric and RSI loops escape plateaus the way [Cai et al. (arXiv:2610.07447)](https://arxiv.org/abs/2610.07447) do. At 33% and 66% of the budget, or after 5 iterations with no `keep`, the loop forks fresh-context branches from the best commit so far, runs each briefly, and keeps the winner. Half the branches pick their own ideas (randomness); the other half each get a distinct experiment from a stateless Advisor that reads the results log ([Zhang et al., arXiv:2610.07625](https://arxiv.org/abs/2610.07625)); `Guided: R` sets the split. See [guide/autoresearch.md](guide/autoresearch.md#getting-unstuck-fork-and-flush).
+
+> **Autonomous Orchestrator:** Type a plain-language goal to `/autoresearch` and it classifies your goal, derives a Success predicate, confirms it once, then loops across subcommands until done. No manual chaining required. `Metric:`/`Verify:` invocations run the classic loop unchanged. See [guide/autoresearch-orchestrator.md](guide/autoresearch-orchestrator.md).
 
 <br>
 
-[How It Works](#how-it-works) · [Commands](#commands) · [Quick Start](#quick-start) · [Guides](guide/) · [FAQ](#faq)
+[What's New](#whats-new-in-this-fork-v2303) · [How It Works](#how-it-works) · [Commands](#commands) · [Quick Start](#quick-start) · [RSI & CRSI](#autoresearchrsi--rsi--crsi-module-improvement) · [Guides](guide/) · [FAQ](#faq)
 
 </div>
 
 ---
 
 ```
-     PLAN             LOOP            DEBUG             FIX             SECURE            SHIP
- ┌──────────┐     ┌──────────┐     ┌──────────┐     ┌──────────┐     ┌──────────┐     ┌──────────┐
- │   Goal   │     │  Modify  │     │   Find   │     │   Fix    │     │  STRIDE  │     │  Stage   │
- │  Metric  │────▶│  Verify  │────▶│   Bugs   │────▶│  Errors  │────▶│  OWASP   │────▶│  Deploy  │
- │  Scope   │     │Keep/Drop │     │  Trace   │     │  Repair  │     │ Red Team │     │ Release  │
- └──────────┘     └──────────┘     └──────────┘     └──────────┘     └──────────┘     └──────────┘
- /autoresearch:   /autoresearch    /autoresearch:   /autoresearch:   /autoresearch:   /autoresearch:
-   plan                              debug            fix              security         ship
+     PLAN             LOOP             RSI              DEBUG             FIX             SECURE            SHIP
+ ┌──────────┐     ┌──────────┐     ┌──────────┐     ┌──────────┐     ┌──────────┐     ┌──────────┐     ┌──────────┐
+ │   Goal   │     │  Modify  │     │  4-Gate  │     │   Find   │     │   Fix    │     │  STRIDE  │     │  Stage   │
+ │  Metric  │────▶│  Verify  │────▶│ SIM/Lock │────▶│   Bugs   │────▶│  Errors  │────▶│  OWASP   │────▶│  Deploy  │
+ │  Scope   │     │Keep/Drop │     │  Critic  │     │  Trace   │     │  Repair  │     │ Red Team │     │ Release  │
+ └──────────┘     └──────────┘     └──────────┘     └──────────┘     └──────────┘     └──────────┘     └──────────┘
+ /autoresearch:   /autoresearch    /autoresearch:   /autoresearch:   /autoresearch:   /autoresearch:   /autoresearch:
+   plan                              rsi              debug            fix              security         ship
 
  ┌──────────┐     ┌──────────┐     ┌──────────┐     ┌──────────┐
  │  Probe   │     │ Scenario │     │ Predict  │     │  Reason  │
@@ -66,13 +68,36 @@ Based on [Karpathy's autoresearch](https://github.com/karpathy/autoresearch) —
 
 ---
 
+## What's New in This Fork (`v2.3.03`)
+
+This fork (`main` branch on `Minokun/autoresearch`; upstream reference tracked on `upstream-master`) extends upstream `autoresearch` with production control-plane guarantees, native Antigravity support, and continual cross-session learning:
+
+1. **`/autoresearch:rsi` — RSI & CRSI Module-Improvement Control Plane**
+   - **4-Gate Readiness Audit** (`L1_AUTO` / `L2_GATED` / `L3_BLOCKED`): verifies mechanical verifiability, train/dev/holdout leakage firewall, multi-metric guardrails, and cheap git rollback before any loop starts.
+   - **SHA256 Immutable Verifier & Holdout Lock** (`scripts/rsi-gate.mjs`): hashes locked evaluators/fixtures into `rsi-manifest.json`, checks edit scope, enforces `Verify → Confirm → Guard / Guard-Metric`, commits atomically on `keep`, and auto-reverts on violations or noise.
+   - **Self-Improvement Memory (SIM / CRSI)**: groups failures by root cause (`P_k`), tracks `dataset`/`policy`/`metric` provenance, records causal `predict` vs `fixed`/`missed`/`regressed` outcomes, and carries memory across runs (`autoresearch/sim/<module>.json`).
+   - **7-Point Anti-Goodhart Critic & Promotion Brief**: zero-history Critic (`workflows/rsi-critic.py` / fresh `research` subagent) audits diffs against Goodhart gaming, holdout leakage, and causal SIM consistency, emitting a 1-page `promotion-brief.md` for human merge review (**never auto-merges or deploys**).
+2. **Native Google Antigravity Plugin (`antigravity-plugin/`)**
+   - Full 15-command skill surface synced across distributions via `scripts/transform.sh`.
+   - Native runtime hooks (`antigravity-plugin/hooks.json`): `dangerous-cmd-block.cjs`, `privacy-block.cjs`, `iteration-context.cjs`, and `eval-guard.cjs` (runtime lock blocking holdout reads, manifest/verifier tampering, and out-of-scope edits during active RSI runs).
+   - Parallel `run_workflow` Python orchestration (`scripts/antigravity-workflows/`): `fork-and-flush.py`, `multi-seed-confirm.py`, and `rsi-critic.py`.
+3. **Deterministic Tooling & Algorithm Experiment Protocol**
+   - New Node CLI utilities: `scripts/eval-tsv.mjs` (TSV analysis & comparison), `scripts/blind-judge.mjs` (deterministic label randomization & vote tallying), and `scripts/fork-select.mjs` (branch budget planning, winner selection, and `1.5σ` multi-seed confirmation).
+   - `references/algorithm-experiment-protocol.md`: 3-way split isolation, `Confirm:` / `Confirm-Seeds:` / `Min-Delta:` / `Guard-Metric:` contracts to defeat the Winner's Curse.
+4. **Cross-Session Knowledge Compounding**
+   - Two-tier memory hierarchy via `scripts/learnings.mjs` and `references/knowledge-loop.md`: project-level `autoresearch/LEARNINGS.md` (`[VALIDATED]` / `[DEAD_END]` / `[DECISION]`) + module-level `autoresearch/sim/<module>.json` + optional Wiki/Memory MCP recall & distillation.
+5. **Chinese Product Optimization & `improve → plan` Bridge**
+   - `references/product-optimization-zh.md`: grounding from codebase/wiki/learnings, bilingual output rules (Chinese reports & PRDs, English JSON/TSV keys for script compatibility), and RICE scoring matrix, plus direct `improve → plan` handoff.
+
+---
+
 ## Why This Exists
 
 [Karpathy's autoresearch](https://github.com/karpathy/autoresearch) demonstrated that a 630-line Python script could autonomously improve ML models overnight — **100 experiments per night** — by following simple principles: one metric, constrained scope, fast verification, automatic rollback, git as memory.
 
-**Claude Autoresearch generalizes these principles to ANY domain.** Not just ML — code, content, marketing, sales, HR, DevOps, or anything with a number you can measure.
+**Autoresearch generalizes these principles to ANY domain** — code, algorithms, ML/prompts, content, marketing, sales, security, DevOps, or anything with a mechanical verifier.
 
-**v2.1.0 is a major architecture rebuild.** The monolithic SKILL.md (813 lines, ~100K tokens per invocation) is replaced with a thin 41-line routing file and 12 self-contained command files (94–120 lines each, ~5–8K tokens per invocation). That is a **95% token reduction** with the same capability surface.
+**Architecture (`v2.1+` → `v2.3.03`):** A thin routing `SKILL.md` dispatches to **15 self-contained command protocols** (95% token reduction vs monolithic prompts), backed by deterministic shell/Node control-plane scripts (`orchestrate.sh`, `rsi-gate.mjs`, `eval-tsv.mjs`, `blind-judge.mjs`, `fork-select.mjs`, `learnings.mjs`) and runtime safety hooks.
 
 ---
 
@@ -80,25 +105,25 @@ Based on [Karpathy's autoresearch](https://github.com/karpathy/autoresearch) —
 
 ```
 LOOP (N iterations or until done):
-  1. Review current state + git history + results log
+  1. Review current state + git history + results log (+ SIM / LEARNINGS)
   2. Pick the next change (based on what worked, what failed, what's untried)
-  3. Make ONE focused change
-  4. Git commit (before verification)
-  5. Run mechanical verification (tests, benchmarks, scores)
-  6. If improved → keep. If worse → git revert. If crashed → fix or skip.
-  7. Log the result
-  8. Repeat until N iterations complete or goal is met.
+  3. Make ONE focused change (strictly inside Scope)
+  4. Git commit (before or gated on verification)
+  5. Run mechanical verification (tests, benchmarks, Confirm seeds, Guard)
+  6. If improved → keep. If worse / noisy / guard-fail → auto-revert. If crashed → fix or skip.
+  7. Log the result (TSV + SIM attribution)
+  8. Repeat until N iterations complete, plateau triggers fork-and-flush, or goal is met.
 ```
 
 Every improvement stacks. Every failure auto-reverts. Progress is logged in TSV format.
 
 ### The Setup Phase
 
-Before looping, Claude performs a one-time setup:
+Before looping, the agent performs a one-time setup:
 
-1. **Read context** — reads all in-scope files
+1. **Read context** — reads all in-scope files (and recalls `autoresearch/LEARNINGS.md` / SIM memory)
 2. **Define goal** — extracts or asks for a mechanical metric
-3. **Define scope** — which files can be modified vs read-only
+3. **Define scope** — which files can be modified vs read-only / protected
 4. **Establish baseline** — runs verification on current state (iteration #0)
 5. **Confirm and go** — shows setup, then begins the loop
 
@@ -112,28 +137,29 @@ Before looping, Claude performs a one-time setup:
 | 4 | **Mechanical search signal, independent acceptance** — no subjective "looks good"; the optimized metric never certifies behavior preservation |
 | 5 | **Automatic rollback** — failed changes revert instantly |
 | 6 | **Simplicity wins** — equal results + less code = keep |
-| 7 | **Git is memory** — experiments committed with `experiment:` prefix; agent reads `git log` + `git diff` before each iteration |
-| 8 | **When stuck, think harder** — re-read, combine near-misses, try radical changes |
+| 7 | **Git is memory** — experiments committed with `experiment:` / `rsi:` prefix; agent reads `git log` + `git diff` before each iteration |
+| 8 | **When stuck, think harder** — re-read, combine near-misses, run Fork-and-Flush, try radical changes |
 
 ---
 
 ## Hooks & Safety
 
-Hooks are defense-in-depth guardrails, not a security sandbox. Claude Code ships the hook surface natively; pi ships the same guardrails as extension events (`tool_call`, `before_agent_start`, `input`, `session_start`, `session_shutdown`). OpenCode, Codex, and Muse ship the core skill/runtime/install surface without hook parity.
+Hooks are defense-in-depth guardrails, not a security sandbox. **Google Antigravity** and **Claude Code** ship native hook surfaces; **pi** ships equivalent guardrails via extension events (`tool_call`, `before_agent_start`, `input`, `session_start`, `session_shutdown`). OpenCode, Codex, and Muse ship the core 15-command skill/runtime/install surface without hook parity.
 
 ### What's Protected
 
-| Hook | What it does | Event |
-|------|-------------|-------|
-| **scout-block** | Blocks node_modules/, .git/, __pycache__/, etc. from filling your context | PreToolUse |
-| **privacy-block** | Blocks .env, SSH keys, credentials from being read in sessions | PreToolUse |
-| **dangerous-cmd-block** | Blocks force-push, `rm -rf`, `git reset --hard` | PreToolUse |
-| **iteration-context** | Injects recent TSV iteration data after context compaction | UserPromptSubmit |
-| **subagent-context** | Gives subagents awareness of active loop state | SubagentStart |
-| **dev-rules-reminder** | Re-injects plan path and code standards after compaction | UserPromptSubmit |
-| **simplify-gate** | Warns at 400 LOC, blocks at 800 LOC before shipping | UserPromptSubmit |
-| **session-init** | Sets up project context at session start | SessionStart |
-| **stop-notify** | Terminal notification + optional webhook on session end | SessionEnd |
+| Hook | What it does | Event (Claude Code / Antigravity) |
+|------|-------------|----------------------------------|
+| **eval-guard** *(Antigravity)* | Blocks `read_file` on `Holdout:` paths, blocks `write_file`/`edit_file` on `rsi-manifest.json`, `rsi-results.tsv`, `sim-memory.json`, locked verifiers, and `autoresearch/sim/`, and prompts on writes outside `Scope` during active RSI runs | `PreToolUse` |
+| **scout-block** *(Claude Code)* | Blocks `node_modules/`, `.git/`, `__pycache__/`, etc. from filling your context | `PreToolUse` |
+| **privacy-block** | Blocks `.env`, SSH keys, credentials from being read or written in sessions | `PreToolUse` |
+| **dangerous-cmd-block** | Blocks force-push, `rm -rf`, `git reset --hard` | `PreToolUse` |
+| **iteration-context** | Injects recent TSV iteration data after context compaction | `UserPromptSubmit` / `PreInvocation` |
+| **subagent-context** *(Claude Code)* | Gives subagents awareness of active loop state | `SubagentStart` |
+| **dev-rules-reminder** *(Claude Code)* | Re-injects plan path and code standards after compaction | `UserPromptSubmit` |
+| **simplify-gate** *(Claude Code)* | Warns at 400 LOC, blocks at 800 LOC before shipping | `UserPromptSubmit` |
+| **session-init** *(Claude Code)* | Sets up project context at session start | `SessionStart` |
+| **stop-notify** *(Claude Code)* | Terminal notification + optional webhook on session end | `SessionEnd` |
 
 ### Configuration
 
@@ -155,9 +181,7 @@ export AR_NOTIFY_WEBHOOK=https://hooks.slack.com/services/...
 
 Customize blocked directories with a `.ckignore` file (gitignore syntax) at your project root.
 
-See [guide/hooks.md](guide/hooks.md) for full reference.
-
-Release preparation and contributor verification live in [scripts/release.md](scripts/release.md).
+See [guide/hooks.md](guide/hooks.md) for full reference. Release preparation and contributor verification live in [scripts/release.md](scripts/release.md).
 
 ---
 
@@ -166,6 +190,7 @@ Release preparation and contributor verification live in [scripts/release.md](sc
 | Command | What it does | Default Iterations |
 |---------|--------------|--------------------|
 | `/autoresearch` | **Classic:** Core iterate loop: modify → verify → keep/discard · **Orchestrator:** free-form goal → auto-select pipeline → loop until predicate met | 25 / goal-bounded |
+| `/autoresearch:rsi` | **RSI/CRSI loop:** 4-gate readiness audit → SHA256 verifier lock → SIM-guided diagnostics loop → 7-point Critic → human promotion brief | 20 |
 | `/autoresearch:plan` | Convert goal into validated config | one-shot |
 | `/autoresearch:debug` | Hunt bugs via hypothesis iteration | 15 |
 | `/autoresearch:fix` | Crush errors one-by-one to zero | 20 |
@@ -180,25 +205,29 @@ Release preparation and contributor verification live in [scripts/release.md](sc
 | `/autoresearch:evals` | Analyze iteration results: trends, plateaus | one-shot |
 | `/autoresearch:regression` | Stability gate: baseline vs candidate, verdict STABLE/UNSTABLE | one-shot |
 
-**Universal flags:** `Iterations: N`, `Iterations: unlimited`, `--evals`, `--evals-interval N`, `--chain <targets>`, `--<subcommand>` shorthand.
+**Universal flags:** `Iterations: N`, `Iterations: unlimited`, `--evals`, `--evals-interval N`, `--chain <targets>`, `--<subcommand>` shorthand, `--no-fork`, `Forks: K`, `Guided: R`.
 
 **All commands use interactive setup when invoked without arguments.** Just type the command — the agent asks for what it needs with smart defaults based on your codebase.
 
-> **OpenCode users:** Commands use underscore naming (`/autoresearch_debug`, `/autoresearch_fix`, etc.). All 14 commands available.
+> **Antigravity users:** Invoke via natural language or `autoresearch <subcommand>` (e.g., `autoresearch rsi ...`, `autoresearch debug ...`). Parallel Fork-and-Flush, multi-seed confirmation, and independent Critic audits leverage `run_workflow` natively.
 >
-> **Codex users:** Invoke via `$autoresearch` mention syntax. Subcommands are keywords: `$autoresearch debug`, `$autoresearch plan`, etc.
+> **OpenCode users:** Commands use underscore naming (`/autoresearch_rsi`, `/autoresearch_debug`, `/autoresearch_fix`, etc.). All 15 commands available.
+>
+> **Codex users:** Invoke via `$autoresearch` mention syntax. Subcommands are keywords: `$autoresearch rsi`, `$autoresearch debug`, `$autoresearch plan`, etc.
 
 ### Quick Decision Guide
 
 | I want to... | Use |
 |--------------|-----|
 | Give a plain-language goal, let it self-orchestrate | `/autoresearch <goal>` (bare, no Metric/Verify) |
+| Run a locked RSI/CRSI module-improvement loop with Critic audit | `/autoresearch:rsi` |
 | Improve test coverage / reduce bundle size / any metric | `/autoresearch` |
 | Run bounded iterations | Add `Iterations: N` to any command |
 | Don't know what metric to use | `/autoresearch:plan` |
 | Run a security audit | `/autoresearch:security` |
 | Ship a PR / deployment / release | `/autoresearch:ship` |
 | Optimize without breaking existing tests | Add `Guard: npm test` |
+| Prevent Winner's Curse on stochastic/ML metrics | Add `Confirm:` / `Confirm-Seeds:` + `Min-Delta:` |
 | Hunt all bugs in a codebase | `/autoresearch:debug` |
 | Fix all errors (tests, types, lint) | `/autoresearch:fix` |
 | Debug then auto-fix | `/autoresearch:debug --fix` |
@@ -224,20 +253,33 @@ Release preparation and contributor verification live in [scripts/release.md](sc
 
 ## Quick Start
 
+### Google Antigravity
+
+Clone `Minokun/autoresearch` and symlink the native `antigravity-plugin` directory into `~/.gemini/config/plugins/autoresearch`:
+
+```bash
+git clone https://github.com/Minokun/autoresearch.git
+mkdir -p ~/.gemini/config/plugins
+ln -sfn "$(pwd)/autoresearch/antigravity-plugin" ~/.gemini/config/plugins/autoresearch
+agy plugin list
+```
+
+You should see `autoresearch (enabled, 2.3.03-agy.1)` with 1 skill and 1 hook group (`eval-guard`, `dangerous-cmd-block`, `privacy-block`, `iteration-context`) plus native `run_workflow` support. Because it is symlinked to your clone, `git pull` updates Antigravity immediately.
+
 ### Claude Code
 
 **Option A — npx install (recommended):**
 
 ```bash
-npx skills add uditgoenka/autoresearch
+npx skills add Minokun/autoresearch
 ```
 
-All 14 commands are available after restarting Claude Code.
+All 15 commands are available after restarting Claude Code.
 
 **Option B — Plugin install:**
 
 ```
-/plugin marketplace add uditgoenka/autoresearch
+/plugin marketplace add Minokun/autoresearch
 /plugin install autoresearch@autoresearch
 ```
 
@@ -252,7 +294,7 @@ Run `/reload-plugins` to activate. No need to uninstall or re-clone.
 
 **Option C — Manual copy:**
 ```bash
-git clone https://github.com/uditgoenka/autoresearch.git
+git clone https://github.com/Minokun/autoresearch.git
 
 # Copy skill + subcommands to your project
 cp -r autoresearch/.claude/skills/autoresearch .claude/skills/autoresearch
@@ -269,7 +311,7 @@ cp autoresearch/.claude/commands/autoresearch.md ~/.claude/commands/autoresearch
 
 **Option D — Guided installer:**
 ```bash
-git clone https://github.com/uditgoenka/autoresearch.git
+git clone https://github.com/Minokun/autoresearch.git
 cd autoresearch
 ./scripts/install.sh --claude --global
 ```
@@ -278,14 +320,14 @@ cd autoresearch
 
 **Option A — Guided installer (recommended):**
 ```bash
-git clone https://github.com/uditgoenka/autoresearch.git
+git clone https://github.com/Minokun/autoresearch.git
 cd autoresearch
 ./scripts/install.sh --opencode --global
 ```
 
 **Option B — Manual copy:**
 ```bash
-git clone https://github.com/uditgoenka/autoresearch.git
+git clone https://github.com/Minokun/autoresearch.git
 
 cp -r autoresearch/.opencode/skills/autoresearch .opencode/skills/autoresearch
 cp autoresearch/.opencode/commands/autoresearch*.md .opencode/commands/
@@ -297,38 +339,38 @@ cp -r autoresearch/.opencode/skills/autoresearch ~/.config/opencode/skills/autor
 cp autoresearch/.opencode/commands/autoresearch*.md ~/.config/opencode/commands/
 ```
 
-> All 14 commands available as `/autoresearch_debug`, `/autoresearch_fix`, `/autoresearch_improve`, etc.
+> All 15 commands available as `/autoresearch_rsi`, `/autoresearch_debug`, `/autoresearch_fix`, `/autoresearch_improve`, etc.
 
 ### Codex Quick Start
 
 **Option A — Guided installer (recommended):**
 ```bash
-git clone https://github.com/uditgoenka/autoresearch.git
+git clone https://github.com/Minokun/autoresearch.git
 cd autoresearch
 ./scripts/install.sh --codex --global
 ```
 
 **Option B — Manual copy:**
 ```bash
-git clone https://github.com/uditgoenka/autoresearch.git
+git clone https://github.com/Minokun/autoresearch.git
 cp -r autoresearch/.agents/skills/autoresearch ~/.codex/skills/autoresearch
 ```
 
-> Invoke via `$autoresearch` mention syntax. Subcommands are keywords: `$autoresearch plan`, `$autoresearch debug`, `$autoresearch evals`, etc.
-> The installed Codex package includes the bundled orchestrator and regression helpers under `plugins/autoresearch/skills/autoresearch/` and `.agents/skills/autoresearch/`.
+> Invoke via `$autoresearch` mention syntax. Subcommands are keywords: `$autoresearch rsi`, `$autoresearch plan`, `$autoresearch debug`, `$autoresearch evals`, etc.
+> The installed Codex package includes the bundled orchestrator, RSI gate, and regression helpers under `plugins/autoresearch/skills/autoresearch/` and `.agents/skills/autoresearch/`.
 
 ### pi Quick Start
 
 **Option A — Guided installer (recommended):**
 ```bash
-git clone https://github.com/uditgoenka/autoresearch.git
+git clone https://github.com/Minokun/autoresearch.git
 cd autoresearch
 ./scripts/install.sh --pi --global
 ```
 
 **Option B — pi package install:**
 ```bash
-pi install git:github.com/uditgoenka/autoresearch
+pi install git:github.com/Minokun/autoresearch
 ```
 
 **Option C — Try without installing:**
@@ -336,21 +378,21 @@ pi install git:github.com/uditgoenka/autoresearch
 pi -e ./pi-extension
 ```
 
-> Invoke commands as pi prompt templates: `/autoresearch`, `/autoresearch_debug`, `/autoresearch_fix`, … (underscore names). The dispatcher is a skill: `/skill:autoresearch`.
+> Invoke commands as pi prompt templates: `/autoresearch`, `/autoresearch_rsi`, `/autoresearch_debug`, `/autoresearch_fix`, … (underscore names). The dispatcher is a skill: `/skill:autoresearch`.
 > The pi extension ports the Claude hook guardrails (scout/privacy/dangerous-cmd block, iteration context, simplify gate, stop-notify) to pi extension events. See [`pi-extension/README.md`](pi-extension/README.md) for the full hook→event mapping and `AR_DISABLE_*` flags.
 
 ### Muse Quick Start
 
 **Option A — Guided installer (recommended):**
 ```bash
-git clone https://github.com/uditgoenka/autoresearch.git
+git clone https://github.com/Minokun/autoresearch.git
 cd autoresearch
 ./scripts/install.sh --muse --global
 ```
 
 **Option B — Manual install with the Muse CLI:**
 ```bash
-git clone https://github.com/uditgoenka/autoresearch.git
+git clone https://github.com/Minokun/autoresearch.git
 muse skills install autoresearch/.muse/skills/autoresearch --scope user
 ```
 
@@ -360,8 +402,8 @@ cd /path/to/your-project
 bash /path/to/autoresearch/scripts/install.sh --muse --local
 ```
 
-> Invoke by asking Muse to use the autoresearch skill with a subcommand keyword: `autoresearch plan`, `autoresearch debug`, `autoresearch fix`, etc.
-> The installed Muse package includes the bundled orchestrator and regression helpers under `.muse/skills/autoresearch/`.
+> Invoke by asking Muse to use the autoresearch skill with a subcommand keyword: `autoresearch rsi`, `autoresearch plan`, `autoresearch debug`, `autoresearch fix`, etc.
+> The installed Muse package includes the bundled orchestrator, RSI gate, and regression helpers under `.muse/skills/autoresearch/`.
 
 ### Run It
 
@@ -374,7 +416,46 @@ Verify: npm test -- --coverage | grep "All files"
 Iterations: 25
 ```
 
-Claude reads all files, establishes a baseline, and starts iterating — one change at a time. Keeps improvements, auto-reverts failures, logs everything. Stops after N iterations or when you interrupt.
+The agent reads all files, establishes a baseline, and starts iterating — one change at a time. Keeps improvements, auto-reverts failures, logs everything. Stops after N iterations or when you interrupt.
+
+---
+
+## /autoresearch:rsi — RSI & CRSI Module Improvement
+
+Recursive Self-Improvement (`rsi`) & Continual RSI (`CRSI`) engine for high-rigor module, algorithm, heuristic, and pipeline optimization where Goodhart's Law, evaluator tampering, and stochastic noise must be prevented mechanically.
+
+```
+/autoresearch:rsi
+Goal: Improve retrieval recall@10 without hurting p95 latency
+Module: retriever
+Scope: src/retriever/**
+Metric: recall_at_10 (higher_is_better)
+Verify: python eval/search_eval.py --split dev --json
+Confirm: python eval/search_eval.py --split confirm --seed {seed} --json
+Confirm-Seeds: 42,123,2026
+Guard: pytest tests/retriever_contract.py
+Guard-Metric: p95_ms <= 120
+Protect: eval/search_eval.py, data/dev.jsonl
+Holdout: data/sealed_holdout.jsonl
+Dataset: rag-v2-dev
+Policy: qwen3-reranker
+Carry-SIM: auto
+Iterations: 20
+```
+
+**4-Phase Architecture:**
+1. **Phase 0 — 4-Gate Readiness Audit:** Checks Mechanical Verifiability, Split & Leakage Firewall (`search_dev` / `confirm_dev` / `sealed_holdout`), Multi-Metric Guardrails, and Cheap Git Rollback → assigns `L1_AUTO`, `L2_GATED`, or `L3_BLOCKED` (hard stop if Gate 1 or Gate 4 fails — never invents proxy metrics).
+2. **Phase 1 — Immutable Verifier Lock (`scripts/rsi-gate.mjs`):** Records SHA256 hashes of evaluators/fixtures in `rsi-manifest.json` and captures iteration 0 baseline. In Antigravity, `hooks/eval-guard.cjs` enforces at runtime that holdout reads and verifier/manifest writes are denied.
+3. **Phase 2 — SIM-Guided Diagnostics Loop:** Recalls prior module SIM (`autoresearch/sim/<module>.json`) + `autoresearch/LEARNINGS.md`, forms one root-cause-grouped hypothesis (`--problem-id`, `--action add|revise|replace|remove`, `--predict-buckets`), and gates every candidate through `rsi-gate.mjs evaluate` (scope check → SHA256 verify → `Verify` → `Confirm` / `1.5σ` multi-seed check → `Guard` / `Guard-Metric` → deterministic `fixed`/`missed`/`regressed` SIM attribution → atomic commit or rollback). Runs Fork-and-Flush on plateaus.
+4. **Phase 3 & 4 — 7-Point Anti-Goodhart Critic & Human Promotion Brief:** Launches a zero-history independent Critic (`workflows/rsi-critic.py` or `rsi-gate.mjs critic-packet` + fresh `research` subagent) returning `APPROVE`, `NEEDS_HUMAN_REVIEW`, or `REJECT_CHEAT`, then generates `promotion-brief.md` and updates SIM/CRSI only after human confirmation (**never auto-merges or deploys**).
+
+| Argument | Purpose |
+|----------|---------|
+| `Confirm:` / `Confirm-Seeds:` | Independent confirmation command & comma-separated seeds (`1.5σ` Winner's Curse filter) |
+| `Min-Delta:` / `Confirm-Min-Delta:` | Minimum improvement required to beat incumbent on `Verify` / `Confirm` |
+| `Guard-Metric:` | Quantitative guardrail bounds (e.g., `latency_ms <= 200; avg_boxes <= 15`) |
+| `Protect:` / `Holdout:` | Extra paths SHA256-locked (`Protect`) or forbidden from reads/writes (`Holdout`) |
+| `Carry-SIM:` / `Dataset:` / `Policy:` | CRSI memory inheritance (`auto` \| `none` \| `<path>`) and provenance labels |
 
 ---
 
@@ -454,7 +535,7 @@ Codebase recon → asset inventory → trust boundaries → STRIDE threat model 
 | `--fix` | Auto-fix confirmed Critical/High findings |
 | `--fail-on <severity>` | Exit non-zero for CI/CD gating |
 
-**Output:** Creates `security/{date}-{slug}/` with 7 structured report files.
+**Output:** Creates `autoresearch/security-{date}-{slug}/` with structured report files.
 
 ---
 
@@ -533,7 +614,7 @@ Dynamic doc discovery, project-type detection, validation-fix loop, git-diff sco
 
 ## /autoresearch:reason — Adversarial Refinement
 
-Extends autoresearch to **subjective domains** where no objective metric exists. The blind judge panel is the fitness function.
+Extends autoresearch to **subjective domains** where no objective metric exists. The blind judge panel (backed by deterministic randomization and vote tallying in `scripts/blind-judge.mjs`) is the fitness function.
 
 ```
 /autoresearch:reason
@@ -552,7 +633,7 @@ Iterations: 8
 | `--domain <type>` | software, product, business, security, research, content |
 | `--chain <targets>` | Chain converged output to any autoresearch command |
 
-**Output:** Creates `reason/{date}-{slug}/` with lineage.md, candidates.md, judge-transcripts.md, reason-results.tsv, handoff.json.
+**Output:** Creates `autoresearch/reason-{date}-{slug}/` with lineage.md, candidates.md, judge-transcripts.md, reason-results.tsv, handoff.json.
 
 ---
 
@@ -574,13 +655,13 @@ Topic: Add multi-tenant isolation to the database layer
 | `--mode <mode>` | interactive (default) or autonomous |
 | `--chain <targets>` | plan, predict, debug, scenario, reason, fix, ship, learn |
 
-**Output:** Creates `probe/{date}-{slug}/` with probe-spec.md, constraints.tsv, autoresearch-config.yml, handoff.json.
+**Output:** Creates `autoresearch/probe-{date}-{slug}/` with probe-spec.md, constraints.tsv, autoresearch-config.yml, handoff.json.
 
 ---
 
 ## /autoresearch:improve — Product Improvement Engine
 
-Research what to build next. Discovers ICP challenges via deep multi-source research, scores and ranks improvements, generates per-feature PRDs with evidence chains.
+Research what to build next. Discovers ICP challenges via deep multi-source research, scores and ranks improvements (including RICE scoring matrix and Chinese grounding rules via `references/product-optimization-zh.md`), and generates per-feature PRDs with evidence chains. Supports bridging directly into `plan` via `handoff.json`.
 
 ```
 /autoresearch:improve
@@ -598,9 +679,7 @@ ICP: B2B SaaS product managers at 50-500 person companies
 | `--depth <level>` | shallow (5), standard (15), deep (30+) |
 | `--seeds <categories>` | Override default research categories |
 
-**Output:** Creates `improve/{date}-{slug}/` with research-findings.md, improvement-plan.md, per-feature PRDs, summary.md, improve-results.tsv, handoff.json.
-
-**Terminal emitter** — improve is the last link in any autoresearch chain. PRDs are consumed by external tools (`/ck:plan`, `/ck:cook`), not by other autoresearch commands.
+**Output:** Creates `autoresearch/improve-{date}-{slug}/` with research-findings.md, improvement-plan.md, per-feature PRDs, summary.md, improve-results.tsv, handoff.json.
 
 **Chain into improve:** `/autoresearch:probe --improve`, `/autoresearch:predict --improve`, `/autoresearch:debug --improve`.
 
@@ -608,7 +687,7 @@ ICP: B2B SaaS product managers at 50-500 person companies
 
 ## /autoresearch:evals — Results Analyzer
 
-Analyzes `*-results.tsv` files from any autoresearch run. Surfaces trends, plateau detection, convergence signals, and iteration efficiency. Backward compatible with v2.0.x TSV format.
+Analyzes `*-results.tsv` files from any autoresearch run using deterministic `scripts/eval-tsv.mjs`. Surfaces trends, plateau detection, convergence signals, cross-run comparisons, and iteration efficiency. Backward compatible with v2.0.x TSV format.
 
 ```
 /autoresearch:evals
@@ -653,7 +732,7 @@ Before you push, prove the change didn't break what already worked. Captures bas
 | `--debug` | Force the bisect Hunter (HARD dims passing 3/3 reproduction) |
 | `--max-runs N` | Ceiling on dims×axes×samples×cells (warn+confirm past 200) |
 
-**Output:** Creates `regression/{date}-{slug}/` with regression-results.tsv, stability-report.md, dimensions/<dim>.md, baseline/, evals-summary.md, handoff.json.
+**Output:** Creates `autoresearch/regression-{date}-{slug}/` with regression-results.tsv, stability-report.md, dimensions/<dim>.md, baseline/, evals-summary.md, handoff.json.
 
 > **data-migration is hard-guarded:** opt-in, and refuses any DB URL that isn't ephemeral/allowlisted (`*test*`, `*ci*`, container). Migrations are forward-only by default.
 
@@ -673,9 +752,9 @@ Guard: npm test
 - **Verify** = "Did the metric improve?" (the goal)
 - **Guard** = "Did anything else break?" (the safety net)
 
-If the metric improves but the guard fails, Claude reworks the optimization (up to 2 attempts). Guard/test files are never modified.
+If the metric improves but the guard fails, the agent reworks the optimization (up to 2 attempts). Guard/test files are never modified.
 
-> **Credit:** Guard was contributed by [@pronskiy](https://github.com/pronskiy) (JetBrains) in [PR #7](https://github.com/uditgoenka/autoresearch/pull/7).
+> **Credit:** Guard was originally contributed upstream by [@pronskiy](https://github.com/pronskiy) (JetBrains) in [uditgoenka/autoresearch#7](https://github.com/uditgoenka/autoresearch/pull/7).
 
 ---
 
@@ -691,7 +770,7 @@ iteration  commit   metric  delta   status    description
 3          c3d4e5f  88.3    +1.2    keep      add error handling tests
 ```
 
-Run `/autoresearch:evals` at any time to analyze trends across any TSV file. Adaptive checkpoints fire at floor(max_iterations/3) intervals.
+Run `/autoresearch:evals` at any time to analyze trends across any TSV file. Adaptive checkpoints fire at `floor(max_iterations/3)` intervals. Cross-session insights are distilled into `autoresearch/LEARNINGS.md` and module-level `autoresearch/sim/<module>.json`.
 
 ---
 
@@ -711,24 +790,47 @@ Run `/autoresearch:evals` at any time to analyze trends across any TSV file. Ada
 
 ```
 autoresearch/
-├── README.md
-├── COMPARISON.md                                  ← Karpathy's vs Claude Autoresearch
+├── README.md                                      ← English documentation
+├── README.zh-CN.md                                ← 简体中文文档 (Simplified Chinese)
+├── COMPARISON.md                                  ← Karpathy's vs Autoresearch
 ├── guide/                                         ← Guides — one per command + advanced patterns
 ├── scripts/
-│   ├── install.sh                                 ← Guided installer (Claude Code + OpenCode + Codex + Muse)
-│   ├── transform.sh                               ← Single transform: .claude/ → .opencode/ + .agents/ + .muse/
-│   ├── release.sh                                 ← Release automation
-│   └── release.md                                 ← Release checklist
+│   ├── install.sh                                 ← Guided installer (Claude Code + OpenCode + Codex + pi + Muse)
+│   ├── transform.sh                               ← Syncs .claude/ → claude-plugin/ + antigravity-plugin/ + .opencode/ + .agents/ + .muse/ + pi-extension/ + plugins/
+│   ├── orchestrate.sh                             ← Deterministic orchestrator router & safety screen
+│   ├── rsi-gate.mjs                               ← Immutable RSI/CRSI control plane, SHA256 lock, SIM manager & Promotion Brief
+│   ├── eval-tsv.mjs                               ← Deterministic TSV analyzer & cross-run comparator
+│   ├── blind-judge.mjs                            ← Deterministic label randomizer & vote tally for reason
+│   ├── fork-select.mjs                            ← Fork-and-Flush selector & 1.5σ multi-seed confirmer
+│   ├── learnings.mjs                              ← Cross-session LEARNINGS.md recall & append helper
+│   ├── antigravity-workflows/                     ← Parallel run_workflow scripts (fork-and-flush.py, multi-seed-confirm.py, rsi-critic.py)
+│   ├── score-debug-fix.sh / score-regression.sh   ← Deterministic scoring helpers
+│   ├── release.sh / release.md                    ← Release automation & checklist
+├── antigravity-plugin/                            ← Native Google Antigravity plugin (skill + hooks + workflows)
+│   ├── plugin.json
+│   ├── hooks.json
+│   ├── hooks/                                     ← dangerous-cmd-block, privacy-block, eval-guard, iteration-context
+│   └── skills/autoresearch/                       ← 15 command protocols + references + scripts + workflows
+├── claude-plugin/                                 ← Packaged Claude Code plugin mirror
 ├── .claude/
+│   ├── hooks/autoresearch/                        ← Claude Code native guardrails
 │   ├── skills/autoresearch/
-│   │   ├── SKILL.md                               ← Thin routing table (41 lines)
-│   │   └── references/                            ← 3 focused reference files
-│   │       ├── security-checklist.md              ← STRIDE + OWASP
-│   │       ├── predict-personas.md                ← 5 personas + adversarial set
-│   │       └── reason-judge-protocol.md           ← Adversarial refinement loop
+│   │   ├── SKILL.md                               ← Thin routing & orchestrator table
+│   │   └── references/                            ← 10 focused reference protocols
+│   │       ├── algorithm-experiment-protocol.md   ← Split isolation, 1.5σ multi-seed confirm, fairness
+│   │       ├── behavior-preserving-optimization.md
+│   │       ├── fork-and-flush.md
+│   │       ├── knowledge-loop.md                  ← LEARNINGS.md + SIM + Wiki/Memory recall & distillation
+│   │       ├── orchestrator-routing.md
+│   │       ├── predict-personas.md
+│   │       ├── product-optimization-zh.md         ← Chinese grounding, bilingual output, RICE matrix
+│   │       ├── reason-judge-protocol.md
+│   │       ├── rsi-critic-protocol.md             ← 4-Gate audit, Diagnostics JSON, 7-Point Critic
+│   │       └── security-checklist.md
 │   └── commands/
-│       ├── autoresearch.md                        ← Core loop (self-contained, ~100 lines)
-│       └── autoresearch/                          ← 13 subcommand files (self-contained)
+│       ├── autoresearch.md                        ← Core loop + orchestrator
+│       └── autoresearch/                          ← 14 subcommand files
+│           ├── rsi.md
 │           ├── plan.md
 │           ├── debug.md
 │           ├── fix.md
@@ -742,15 +844,12 @@ autoresearch/
 │           ├── probe.md
 │           ├── evals.md
 │           └── regression.md
-├── .opencode/                                     ← OpenCode port (via transform.sh)
-│   ├── skills/autoresearch/
-│   └── commands/                                  ← 14 command files (autoresearch_*.md)
-├── .agents/                                       ← Codex port (via transform.sh)
-│   └── skills/autoresearch/
-├── .muse/                                         ← Muse port (via transform.sh)
-│   └── skills/autoresearch/
-├── plugins/                                       ← Codex plugin metadata
-│   └── openai.yaml
+├── .opencode/                                     ← OpenCode port (15 commands + skill)
+├── .agents/                                       ← Codex / Agent Skills port
+├── .muse/                                         ← Muse port
+├── pi-extension/                                  ← pi extension + 15 prompt templates + event hooks
+├── plugins/autoresearch/                          ← Codex plugin metadata & skill bundle
+├── tests/                                         ← Test suites (orchestrator, rsi, antigravity, hooks, pi, regression, install, maintenance)
 └── LICENSE
 ```
 
@@ -758,67 +857,43 @@ autoresearch/
 
 ## FAQ
 
+**Q: How does this fork differ from `uditgoenka/autoresearch`?**
+A: `main` on `Minokun/autoresearch` adds `/autoresearch:rsi` (4-Gate readiness audit, SHA256 verifier/holdout lock, SIM/CRSI memory, 7-point Anti-Goodhart Critic, and Promotion Brief), a native Google Antigravity plugin (`antigravity-plugin/`) with runtime `eval-guard` hooks and parallel `run_workflow` scripts, deterministic CLI helpers (`eval-tsv.mjs`, `blind-judge.mjs`, `fork-select.mjs`, `learnings.mjs`), `Confirm-Seeds:` multi-seed confirmation, and Chinese product optimization (`product-optimization-zh.md`). The untouched upstream reference is mirrored on `upstream-master`.
+
+**Q: How do I sync updates from upstream if I clone this repo?**
+A: `main` is the maintained default branch. `upstream-master` mirrors `uditgoenka/autoresearch` `master` for easy diffing (`git diff upstream-master..main`) or cherry-picking upstream fixes.
+
+**Q: Does this work with Google Antigravity?**
+A: Yes. Symlink `antigravity-plugin/` to `~/.gemini/config/plugins/autoresearch` and verify with `agy plugin list`. You get the full 15-command skill, runtime `eval-guard` / `privacy-block` / `dangerous-cmd-block` / `iteration-context` hooks, and parallel `run_workflow` templates for Fork-and-Flush, multi-seed confirmation, and independent RSI Critic audits.
+
+**Q: When should I use `/autoresearch:rsi` vs `/autoresearch`?**
+A: Use `/autoresearch` for quick metric loops or general plain-language goal orchestration. Use `/autoresearch:rsi` when improving critical modules, ML/retrieval heuristics, or prompt pipelines where you need an immutable verifier/holdout lock, `Confirm:` / `Confirm-Seeds:` anti-overfitting checks, structured root-cause memory across sessions (SIM/CRSI), an independent Anti-Goodhart Critic, and a human-reviewed Promotion Brief.
+
 **Q: I don't know what metric to use.**
 A: Run `/autoresearch:plan` — it analyzes your codebase, suggests metrics, and dry-runs the verify command before you launch.
 
-**Q: What changed in v2.2.0?**
-A: The root `/autoresearch` command now supports an autonomous orchestrator mode. Type a plain-language goal (e.g., `/autoresearch help me fix the login bug`) instead of `Metric:`/`Verify:` and the orchestrator classifies your goal, derives a verifiable Success predicate, confirms it once, then loops across subcommands until done. Classic metric-loop behavior is unchanged when `Metric:` or `Verify:` are present.
-
-**Q: What changed in v2.1.0?**
-A: Architecture rebuild. The monolithic SKILL.md (813 lines, ~100K tokens) is replaced with a thin routing file + 12 self-contained command files (~5–8K tokens each). 95% token reduction. A new `/autoresearch:evals` command analyzes iteration results. Every looping command now has a bounded default instead of running unlimited.
-
 **Q: How do bounded defaults work?**
-A: Every looping command ships with a sensible default (e.g., `/autoresearch` defaults to 25 iterations). Override inline: `Iterations: 50` for more, `Iterations: unlimited` for the old unbounded behavior.
+A: Every looping command ships with a sensible default (e.g., `/autoresearch` defaults to 25 iterations, `/autoresearch:rsi` defaults to 20). Override inline: `Iterations: 50` for more, `Iterations: unlimited` for unbounded behavior.
 
-**Q: How does /autoresearch:evals work?**
-A: Point it at any `*-results.tsv` file from a previous run. It reports trends, plateau detection, and a recommendation. Use `--evals-interval N` during a live run to get checkpoint reports without interrupting the loop.
+**Q: How does `/autoresearch:evals` work?**
+A: Point it at any `*-results.tsv` file from a previous run. It runs `scripts/eval-tsv.mjs` to report trends, plateau detection, cross-run diffs, and recommendations. Use `--evals-interval N` during a live run to get checkpoint reports without interrupting the loop.
 
-**Q: Does this work with any project?**
-A: Yes. Any language, framework, or domain. Install via plugin (Claude Code), installer script, or manual copy.
-
-**Q: Does this work with OpenCode?**
-A: Yes. Run `./scripts/install.sh --opencode --global` or manually copy `.opencode/` files. Commands use underscore naming (`/autoresearch_debug`, `/autoresearch_evals`, etc.). All 14 commands available.
-
-**Q: Does this work with OpenAI Codex?**
-A: Yes. Run `./scripts/install.sh --codex --global` or copy `.agents/skills/autoresearch/` to `~/.codex/skills/autoresearch`. Invoke via `$autoresearch` mention syntax.
-
-**Q: Does this work with Muse?**
-A: Yes. Run `./scripts/install.sh --muse --global`, or `muse skills install autoresearch/.muse/skills/autoresearch --scope user`. Ask Muse to use the autoresearch skill with a subcommand keyword (`autoresearch plan`, `autoresearch debug`, etc.). Hook guardrails are Claude Code-only.
+**Q: Does this work with OpenCode, Codex, pi, and Muse?**
+A: Yes. Run `./scripts/install.sh --opencode --global`, `--codex --global`, `--pi --global`, or `--muse --global` (or install via `pi install git:github.com/Minokun/autoresearch`). All 15 commands are synced across every distribution.
 
 **Q: How do I stop the loop?**
-A: `Ctrl+C` or add `Iterations: N` to your inline config. Claude commits before verifying, so your last successful state is always in git.
+A: `Ctrl+C` or add `Iterations: N` to your inline config. Experiments commit before or on verified keep, and failures auto-revert cleanly.
 
-**Q: Can I use this for non-code tasks?**
-A: Absolutely. Sales emails, marketing copy, HR policies, runbooks — anything with a measurable metric. See [Examples by Domain](guide/examples-by-domain.md).
-
-**Q: Does /autoresearch:security modify my code?**
-A: No. Read-only by default. Use `--fix` to opt into auto-remediation of confirmed Critical/High findings.
-
-**Q: What's the difference between /autoresearch:predict and /autoresearch:reason?**
-A: Predict is a one-shot analysis — 5 experts debate your existing code. Reason is an iterative refinement loop — competing candidates are generated, critiqued, synthesized, and blind-judged over multiple rounds until convergence. Use predict for analysis before acting; use reason for decisions where no objective metric exists.
-
-**Q: What is handoff.json?**
-A: A structured file emitted by plan, probe, reason, and other commands that carries Goal/Scope/Metric/Verify config for downstream commands. When you `--chain plan,autoresearch`, the chain reads handoff.json automatically.
+**Q: What is `handoff.json`?**
+A: A structured file emitted by `plan`, `probe`, `reason`, `improve`, `rsi`, and other commands that carries Goal/Scope/Metric/Verify config for downstream commands. When you `--chain plan,autoresearch`, the chain reads `handoff.json` automatically.
 
 ---
 
 ## Contributing
 
-Contributions welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
+Contributions welcome! Please target the `main` branch when opening PRs on `Minokun/autoresearch`. See [CONTRIBUTING.md](CONTRIBUTING.md) for general guidelines.
 
-Areas of interest: new domain examples, verification script templates, CI/CD integrations, real-world benchmarks. All guides are in [guide/](guide/).
-
----
-
-## Star History
-
-<a href="https://www.star-history.com/?repos=uditgoenka%2Fautoresearch&type=timeline&legend=top-left">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/image?repos=uditgoenka/autoresearch&type=timeline&theme=dark&legend=bottom-right&v=20260319" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/image?repos=uditgoenka/autoresearch&type=timeline&legend=bottom-right&v=20260319" />
-   <img alt="Star History Chart" src="https://api.star-history.com/image?repos=uditgoenka/autoresearch&type=timeline&legend=bottom-right&v=20260319" />
- </picture>
-</a>
+If you edit skills, commands, references, or scripts under `.claude/`, run `./scripts/transform.sh` and the test suite (`tests/test-orchestrator.sh`, `tests/test-rsi.sh`, `tests/test-antigravity.sh`) so all distributions stay in sync.
 
 ---
 
@@ -831,32 +906,15 @@ MIT — see [LICENSE](LICENSE).
 ## Credits
 
 - **[Andrej Karpathy](https://github.com/karpathy)** — for [autoresearch](https://github.com/karpathy/autoresearch)
+- **[Udit Goenka](https://udit.co)** — creator of upstream [uditgoenka/autoresearch](https://github.com/uditgoenka/autoresearch), which this fork builds upon
 - **Cai, Ziakas, Kontonis, Pearce, Sen, Krishnamurthy, Garg, Papailiopoulos** — for [Fork-and-Flush](https://arxiv.org/abs/2610.07447)
 - **Zhang, Ji, Sun, Li, et al.** — for [Stateless Language Agents](https://arxiv.org/abs/2610.07625) (the Advisor behind guided branches)
 - **[Anthropic](https://anthropic.com)** — for [Claude Code](https://docs.anthropic.com/en/docs/claude-code) and the skills system
-- **[OpenCode](https://opencode.ai)** — for the OpenCode terminal agent
-- **[OpenAI](https://openai.com)** — for [Codex](https://developers.openai.com/codex) and the agent skills standard
-
----
+- **[Google DeepMind](https://deepmind.google)** — for Antigravity plugins, hooks, and workflow orchestration
+- **[OpenCode](https://opencode.ai)** · **[OpenAI Codex](https://developers.openai.com/codex)** · **[pi](https://github.com/earendil-works/pi-coding-agent)** · **Muse**
 
 <div align="center">
 
-## About the Author
-
-<a href="https://udit.co">
-  <img src="https://avatars.githubusercontent.com/uditgoenka" width="80" style="border-radius: 50%;" alt="Udit Goenka" />
-</a>
-
-**[Udit Goenka](https://udit.co)** — AI Product Expert, Founder & Angel Investor
-
-Self-taught builder who went from a slow internet connection in India to founding multiple companies and helping 700+ startups generate over ~$25m in revenue.
-
-**Building:** [TinyCheque](https://tinycheque.com) (India's first agentic AI venture studio) · [Firstsales.io](https://firstsales.io) (sales automation)
-
-**Investing:** 38 startups backed, 6 exits. Focused on early-stage AI and SaaS.
-
-**Connect:** [udit.co](https://udit.co) · [@iuditg](https://x.com/iuditg) · [@uditgoenka](https://github.com/uditgoenka) · [Newsletter](https://udit.co/blog)
-
-> *"Autonomy scales when you constrain scope, clarify success, mechanize verification, and let agents optimize tactics while humans optimize strategy."*
+*Maintained on [`Minokun/autoresearch`](https://github.com/Minokun/autoresearch) (`main`) · Upstream reference tracked on `upstream-master`*
 
 </div>
