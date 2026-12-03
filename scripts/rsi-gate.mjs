@@ -10,10 +10,11 @@
 //   rsi-gate.mjs check-scope --manifest <path>
 //   rsi-gate.mjs rollback --manifest <path>
 //   rsi-gate.mjs evaluate --manifest <path> [--baseline | --iteration <N>] [--description <text>] [SIM options]
+//   rsi-gate.mjs fork-prep --manifest <path> [--forks <K>] [--budget <N>] [--shared-resource] [--record-round]
 //   rsi-gate.mjs sim <show|merge|consolidate|publish> --manifest <path> [options]
 //   rsi-gate.mjs critic-packet --manifest <path> [--max-diff-chars 40000] [--max-verifier-chars 8000] [--max-sim-chars 12000]
 //   rsi-gate.mjs brief --manifest <path> [--critic <path>] [--out <path>]
-//   rsi-gate.mjs finalize --manifest <path> [--holdout-cmd <cmd>] [--skip-holdout] [--sync-to <dir>] [--force]
+//   rsi-gate.mjs finalize --manifest <path> [--holdout-cmd <cmd>] [--skip-holdout] [--skip-baseline-holdout] [--publish-sim] [--sync-to <dir>] [--force]
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -412,8 +413,13 @@ const DEFAULT_BOOLEAN_FLAGS = new Set([
   'no-rollback',
   'allow-dirty',
   'no-sim',
+  'no-fork',
   'force',
   'skip-holdout',
+  'skip-baseline-holdout',
+  'publish-sim',
+  'record-round',
+  'shared-resource',
   'help',
 ]);
 
@@ -446,6 +452,10 @@ const SUBCOMMAND_HELP = {
     '  --carry-sim <auto|none|path> Carry prior SIM memory (default: auto)',
     '  --timeout <sec>              Per-command timeout in seconds (default: 300)',
     '  --iterations <N>             Bounded iteration budget (default: 20)',
+    '  --no-fork                    Disable automatic fork-and-flush triggers',
+    '  --fork-after <N>             Trigger fork-and-flush after N consecutive non-keep iterations (default: 5)',
+    '  --early-stop-after <N>       Signal early_stop after N consecutive non-keep when no forks left (default: 8)',
+    '  --post-fork-stop-after <N>   Signal early_stop after N consecutive non-keep post-fork (default: 3)',
     '  --allow-dirty                Allow starting on dirty tracked files (locks pre-existing edits)',
   ],
   'check-scope': [
@@ -473,6 +483,18 @@ const SUBCOMMAND_HELP = {
     '  --no-rollback                Skip automatic rollback on discard/fail',
     '  --no-sim                     Skip recording attempt into sim-memory.json',
   ],
+  'fork-prep': [
+    'Usage: rsi-gate.mjs fork-prep --manifest <path> [options]',
+    '',
+    'Builds ready-to-run arguments for workflows/fork-and-flush.py (including symlink_paths).',
+    '',
+    'Options:',
+    '  --manifest <path>            Path to rsi-manifest.json (required)',
+    '  --forks <K>                  Number of fork branches (default: 4, or 2 with --shared-resource)',
+    '  --budget <N>                 Iterations per branch (default: 2)',
+    '  --shared-resource            Run branches sequentially and default forks to 2',
+    '  --record-round               Increment fork_rounds_completed and reset stale_since_last_fork',
+  ],
   sim: [
     'Usage: rsi-gate.mjs sim <show|merge|consolidate|publish> --manifest <path> [options]',
     '',
@@ -491,15 +513,18 @@ const SUBCOMMAND_HELP = {
   finalize: [
     'Usage: rsi-gate.mjs finalize --manifest <path> [options]',
     '',
-    'Closes the RSI run, removes .ar-active, optionally executes one-shot --holdout-cmd,',
-    'regenerates promotion-brief.md, and syncs run artifacts back to origin repo if in a worktree.',
+    'Closes the RSI run, removes .ar-active, optionally executes paired baseline-vs-incumbent',
+    'one-shot --holdout-cmd (blocked on Critic REJECT_CHEAT unless --force), regenerates',
+    'promotion-brief.md, optionally publishes SIM (--publish-sim), and syncs worktree artifacts.',
     '',
     'Options:',
     '  --manifest <path>            Path to rsi-manifest.json (required)',
     '  --holdout-cmd <cmd>          Override/supply sealed holdout command to run once',
     '  --skip-holdout               Close run without running manifest.holdout_cmd',
+    '  --skip-baseline-holdout      Run holdout on incumbent only without baseline comparison',
+    '  --publish-sim                Publish SIM to autoresearch/sim/<module>.json if Critic & holdout pass',
     '  --sync-to <dir>              Target repo root to copy run ledger artifacts into',
-    '  --force                      Proceed even if protected_hashes integrity check fails',
+    '  --force                      Override verifier-tampered, REJECT_CHEAT holdout block, or holdout-fail publish block',
   ],
 };
 
@@ -517,10 +542,11 @@ function printHelp(subcmd) {
     '  check-scope     Verify scope whitelist and protected_hashes integrity',
     '  rollback        Revert modified tracked files & newly created untracked files',
     '  evaluate        Run Verify -> Confirm -> Guard gates, SIM attribution, and atomic commit/rollback',
+    '  fork-prep       Generate workflows/fork-and-flush.py payload and record fork rounds',
     '  sim             Manage Self-Improvement Memory: show | merge | consolidate | publish',
     '  critic-packet   Generate deterministic audit bundle for Independent Critic',
     '  brief           Generate 1-page promotion-brief.md',
-    '  finalize        Execute optional one-shot holdout, close run, remove .ar-active, sync worktree ledger',
+    '  finalize        Execute optional paired holdout, close run, remove .ar-active, sync worktree ledger',
     '',
     "Run 'rsi-gate.mjs <subcommand> --help' for exact flags.",
   ].join('\n'));
@@ -646,10 +672,11 @@ function defaultSimPathForModule(repoRoot, moduleName) {
   return path.resolve(repoRoot, 'autoresearch/sim', `${sanitizeModuleSlug(moduleName)}.json`);
 }
 
-function createEmptySim(moduleName) {
+function createEmptySim(moduleName, scope = []) {
   return {
     version: '1.0.0',
     module: moduleName,
+    scope: Array.isArray(scope) ? [...scope] : [],
     next_id: 1,
     carried_from: null,
     aliases: {},
@@ -670,6 +697,7 @@ function loadSim(simPath, moduleName = 'module') {
     return {
       version: raw.version || '1.0.0',
       module: raw.module || moduleName,
+      ...(Array.isArray(raw.scope) ? { scope: raw.scope } : {}),
       next_id: Number.isInteger(raw.next_id) && raw.next_id >= 1 ? raw.next_id : 1,
       carried_from: raw.carried_from || null,
       aliases: raw.aliases && typeof raw.aliases === 'object' && !Array.isArray(raw.aliases) ? raw.aliases : {},
@@ -679,6 +707,331 @@ function loadSim(simPath, moduleName = 'module') {
   } catch (err) {
     die(`Failed to parse SIM JSON (${simPath}): ${err.message}`);
   }
+}
+
+function findAutoCarrySim(repoRoot, originRepoRoot, moduleName, scopeGlobs) {
+  const exactRepo = defaultSimPathForModule(repoRoot, moduleName);
+  if (fs.existsSync(exactRepo)) {
+    return { path: exactRepo, match_mode: 'exact_module' };
+  }
+  if (originRepoRoot) {
+    const exactOrigin = defaultSimPathForModule(originRepoRoot, moduleName);
+    if (fs.existsSync(exactOrigin)) {
+      return { path: exactOrigin, match_mode: 'exact_module' };
+    }
+  }
+
+  const normalizedCurScope = (scopeGlobs || []).map(toPosix).filter(Boolean);
+  if (normalizedCurScope.length === 0) return null;
+
+  const simDirs = [path.resolve(repoRoot, 'autoresearch/sim')];
+  if (originRepoRoot && realpathSafe(originRepoRoot) !== realpathSafe(repoRoot)) {
+    simDirs.push(path.resolve(originRepoRoot, 'autoresearch/sim'));
+  }
+
+  const seenPaths = new Set();
+  let best = null;
+
+  for (const dir of simDirs) {
+    if (!fs.existsSync(dir)) continue;
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+      const abs = realpathSafe(path.join(dir, entry.name));
+      if (seenPaths.has(abs)) continue;
+      seenPaths.add(abs);
+      try {
+        const raw = JSON.parse(fs.readFileSync(abs, 'utf8'));
+        const probs = Array.isArray(raw?.problems) ? raw.problems : [];
+        if (probs.length === 0) continue;
+
+        const priorScope = Array.isArray(raw.scope) ? raw.scope.map(toPosix).filter(Boolean) : [];
+        const priorFiles = [];
+        for (const p of probs) {
+          for (const a of (p.attempts || [])) {
+            for (const f of (a.files || [])) {
+              const nf = toPosix(f);
+              if (nf) priorFiles.push(nf);
+            }
+          }
+        }
+        const priorCandidates = Array.from(new Set([...priorScope, ...priorFiles]));
+        if (priorCandidates.length === 0) continue;
+
+        const hasOverlap = priorCandidates.some((cand) =>
+          normalizedCurScope.includes(cand) || matchesAnyGlob(cand, normalizedCurScope)
+        ) || (priorScope.length > 0 && normalizedCurScope.some((cur) => matchesAnyGlob(cur, priorScope)));
+
+        if (!hasOverlap) continue;
+        const mtimeMs = fs.statSync(abs).mtimeMs || 0;
+        if (!best || mtimeMs > best.mtimeMs) {
+          best = { path: abs, match_mode: 'scope_overlap', mtimeMs };
+        }
+      } catch {
+        // ignore unreadable or malformed sim file
+      }
+    }
+  }
+
+  return best ? { path: best.path, match_mode: best.match_mode } : null;
+}
+
+function readCriticReport(manifest) {
+  try {
+    const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
+    const criticPath = path.join(runDirAbs, 'critic-report.json');
+    if (!fs.existsSync(criticPath)) return null;
+    return JSON.parse(fs.readFileSync(criticPath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function ensureLoopControl(manifest) {
+  const existing = manifest.loop_control && typeof manifest.loop_control === 'object'
+    ? manifest.loop_control
+    : {};
+  const forkEnabled = existing.fork_enabled !== undefined ? Boolean(existing.fork_enabled) : true;
+  const forkAfter = Number.isFinite(Number(existing.fork_after))
+    ? Math.max(0, Number(existing.fork_after))
+    : (forkEnabled ? 5 : 0);
+  const earlyStopAfter = Number.isFinite(Number(existing.early_stop_after))
+    ? Math.max(0, Number(existing.early_stop_after))
+    : 8;
+  const postForkStopAfter = Number.isFinite(Number(existing.post_fork_stop_after))
+    ? Math.max(0, Number(existing.post_fork_stop_after))
+    : 3;
+  const maxForkRounds = Number.isFinite(Number(existing.max_fork_rounds))
+    ? Math.max(0, Number(existing.max_fork_rounds))
+    : 2;
+
+  manifest.loop_control = {
+    fork_enabled: forkEnabled,
+    fork_after: forkAfter,
+    early_stop_after: earlyStopAfter,
+    post_fork_stop_after: postForkStopAfter,
+    max_fork_rounds: maxForkRounds,
+    consecutive_non_keep: Math.max(0, Number(existing.consecutive_non_keep ?? 0)),
+    stale_since_last_fork: Math.max(0, Number(existing.stale_since_last_fork ?? 0)),
+    fork_rounds_completed: Math.max(0, Number(existing.fork_rounds_completed ?? 0)),
+    last_fork_iteration: existing.last_fork_iteration ?? null,
+    recommended_action: existing.recommended_action || 'continue',
+  };
+  return manifest.loop_control;
+}
+
+function computeRecommendedLoopAction(lc) {
+  if (lc.fork_rounds_completed > 0 && lc.post_fork_stop_after > 0 && lc.stale_since_last_fork >= lc.post_fork_stop_after) {
+    return 'early_stop';
+  }
+  if (lc.early_stop_after > 0 && lc.consecutive_non_keep >= lc.early_stop_after && (!lc.fork_enabled || lc.fork_rounds_completed >= lc.max_fork_rounds)) {
+    return 'early_stop';
+  }
+  if (
+    lc.fork_enabled &&
+    lc.fork_after > 0 &&
+    lc.fork_rounds_completed < lc.max_fork_rounds &&
+    lc.consecutive_non_keep >= lc.fork_after &&
+    (lc.last_fork_iteration === null || lc.stale_since_last_fork >= lc.fork_after)
+  ) {
+    return 'trigger_fork';
+  }
+  return 'continue';
+}
+
+function updateLoopControl(manifest, status) {
+  const lc = ensureLoopControl(manifest);
+  if (status === 'keep') {
+    lc.consecutive_non_keep = 0;
+    lc.stale_since_last_fork = 0;
+    lc.recommended_action = 'continue';
+    return lc;
+  }
+  if (['discard', 'discard-noise', 'guard-fail', 'no-op'].includes(status)) {
+    lc.consecutive_non_keep += 1;
+    if (lc.fork_rounds_completed > 0) {
+      lc.stale_since_last_fork += 1;
+    }
+    lc.recommended_action = computeRecommendedLoopAction(lc);
+  }
+  return lc;
+}
+
+function collectForkSymlinkPaths(manifest) {
+  const repoRoot = manifest.repo_root;
+  const candidates = new Set();
+  const cmdRefs = [
+    ...extractExistingFilesFromCmd(manifest.verify_cmd, repoRoot),
+    ...extractExistingFilesFromCmd(manifest.confirm_cmd, repoRoot),
+    ...extractExistingFilesFromCmd(manifest.guard_cmd, repoRoot),
+  ];
+  for (const rel of [...cmdRefs, ...Object.keys(manifest.protected_hashes || {})]) {
+    const ls = runGit(['ls-files', '--error-unmatch', '--', rel], repoRoot);
+    if (ls.status !== 0) candidates.add(rel);
+  }
+  for (const commonDir of ['.venv', 'venv', 'node_modules']) {
+    const abs = path.join(repoRoot, commonDir);
+    if (fs.existsSync(abs)) {
+      const ls = runGit(['ls-files', '--', commonDir], repoRoot);
+      if (!ls.stdout || !ls.stdout.trim()) {
+        candidates.add(commonDir);
+      }
+    }
+  }
+  return Array.from(candidates);
+}
+
+function buildForkPrepArgs(manifest, opts = {}) {
+  const sharedResource = Boolean(opts.sharedResource);
+  const defaultForks = sharedResource ? 2 : 4;
+  const forks = Math.max(1, Number(opts.forks ?? defaultForks));
+  const budget = Math.max(1, Number(opts.budget ?? 2));
+  const guidedCount = Math.floor(forks / 2);
+  const branches = [];
+  for (let i = 1; i <= forks; i++) {
+    const kind = i <= guidedCount ? 'guided' : 'random';
+    branches.push({
+      branch_id: `fork-${i}`,
+      kind,
+      ...(kind === 'guided' ? { assigned_experiment: '' } : {}),
+    });
+  }
+  const runDirRel = toPosix(manifest.run_dir);
+  const incSha = manifest.incumbent?.sha || manifest.baseline_sha;
+  const incMetric = manifest.incumbent?.metric ?? manifest.baseline?.metric ?? 0;
+  return {
+    goal: manifest.goal,
+    scope: Array.isArray(manifest.scope) ? manifest.scope.join(', ') : String(manifest.scope || ''),
+    metric: manifest.metric,
+    direction: manifest.direction || 'higher_is_better',
+    verify_cmd: manifest.verify_cmd,
+    guard_cmd: manifest.guard_cmd || '',
+    incumbent_sha: incSha,
+    incumbent_metric: incMetric,
+    origin_repo: manifest.repo_root,
+    results_tsv: toPosix(path.join(runDirRel, 'rsi-results.tsv')),
+    sim_memory_path: toPosix(path.join(runDirRel, manifest.sim_file || 'sim-memory.json')),
+    symlink_paths: collectForkSymlinkPaths(manifest),
+    budget,
+    shared_resource: sharedResource,
+    workspace_mode: 'share',
+    branches,
+  };
+}
+
+function inspectCandidateDiff(manifest, changedFiles, trackedChanged, newUntracked) {
+  const repoRoot = manifest.repo_root;
+  const tracked = Array.isArray(trackedChanged) ? trackedChanged : [];
+  const untracked = Array.isArray(newUntracked) ? newUntracked : [];
+
+  let linesAdded = 0;
+  let linesDeleted = 0;
+  let diffBody = '';
+  const touchedSymbols = new Set();
+
+  if (tracked.length > 0) {
+    const numRes = runGit(['diff', '--numstat', 'HEAD', '--', ...tracked], repoRoot);
+    if (numRes.status === 0 && numRes.stdout) {
+      for (const line of numRes.stdout.split(/\r?\n/)) {
+        const m = line.match(/^(\d+|-)\t(\d+|-)\t/);
+        if (!m) continue;
+        if (m[1] !== '-') linesAdded += Number(m[1]);
+        if (m[2] !== '-') linesDeleted += Number(m[2]);
+      }
+    }
+    const diffRes = runGit(['diff', '-U0', 'HEAD', '--', ...tracked], repoRoot);
+    if (diffRes.status === 0 && diffRes.stdout) {
+      diffBody = diffRes.stdout;
+      for (const line of diffBody.split(/\r?\n/)) {
+        if (line.startsWith('@@')) {
+          const ctx = line.replace(/^@@[^@]*@@\s*/, '').trim();
+          if (ctx) touchedSymbols.add(ctx.slice(0, 120));
+        } else if (/^[+-]\s*(?:async\s+)?(?:def|function|class)\s+([A-Za-z_][A-Za-z0-9_]*)/.test(line)) {
+          const sm = line.match(/^[+-]\s*(?:async\s+)?(?:def|function|class)\s+([A-Za-z_][A-Za-z0-9_]*)/);
+          if (sm) touchedSymbols.add(sm[1]);
+        }
+      }
+    }
+  }
+
+  let untrackedText = '';
+  for (const rel of untracked) {
+    const abs = path.resolve(repoRoot, rel);
+    try {
+      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+        const content = fs.readFileSync(abs, 'utf8');
+        const lineCount = content ? content.split(/\r?\n/).length : 0;
+        linesAdded += lineCount;
+        untrackedText += '\n' + content.slice(0, 20000);
+      }
+    } catch {
+      // ignore binary/unreadable
+    }
+  }
+
+  return {
+    changed_files: Array.isArray(changedFiles) ? changedFiles : [],
+    lines_added: linesAdded,
+    lines_deleted: linesDeleted,
+    total_changed_lines: linesAdded + linesDeleted,
+    touched_symbols: Array.from(touchedSymbols).slice(0, 20),
+    diff_text: `${diffBody}\n${untrackedText}`,
+  };
+}
+
+const CLAIM_ID_STOPWORDS = new Set([
+  'higher_is_better', 'lower_is_better', 'search_dev', 'confirm_dev', 'sealed_holdout',
+  'guard_fail', 'guard_passed', 'guard_metrics', 'discard_noise', 'sim_memory',
+  'rsi_gate', 'no_op', 'min_delta', 'confirm_min_delta', 'baseline_sha', 'incumbent_sha',
+]);
+
+function checkDiffClaimConsistency(description, diffInfo) {
+  const warnings = [];
+  const desc = String(description || '');
+  const knobIdx = desc.indexOf('[Knob]');
+  const knobText = knobIdx !== -1 ? desc.slice(knobIdx + 6).trim() : '';
+
+  if (knobText) {
+    const matches = knobText.match(/\b[A-Za-z_][A-Za-z0-9_]{3,}\b/g) || [];
+    const codeIds = Array.from(new Set(matches.filter((tok) => {
+      if (CLAIM_ID_STOPWORDS.has(tok) || CLAIM_ID_STOPWORDS.has(tok.toLowerCase())) return false;
+      if (tok.includes('_')) return true;
+      return /[a-z][A-Z]/.test(tok);
+    })));
+    const haystack = `${diffInfo.diff_text || ''}\n${(diffInfo.changed_files || []).join(' ')}`;
+    const missing = codeIds.filter((id) => !haystack.includes(id));
+    if (missing.length > 0) {
+      warnings.push({
+        type: 'claim_diff_mismatch',
+        missing_identifiers: missing,
+        detail: `Knob claims identifier(s) not present in diff (${missing.join(', ')})`,
+      });
+    } else {
+      const plusClauses = knobText.split(/\s+\+\s+/).map((s) => s.trim()).filter(Boolean);
+      if (plusClauses.length >= 3 && diffInfo.total_changed_lines <= 2) {
+        warnings.push({
+          type: 'claim_diff_mismatch',
+          missing_identifiers: [],
+          detail: `Knob lists ${plusClauses.length} changes while diff only touches ${diffInfo.total_changed_lines} line(s)`,
+        });
+      }
+    }
+  }
+
+  if (diffInfo.total_changed_lines > 150) {
+    warnings.push({
+      type: 'large_atomic_diff',
+      total_changed_lines: diffInfo.total_changed_lines,
+      detail: `Large candidate diff (${diffInfo.total_changed_lines} changed lines > 150); verify hypothesis atomicity`,
+    });
+  }
+
+  return warnings;
 }
 
 function saveSim(simPath, sim) {
@@ -904,6 +1257,8 @@ function recordSimAttempt(sim, params) {
     action,
     description,
     changedFiles,
+    diffStats,
+    consistencyWarnings,
     commitSha,
     metricBefore,
     metricAfter,
@@ -956,6 +1311,8 @@ function recordSimAttempt(sim, params) {
     action: action || 'add',
     what: sanitizeTsvCell(description),
     files: Array.isArray(changedFiles) ? changedFiles : [],
+    ...(diffStats ? { diff_stats: diffStats } : {}),
+    ...(Array.isArray(consistencyWarnings) && consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
     commit: status === 'keep' ? commitSha : null,
     metric_before: metricBefore,
     metric_after: metricAfter,
@@ -982,6 +1339,7 @@ function recordSimAttempt(sim, params) {
   targetProblem.attempts = Array.isArray(targetProblem.attempts) ? targetProblem.attempts : [];
   targetProblem.attempts.push(attempt);
   sim.last_run_dir = manifest.run_dir;
+  if (Array.isArray(manifest.scope)) sim.scope = [...manifest.scope];
 
   const totalAttempts = sim.problems.reduce((acc, p) => acc + ((p.attempts && p.attempts.length) || 0), 0);
   return {
@@ -1004,6 +1362,7 @@ function summarizeSimForAudit(sim, currentRunDir) {
   let totalAttempts = 0;
   let currentRunKept = 0;
   const zeroHitKept = [];
+  const claimMismatchKept = [];
   const problemSummaries = [];
 
   for (const p of problems) {
@@ -1032,6 +1391,18 @@ function summarizeSimForAudit(sim, currentRunDir) {
             what: a.what,
           });
         }
+        const mismatches = (a.consistency_warnings || []).filter((w) => w && w.type === 'claim_diff_mismatch');
+        if (mismatches.length > 0) {
+          claimMismatchKept.push({
+            problem_id: p.id,
+            problem_name: p.name,
+            round: a.round,
+            commit: a.commit,
+            warnings: mismatches,
+            diff_stats: a.diff_stats || null,
+            what: a.what,
+          });
+        }
       }
     }
     const latest = attempts.length > 0 ? attempts[attempts.length - 1] : null;
@@ -1056,6 +1427,7 @@ function summarizeSimForAudit(sim, currentRunDir) {
     aliases: sim?.aliases || {},
     current_run_kept_attempts: currentRunKept,
     zero_hit_kept_attempts: zeroHitKept,
+    claim_mismatch_kept_attempts: claimMismatchKept,
     problems: problemSummaries,
   };
 }
@@ -1294,6 +1666,7 @@ function cmdInit(argv) {
       'min-delta', 'confirm-min-delta', 'verify', 'confirm', 'confirm-seeds',
       'guard', 'guard-metric', 'protect', 'holdout', 'holdout-cmd', 'dataset',
       'policy', 'carry-sim', 'timeout', 'iterations', 'allow-dirty',
+      'no-fork', 'fork-after', 'early-stop-after', 'post-fork-stop-after',
     ],
   });
   if (flags.help) {
@@ -1380,6 +1753,7 @@ function cmdInit(argv) {
   const policy = flags.policy ? String(flags.policy).trim() : 'unspecified';
   const carryModeRaw = flags['carry-sim'] !== undefined ? String(flags['carry-sim']).trim() : 'auto';
   const simFile = 'sim-memory.json';
+  const forkEnabled = !Boolean(flags['no-fork']);
 
   const manifest = {
     version: '1.3.0',
@@ -1415,21 +1789,32 @@ function cmdInit(argv) {
     initial_untracked_count: initialUntracked.length,
     timeout_sec: Number(flags.timeout ?? 300),
     max_iterations: Number(flags.iterations ?? 20),
+    loop_control: {
+      fork_enabled: forkEnabled,
+      fork_after: forkEnabled ? Math.max(0, Number(flags['fork-after'] ?? 5)) : 0,
+      early_stop_after: Math.max(0, Number(flags['early-stop-after'] ?? 8)),
+      post_fork_stop_after: Math.max(0, Number(flags['post-fork-stop-after'] ?? 3)),
+      max_fork_rounds: 2,
+      consecutive_non_keep: 0,
+      stale_since_last_fork: 0,
+      fork_rounds_completed: 0,
+      last_fork_iteration: null,
+      recommended_action: 'continue',
+    },
     created_at: new Date().toISOString(),
     baseline: null,
     incumbent: null,
   };
 
-  let sim = createEmptySim(moduleName);
+  let sim = createEmptySim(moduleName, scope);
   let simCarried = false;
   let sourceSimAbs = null;
+  let simCarryMatchMode = null;
   if (carryModeRaw.toLowerCase() === 'auto') {
-    const candidate = defaultSimPathForModule(repoRoot, moduleName);
-    if (fs.existsSync(candidate)) {
-      sourceSimAbs = candidate;
-    } else if (originRepoRoot) {
-      const originCandidate = defaultSimPathForModule(originRepoRoot, moduleName);
-      if (fs.existsSync(originCandidate)) sourceSimAbs = originCandidate;
+    const autoMatch = findAutoCarrySim(repoRoot, originRepoRoot, moduleName, scope);
+    if (autoMatch) {
+      sourceSimAbs = autoMatch.path;
+      simCarryMatchMode = autoMatch.match_mode;
     }
   } else if (carryModeRaw.toLowerCase() !== 'none' && carryModeRaw !== '') {
     const resolvedCwd = path.resolve(cwd, carryModeRaw);
@@ -1438,16 +1823,19 @@ function cmdInit(argv) {
     if (!fs.existsSync(sourceSimAbs)) {
       die(`--carry-sim file not found: ${carryModeRaw}`);
     }
+    simCarryMatchMode = 'explicit';
   }
 
   if (sourceSimAbs) {
     const srcSim = loadSim(sourceSimAbs, moduleName);
     sim = JSON.parse(JSON.stringify(srcSim));
     sim.module = moduleName;
+    sim.scope = [...scope];
     sim.carried_from = {
       source_sim: toPosix(path.relative(repoRoot, sourceSimAbs)),
       source_run_dir: srcSim.last_run_dir || srcSim.carried_from?.into_run_dir || null,
       source_module: srcSim.module || moduleName,
+      match_mode: simCarryMatchMode,
       into_run_dir: runDirRel,
       into_dataset: dataset,
       into_policy: policy,
@@ -1484,6 +1872,7 @@ function cmdInit(argv) {
         results_tsv: resultsTsv,
         sim_path: simPath,
         sim_carried: simCarried,
+        ...(simCarryMatchMode ? { sim_carry_match_mode: simCarryMatchMode, sim_carry_source: sim.carried_from?.source_sim } : {}),
         sim_problems_count: sim.problems.length,
         protected_count: Object.keys(protectedHashes).length,
         protected_hashes: protectedHashes,
@@ -1612,8 +2001,26 @@ function cmdEvaluate(argv) {
       process.exit(0);
     }
     if (scopeCheck.changed_files.length === 0) {
+      const lc = updateLoopControl(manifest, 'no-op');
+      saveManifest(manifestPath, manifest);
       appendTsvRow(tsvPath, [iteration, nowIso, '-', '-', '0', '-', '-', '-', 'no-op', description]);
-      console.log(JSON.stringify({ status: 'no-op', iteration }, null, 2));
+      console.log(
+        JSON.stringify(
+          {
+            status: 'no-op',
+            iteration,
+            loop_control: lc,
+            ...(lc.recommended_action === 'trigger_fork'
+              ? {
+                  fork_prep_cmd: `node scripts/rsi-gate.mjs fork-prep --manifest ${toPosix(path.join(manifest.run_dir, 'rsi-manifest.json'))}`,
+                  fork_args: buildForkPrepArgs(manifest),
+                }
+              : {}),
+          },
+          null,
+          2
+        )
+      );
       process.exit(0);
     }
     if (!noSim && problemIdFlag && problemIdFlag.toLowerCase() !== 'new') {
@@ -1626,6 +2033,21 @@ function cmdEvaluate(argv) {
   }
 
   const changedFilesSnapshot = scopeCheck.changed_files || [];
+  const diffInfo = !isBaseline
+    ? inspectCandidateDiff(manifest, changedFilesSnapshot, scopeCheck.tracked_changed, scopeCheck.new_untracked)
+    : null;
+  const diffStatsSnapshot = diffInfo
+    ? {
+        files_count: diffInfo.changed_files.length,
+        lines_added: diffInfo.lines_added,
+        lines_deleted: diffInfo.lines_deleted,
+        total_changed_lines: diffInfo.total_changed_lines,
+        touched_symbols: diffInfo.touched_symbols,
+      }
+    : null;
+  const consistencyWarnings = diffInfo
+    ? checkDiffClaimConsistency(description, diffInfo)
+    : [];
   const metricBeforeSnapshot = manifest.incumbent ? manifest.incumbent.metric : null;
 
   function maybeRecordSim(status, { commitSha = null, metricAfter = null, deltaVal = null, confirmVal = null, currDiagnostics = null } = {}) {
@@ -1638,6 +2060,8 @@ function cmdEvaluate(argv) {
       action: simAction,
       description,
       changedFiles: changedFilesSnapshot,
+      diffStats: diffStatsSnapshot,
+      consistencyWarnings,
       commitSha,
       metricBefore: metricBeforeSnapshot,
       metricAfter,
@@ -1652,6 +2076,17 @@ function cmdEvaluate(argv) {
     });
     saveSim(simPath, sim);
     return update;
+  }
+
+  function finishNonBaselineControl(status) {
+    const lc = updateLoopControl(manifest, status);
+    saveManifest(manifestPath, manifest);
+    const extras = { loop_control: lc };
+    if (lc.recommended_action === 'trigger_fork') {
+      extras.fork_prep_cmd = `node scripts/rsi-gate.mjs fork-prep --manifest ${toPosix(path.join(manifest.run_dir, 'rsi-manifest.json'))}`;
+      extras.fork_args = buildForkPrepArgs(manifest);
+    }
+    return extras;
   }
 
   // Stage 1: Verify
@@ -1710,6 +2145,7 @@ function cmdEvaluate(argv) {
       deltaVal: delta,
       currDiagnostics: vParsed.diagnostics,
     });
+    const loopExtras = finishNonBaselineControl('discard');
     appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'skip', 'skip', '-', 'discard', description]);
     console.log(
       JSON.stringify(
@@ -1721,6 +2157,9 @@ function cmdEvaluate(argv) {
           delta,
           min_delta: manifest.min_delta,
           diagnostics: vParsed.diagnostics,
+          ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
+          ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
+          ...loopExtras,
           ...(simUpdate ? { sim_update: simUpdate } : {}),
         },
         null,
@@ -1772,8 +2211,9 @@ function cmdEvaluate(argv) {
         const simUpdate = stLabel === 'discard-noise'
           ? maybeRecordSim('discard-noise', { metricAfter: metric, deltaVal: delta, currDiagnostics: vParsed.diagnostics })
           : null;
+        const loopExtras = !isBaseline ? finishNonBaselineControl('discard-noise') : {};
         appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', stLabel, description]);
-        console.log(JSON.stringify({ status: stLabel, stage: 'confirm-multi-seed', iteration, metric, delta, detail: failDetail, ...(simUpdate ? { sim_update: simUpdate } : {}) }, null, 2));
+        console.log(JSON.stringify({ status: stLabel, stage: 'confirm-multi-seed', iteration, metric, delta, detail: failDetail, ...loopExtras, ...(simUpdate ? { sim_update: simUpdate } : {}) }, null, 2));
         process.exit(isBaseline ? 1 : 0);
       }
 
@@ -1798,6 +2238,7 @@ function cmdEvaluate(argv) {
             confirmVal: mean,
             currDiagnostics: vParsed.diagnostics,
           });
+          const loopExtras = finishNonBaselineControl('discard-noise');
           appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', 'discard-noise', description]);
           console.log(
             JSON.stringify(
@@ -1814,6 +2255,9 @@ function cmdEvaluate(argv) {
                 required_sigma: 1.5 * stddev,
                 seed_values: vals,
                 incumbent_confirm_metric: manifest.incumbent.confirm_metric,
+                ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
+                ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
+                ...loopExtras,
                 ...(simUpdate ? { sim_update: simUpdate } : {}),
               },
               null,
@@ -1831,6 +2275,7 @@ function cmdEvaluate(argv) {
         const simUpdate = stLabel === 'discard-noise'
           ? maybeRecordSim('discard-noise', { metricAfter: metric, deltaVal: delta, currDiagnostics: vParsed.diagnostics })
           : null;
+        const loopExtras = !isBaseline ? finishNonBaselineControl('discard-noise') : {};
         appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', stLabel, description]);
         console.log(
           JSON.stringify(
@@ -1842,6 +2287,7 @@ function cmdEvaluate(argv) {
               delta,
               timed_out: cRun.timedOut,
               stderr_tail: cRun.stderr.slice(-1200),
+              ...loopExtras,
               ...(simUpdate ? { sim_update: simUpdate } : {}),
             },
             null,
@@ -1875,6 +2321,7 @@ function cmdEvaluate(argv) {
         const simUpdate = !isBaseline
           ? maybeRecordSim('discard-noise', { metricAfter: metric, deltaVal: delta, confirmVal: confirmMetric, currDiagnostics: vParsed.diagnostics })
           : null;
+        const loopExtras = !isBaseline ? finishNonBaselineControl('discard-noise') : {};
         appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', 'discard-noise', description]);
         console.log(
           JSON.stringify(
@@ -1886,6 +2333,9 @@ function cmdEvaluate(argv) {
               delta,
               confirm_metric: confirmMetric,
               incumbent_confirm_metric: manifest.incumbent ? manifest.incumbent.confirm_metric : null,
+              ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
+              ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
+              ...loopExtras,
               ...(simUpdate ? { sim_update: simUpdate } : {}),
             },
             null,
@@ -1929,6 +2379,7 @@ function cmdEvaluate(argv) {
     const simUpdate = !isBaseline
       ? maybeRecordSim('guard-fail', { metricAfter: metric, deltaVal: delta, confirmVal: confirmMetric, currDiagnostics: vParsed.diagnostics })
       : null;
+    const loopExtras = !isBaseline ? finishNonBaselineControl('guard-fail') : {};
     appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), confirmStatus, 'fail', rulesEval.summary, 'guard-fail', description]);
     console.log(
       JSON.stringify(
@@ -1940,6 +2391,9 @@ function cmdEvaluate(argv) {
           reason: guardFailureReason,
           guard_metrics: mergedGuardMetrics,
           guard_rules: rulesEval.details,
+          ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
+          ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
+          ...loopExtras,
           ...(simUpdate ? { sim_update: simUpdate } : {}),
         },
         null,
@@ -2019,6 +2473,7 @@ function cmdEvaluate(argv) {
     iteration,
     timestamp: nowIso,
   };
+  const lcKeep = updateLoopControl(manifest, 'keep');
   saveManifest(manifestPath, manifest);
   const simUpdate = maybeRecordSim('keep', {
     commitSha,
@@ -2041,12 +2496,164 @@ function cmdEvaluate(argv) {
         confirm_stats: confirmStats,
         guard_metrics: mergedGuardMetrics,
         diagnostics: vParsed.diagnostics,
+        ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
+        ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
+        loop_control: lcKeep,
         ...(simUpdate ? { sim_update: simUpdate } : {}),
       },
       null,
       2
     )
   );
+}
+
+function cmdForkPrep(argv) {
+  const flags = parseCliFlags(argv, {
+    subcommand: 'fork-prep',
+    allowedKeys: ['manifest', 'forks', 'budget', 'shared-resource', 'record-round'],
+  });
+  if (flags.help) {
+    printHelp('fork-prep');
+    process.exit(0);
+  }
+  if (!flags.manifest) die('--manifest is required');
+  const { manifestPath, manifest } = loadManifest(flags.manifest);
+  const lc = ensureLoopControl(manifest);
+
+  if (flags['record-round']) {
+    lc.fork_rounds_completed += 1;
+    lc.stale_since_last_fork = 0;
+    const tsvPath = path.join(path.resolve(manifest.repo_root, manifest.run_dir), 'rsi-results.tsv');
+    let latestIter = manifest.incumbent?.iteration ?? 0;
+    if (fs.existsSync(tsvPath)) {
+      const rows = fs.readFileSync(tsvPath, 'utf8').split(/\r?\n/).filter((l) => l.trim() && !l.startsWith('#'));
+      if (rows.length > 1) {
+        const lastIter = Number(rows[rows.length - 1].split('\t')[0]);
+        if (Number.isInteger(lastIter)) latestIter = lastIter;
+      }
+    }
+    lc.last_fork_iteration = latestIter;
+    lc.recommended_action = 'continue';
+    saveManifest(manifestPath, manifest);
+  }
+
+  const forkArgs = buildForkPrepArgs(manifest, {
+    forks: flags.forks,
+    budget: flags.budget,
+    sharedResource: Boolean(flags['shared-resource']),
+  });
+
+  console.log(
+    JSON.stringify(
+      {
+        ok: true,
+        fork_rounds_completed: lc.fork_rounds_completed,
+        loop_control: lc,
+        workflow_script: 'workflows/fork-and-flush.py',
+        fork_args: forkArgs,
+      },
+      null,
+      2
+    )
+  );
+}
+
+function consolidateSimData(sim, maxAttempts = 6) {
+  const beforeAttempts = (sim.problems || []).reduce((acc, p) => acc + ((p.attempts && p.attempts.length) || 0), 0);
+  let foldedCount = 0;
+
+  for (const p of sim.problems || []) {
+    const attempts = Array.isArray(p.attempts) ? p.attempts : [];
+    if (attempts.length <= maxAttempts) continue;
+    const kept = attempts.filter((a) => a.accepted);
+    const rejected = attempts.filter((a) => !a.accepted);
+    const allowRejected = Math.max(0, maxAttempts - kept.length);
+    const keepRejected = allowRejected > 0 ? rejected.slice(-allowRejected) : [];
+    const dropRejected = allowRejected > 0 ? rejected.slice(0, rejected.length - allowRejected) : rejected;
+    if (dropRejected.length > 0) {
+      foldedCount += dropRejected.length;
+      p.archived_rejected_count = (p.archived_rejected_count || 0) + dropRejected.length;
+      const notes = dropRejected.map((a) => `[r${a.round}:${a.status}] ${String(a.what || '').slice(0, 100)}`);
+      p.archived_rejected_notes = Array.from(
+        new Set([...(p.archived_rejected_notes || []), ...notes])
+      ).slice(-20);
+      const retained = [...kept, ...keepRejected];
+      retained.sort((a, b) => {
+        const ta = String(a.timestamp || '');
+        const tb = String(b.timestamp || '');
+        if (ta !== tb) return ta.localeCompare(tb);
+        return Number(a.round || 0) - Number(b.round || 0);
+      });
+      p.attempts = retained;
+    }
+  }
+
+  const afterAttempts = (sim.problems || []).reduce((acc, p) => acc + ((p.attempts && p.attempts.length) || 0), 0);
+  return {
+    problems_count: (sim.problems || []).length,
+    before_attempts: beforeAttempts,
+    after_attempts: afterAttempts,
+    folded_rejected_attempts: foldedCount,
+  };
+}
+
+function publishSimForManifest(manifest, opts = {}) {
+  const force = Boolean(opts.force);
+  const autoConsolidate = Boolean(opts.autoConsolidate);
+  const critic = readCriticReport(manifest);
+
+  if (critic && String(critic?.verdict || '').toUpperCase() === 'REJECT_CHEAT' && !force) {
+    return {
+      ok: false,
+      error: 'Refusing to publish SIM because Critic verdict is REJECT_CHEAT (pass --force to override).',
+    };
+  }
+
+  if (manifest.holdout_result && manifest.holdout_result.ok === false && !manifest.holdout_result.skipped && !force) {
+    return {
+      ok: false,
+      error: 'Refusing to publish SIM because sealed holdout verification failed (pass --force to override).',
+    };
+  }
+
+  const simPath = simPathForManifest(manifest);
+  const sim = loadSim(simPath, manifest.module);
+  if (autoConsolidate) {
+    const preAttempts = (sim.problems || []).reduce((acc, p) => acc + ((p.attempts && p.attempts.length) || 0), 0);
+    if ((sim.problems || []).length > 30 || preAttempts > 60) {
+      consolidateSimData(sim, 6);
+      saveSim(simPath, sim);
+    }
+  }
+
+  sim.last_run_dir = manifest.run_dir;
+  if (Array.isArray(manifest.scope)) {
+    sim.scope = [...manifest.scope];
+  }
+
+  const outPath = opts.out
+    ? path.resolve(opts.out)
+    : defaultSimPathForModule(manifest.repo_root, manifest.module);
+  saveSim(outPath, sim);
+
+  let syncedOriginSim = null;
+  if (
+    !opts.out &&
+    manifest.origin_repo_root &&
+    realpathSafe(manifest.origin_repo_root) !== realpathSafe(manifest.repo_root)
+  ) {
+    syncedOriginSim = defaultSimPathForModule(manifest.origin_repo_root, manifest.module);
+    saveSim(syncedOriginSim, sim);
+  }
+
+  const totalAttempts = (sim.problems || []).reduce((acc, p) => acc + ((p.attempts && p.attempts.length) || 0), 0);
+  return {
+    ok: true,
+    published_to: outPath,
+    ...(syncedOriginSim ? { synced_origin_sim: syncedOriginSim } : {}),
+    problems_count: (sim.problems || []).length,
+    total_attempts: totalAttempts,
+  };
 }
 
 function cmdSim(argv) {
@@ -2145,45 +2752,13 @@ function cmdSim(argv) {
   if (action === 'consolidate') {
     const maxAttempts = Math.max(1, Number(flags['max-attempts-per-problem'] ?? 6));
     const sim = loadSim(simPath, manifest.module);
-    const beforeAttempts = (sim.problems || []).reduce((acc, p) => acc + ((p.attempts && p.attempts.length) || 0), 0);
-    let foldedCount = 0;
-
-    for (const p of sim.problems || []) {
-      const attempts = Array.isArray(p.attempts) ? p.attempts : [];
-      if (attempts.length <= maxAttempts) continue;
-      const kept = attempts.filter((a) => a.accepted);
-      const rejected = attempts.filter((a) => !a.accepted);
-      const allowRejected = Math.max(0, maxAttempts - kept.length);
-      const keepRejected = allowRejected > 0 ? rejected.slice(-allowRejected) : [];
-      const dropRejected = allowRejected > 0 ? rejected.slice(0, rejected.length - allowRejected) : rejected;
-      if (dropRejected.length > 0) {
-        foldedCount += dropRejected.length;
-        p.archived_rejected_count = (p.archived_rejected_count || 0) + dropRejected.length;
-        const notes = dropRejected.map((a) => `[r${a.round}:${a.status}] ${String(a.what || '').slice(0, 100)}`);
-        p.archived_rejected_notes = Array.from(
-          new Set([...(p.archived_rejected_notes || []), ...notes])
-        ).slice(-20);
-        const retained = [...kept, ...keepRejected];
-        retained.sort((a, b) => {
-          const ta = String(a.timestamp || '');
-          const tb = String(b.timestamp || '');
-          if (ta !== tb) return ta.localeCompare(tb);
-          return Number(a.round || 0) - Number(b.round || 0);
-        });
-        p.attempts = retained;
-      }
-    }
-
+    const stats = consolidateSimData(sim, maxAttempts);
     saveSim(simPath, sim);
-    const afterAttempts = (sim.problems || []).reduce((acc, p) => acc + ((p.attempts && p.attempts.length) || 0), 0);
     console.log(
       JSON.stringify(
         {
           ok: true,
-          problems_count: (sim.problems || []).length,
-          before_attempts: beforeAttempts,
-          after_attempts: afterAttempts,
-          folded_rejected_attempts: foldedCount,
+          ...stats,
         },
         null,
         2
@@ -2193,48 +2768,15 @@ function cmdSim(argv) {
   }
 
   if (action === 'publish') {
-    const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
-    const criticPath = path.join(runDirAbs, 'critic-report.json');
-    if (fs.existsSync(criticPath) && !flags.force) {
-      try {
-        const critic = JSON.parse(fs.readFileSync(criticPath, 'utf8'));
-        if (String(critic?.verdict || '').toUpperCase() === 'REJECT_CHEAT') {
-          console.error('rsi-gate error: Refusing to publish SIM because Critic verdict is REJECT_CHEAT (pass --force to override).');
-          process.exit(1);
-        }
-      } catch {
-        // ignore unparseable critic report
-      }
+    const pub = publishSimForManifest(manifest, {
+      out: flags.out,
+      force: Boolean(flags.force),
+    });
+    if (!pub.ok) {
+      console.error(`rsi-gate error: ${pub.error}`);
+      process.exit(1);
     }
-    const sim = loadSim(simPath, manifest.module);
-    sim.last_run_dir = manifest.run_dir;
-    const outPath = flags.out
-      ? path.resolve(flags.out)
-      : defaultSimPathForModule(manifest.repo_root, manifest.module);
-    saveSim(outPath, sim);
-    let syncedOriginSim = null;
-    if (
-      !flags.out &&
-      manifest.origin_repo_root &&
-      realpathSafe(manifest.origin_repo_root) !== realpathSafe(manifest.repo_root)
-    ) {
-      syncedOriginSim = defaultSimPathForModule(manifest.origin_repo_root, manifest.module);
-      saveSim(syncedOriginSim, sim);
-    }
-    const totalAttempts = (sim.problems || []).reduce((acc, p) => acc + ((p.attempts && p.attempts.length) || 0), 0);
-    console.log(
-      JSON.stringify(
-        {
-          ok: true,
-          published_to: outPath,
-          ...(syncedOriginSim ? { synced_origin_sim: syncedOriginSim } : {}),
-          problems_count: (sim.problems || []).length,
-          total_attempts: totalAttempts,
-        },
-        null,
-        2
-      )
-    );
+    console.log(JSON.stringify(pub, null, 2));
     return;
   }
 }
@@ -2452,13 +2994,40 @@ function generateBrief(manifest, opts = {}) {
     linesOut.push('### Sealed Holdout Verification (One-Shot)');
     linesOut.push('');
     linesOut.push(`- **Executed At**: \`${hr.executed_at || '-'}\` (runtime: ${hr.runtime_sec ?? '-'}s)`);
-    linesOut.push(`- **Outcome**: ${hr.ok ? 'PASS' : 'FAIL'} (exit=${hr.exit_code}, guard_passed=${hr.guard_passed})`);
-    if (hr.metric !== null && hr.metric !== undefined) {
-      linesOut.push(`- **Holdout Metric**: \`${hr.metric}\``);
-    }
-    const gmEntries = Object.entries(hr.guard_metrics || {});
-    if (gmEntries.length > 0) {
-      linesOut.push(`- **Holdout Guard Metrics**: ${gmEntries.map(([k, v]) => `\`${k}=${v}\``).join(', ')}`);
+    if (hr.skipped) {
+      linesOut.push(`- **Outcome**: SKIPPED (\`${hr.reason || 'skipped'}\`)`);
+    } else {
+      linesOut.push(`- **Outcome**: ${hr.ok ? 'PASS' : 'FAIL'} (exit=${hr.exit_code}, guard_passed=${hr.guard_passed})`);
+      if (hr.metric !== null && hr.metric !== undefined) {
+        linesOut.push(`- **Holdout Metric**: \`${hr.metric}\``);
+      }
+      const gmEntries = Object.entries(hr.guard_metrics || {});
+      if (gmEntries.length > 0) {
+        linesOut.push(`- **Holdout Guard Metrics**: ${gmEntries.map(([k, v]) => `\`${k}=${v}\``).join(', ')}`);
+      }
+      if (hr.baseline && !hr.baseline.skipped) {
+        const hb = hr.baseline;
+        const hDelta = hr.delta;
+        const hDeltaStr = (typeof hDelta === 'number' && Number.isFinite(hDelta))
+          ? `${hDelta >= 0 ? '+' : ''}${Number(hDelta.toFixed(6))}`
+          : '-';
+        linesOut.push('');
+        linesOut.push('| Holdout Metric / Guard | Baseline | Incumbent | Delta |');
+        linesOut.push('|---|---:|---:|---:|');
+        linesOut.push(`| Holdout \`${manifest.metric}\` (${manifest.direction}) | ${hb.metric ?? 'N/A'} | ${hr.metric ?? 'N/A'} | ${hDeltaStr} |`);
+        const hGmKeys = Array.from(new Set([...Object.keys(hb.guard_metrics || {}), ...Object.keys(hr.guard_metrics || {})]));
+        for (const k of hGmKeys) {
+          const bv = hb.guard_metrics?.[k] ?? '-';
+          const iv = hr.guard_metrics?.[k] ?? '-';
+          linesOut.push(`| Holdout Guard \`${k}\` | ${bv} | ${iv} | ${formatNumericDelta(bv, iv)} |`);
+        }
+        if (hr.regression) {
+          linesOut.push('');
+          linesOut.push(`> **Holdout Regression Warning**: Incumbent regressed relative to Baseline on the sealed holdout (\`${manifest.metric}\` delta=${hDeltaStr}). Do NOT promote without investigation.`);
+        }
+      } else if (hr.baseline && hr.baseline.skipped) {
+        linesOut.push(`- **Baseline Holdout**: skipped (\`${hr.baseline.reason || 'unavailable'}\`)`);
+      }
     }
   }
   linesOut.push('');
@@ -2496,6 +3065,10 @@ function generateBrief(manifest, opts = {}) {
     if (simSummary.zero_hit_kept_attempts.length > 0) {
       linesOut.push('');
       linesOut.push(`> **Causal Warning**: ${simSummary.zero_hit_kept_attempts.length} kept attempt(s) in this run missed all predicted targets (${simSummary.zero_hit_kept_attempts.map((z) => `${z.problem_id}@r${z.round}`).join(', ')}). Verify against noise/Goodhart.`);
+    }
+    if (Array.isArray(simSummary.claim_mismatch_kept_attempts) && simSummary.claim_mismatch_kept_attempts.length > 0) {
+      linesOut.push('');
+      linesOut.push(`> **Claim/Diff Mismatch Warning**: ${simSummary.claim_mismatch_kept_attempts.length} kept attempt(s) had knob claims not matched in code diff (${simSummary.claim_mismatch_kept_attempts.map((c) => `${c.problem_id}@r${c.round}`).join(', ')}).`);
     }
     linesOut.push('');
     linesOut.push('| ID | Root Cause | Kept / Total | Fixed / Missed / Regr | Latest Status |');
@@ -2594,10 +3167,64 @@ function copyRunLedger(srcDir, dstDir) {
   }
 }
 
+function runHoldoutOnce(holdoutCmd, manifest) {
+  const hRun = runShellCmd(holdoutCmd, manifest.repo_root, manifest.timeout_sec);
+  const hParsed = parseEvalOutput(hRun.stdout);
+  const guardPassed = hParsed.guard_passed !== null
+    ? hParsed.guard_passed
+    : (hParsed.passed !== null ? hParsed.passed : (hRun.status === 0 && !hRun.timedOut));
+  return {
+    exit_code: hRun.status,
+    timed_out: Boolean(hRun.timedOut),
+    ok: hRun.status === 0 && !hRun.timedOut && Boolean(hParsed.ok) && guardPassed !== false,
+    metric: hParsed.ok ? hParsed.metric : null,
+    guard_passed: guardPassed,
+    guard_metrics: hParsed.guard_metrics || {},
+    runtime_sec: Number(((hRun.elapsedMs || 0) / 1000).toFixed(2)),
+  };
+}
+
+function getChangedFilesForBaseline(baseSha, incSha, repoRoot) {
+  const res = spawnSync('git', ['diff', '--no-renames', '--name-status', '-z', `${baseSha}..${incSha}`], {
+    cwd: repoRoot,
+    encoding: 'buffer',
+    maxBuffer: 20 * 1024 * 1024,
+  });
+  if (res.status !== 0) {
+    throw new Error(`git diff --name-status failed: ${(res.stderr || '').toString('utf8').trim()}`);
+  }
+  const tokens = [];
+  const buf = res.stdout || Buffer.alloc(0);
+  let start = 0;
+  for (let i = 0; i < buf.length; i++) {
+    if (buf[i] === 0) {
+      tokens.push(buf.subarray(start, i).toString('utf8'));
+      start = i + 1;
+    }
+  }
+  const presentInBoth = [];
+  const addedInIncumbent = [];
+  const deletedInIncumbent = [];
+  for (let i = 0; i + 1 < tokens.length; i += 2) {
+    const st = tokens[i];
+    const p = toPosix(tokens[i + 1]);
+    if (!p) continue;
+    if (st === 'A') addedInIncumbent.push(p);
+    else if (st === 'D') deletedInIncumbent.push(p);
+    else presentInBoth.push(p);
+  }
+  return {
+    presentInBoth,
+    addedInIncumbent,
+    deletedInIncumbent,
+    allChanged: Array.from(new Set([...presentInBoth, ...addedInIncumbent, ...deletedInIncumbent])),
+  };
+}
+
 function cmdFinalize(argv) {
   const flags = parseCliFlags(argv, {
     subcommand: 'finalize',
-    allowedKeys: ['manifest', 'holdout-cmd', 'skip-holdout', 'sync-to', 'force'],
+    allowedKeys: ['manifest', 'holdout-cmd', 'skip-holdout', 'skip-baseline-holdout', 'publish-sim', 'sync-to', 'force'],
   });
   if (flags.help) {
     printHelp('finalize');
@@ -2633,23 +3260,98 @@ function cmdFinalize(argv) {
   const holdoutCmd = flags['holdout-cmd']
     ? String(flags['holdout-cmd']).trim()
     : (manifest.holdout_cmd || null);
+  const critic = readCriticReport(manifest);
+  const criticRejectCheat = Boolean(critic && String(critic?.verdict || '').toUpperCase() === 'REJECT_CHEAT');
 
   if (holdoutCmd && !flags['skip-holdout']) {
-    const hRun = runShellCmd(holdoutCmd, manifest.repo_root, manifest.timeout_sec);
-    const hParsed = parseEvalOutput(hRun.stdout);
-    const guardPassed = hParsed.guard_passed !== null
-      ? hParsed.guard_passed
-      : (hParsed.passed !== null ? hParsed.passed : (hRun.status === 0 && !hRun.timedOut));
-    manifest.holdout_result = {
-      executed_at: nowIso,
-      exit_code: hRun.status,
-      timed_out: Boolean(hRun.timedOut),
-      ok: hRun.status === 0 && !hRun.timedOut && Boolean(hParsed.ok) && guardPassed !== false,
-      metric: hParsed.ok ? hParsed.metric : null,
-      guard_passed: guardPassed,
-      guard_metrics: hParsed.guard_metrics || {},
-      runtime_sec: Number(((hRun.elapsedMs || 0) / 1000).toFixed(2)),
-    };
+    if (criticRejectCheat && !flags.force) {
+      manifest.holdout_result = {
+        executed_at: nowIso,
+        skipped: true,
+        reason: 'blocked-by-critic-reject-cheat',
+        ok: false,
+        exit_code: null,
+        timed_out: false,
+        metric: null,
+        guard_passed: false,
+        guard_metrics: {},
+        baseline: null,
+        delta: null,
+        regression: false,
+        runtime_sec: 0,
+      };
+    } else {
+      const incHoldout = runHoldoutOnce(holdoutCmd, manifest);
+      let baselineHoldout = null;
+      const baseSha = manifest.baseline?.sha || manifest.baseline_sha;
+      const incSha = manifest.incumbent?.sha || baseSha;
+
+      if (!flags['skip-baseline-holdout'] && baseSha && incSha && incSha !== baseSha) {
+        const headRes = runGit(['rev-parse', 'HEAD'], manifest.repo_root);
+        const actualHead = headRes.status === 0 ? headRes.stdout.trim() : '';
+        const diffInfo = getChangedFilesForBaseline(baseSha, incSha, manifest.repo_root);
+        const dirtySet = new Set(gitStatusPorcelain(manifest.repo_root).trackedChanged);
+        const hasDirtyOverlap = diffInfo.allChanged.some((f) => dirtySet.has(f));
+
+        if (actualHead !== incSha || hasDirtyOverlap) {
+          baselineHoldout = {
+            skipped: true,
+            reason: 'dirty-scope-or-head-mismatch',
+          };
+        } else {
+          const toCheckoutBase = [...diffInfo.presentInBoth, ...diffInfo.deletedInIncumbent];
+          const toCheckoutInc = [...diffInfo.presentInBoth, ...diffInfo.addedInIncumbent];
+          try {
+            if (toCheckoutBase.length > 0) {
+              const coBase = runGit(['checkout', baseSha, '--', ...toCheckoutBase], manifest.repo_root);
+              if (coBase.status !== 0) {
+                throw new Error(`baseline checkout failed: ${(coBase.stderr || '').trim()}`);
+              }
+            }
+            for (const rel of diffInfo.addedInIncumbent) {
+              fs.rmSync(path.resolve(manifest.repo_root, rel), { force: true });
+            }
+            baselineHoldout = runHoldoutOnce(holdoutCmd, manifest);
+          } catch (err) {
+            baselineHoldout = {
+              skipped: true,
+              reason: `baseline-checkout-error: ${err.message}`,
+            };
+          } finally {
+            if (toCheckoutInc.length > 0) {
+              const coInc = runGit(['checkout', incSha, '--', ...toCheckoutInc], manifest.repo_root);
+              if (coInc.status !== 0) {
+                throw new Error(`incumbent restore failed: ${(coInc.stderr || '').trim()}`);
+              }
+            }
+            for (const rel of diffInfo.deletedInIncumbent) {
+              fs.rmSync(path.resolve(manifest.repo_root, rel), { force: true });
+            }
+          }
+        }
+      }
+
+      let holdoutDelta = null;
+      let holdoutRegression = false;
+      if (
+        baselineHoldout &&
+        !baselineHoldout.skipped &&
+        typeof baselineHoldout.metric === 'number' &&
+        typeof incHoldout.metric === 'number'
+      ) {
+        holdoutDelta = manifest.direction === 'lower_is_better'
+          ? Number((baselineHoldout.metric - incHoldout.metric).toFixed(6))
+          : Number((incHoldout.metric - baselineHoldout.metric).toFixed(6));
+        holdoutRegression = Boolean(baselineHoldout.ok && incHoldout.ok && holdoutDelta < 0);
+      }
+
+      manifest.holdout_result = {
+        executed_at: nowIso,
+        ...incHoldout,
+        ...(baselineHoldout ? { baseline: baselineHoldout } : {}),
+        ...(holdoutDelta !== null ? { delta: holdoutDelta, regression: holdoutRegression } : {}),
+      };
+    }
   }
 
   manifest.status = 'closed';
@@ -2664,6 +3366,16 @@ function cmdFinalize(argv) {
   }
 
   const briefRes = generateBrief(manifest, {});
+
+  const simPublishEligible = !criticRejectCheat &&
+    !(manifest.holdout_result && manifest.holdout_result.ok === false && !manifest.holdout_result.skipped);
+  let simPublished = null;
+  if (flags['publish-sim'] && simPublishEligible) {
+    simPublished = publishSimForManifest(manifest, {
+      force: Boolean(flags.force),
+      autoConsolidate: true,
+    });
+  }
 
   let syncedTo = null;
   const syncTarget = flags['sync-to']
@@ -2688,6 +3400,12 @@ function cmdFinalize(argv) {
         active_marker_removed: !fs.existsSync(activePath),
         holdout_result: manifest.holdout_result || null,
         brief_path: briefRes.brief_path,
+        ...(simPublished ? { sim_published: simPublished } : {
+          sim_publish_recommended: simPublishEligible,
+          ...(simPublishEligible
+            ? { sim_publish_cmd: `node scripts/rsi-gate.mjs sim publish --manifest ${toPosix(path.join(manifest.run_dir, 'rsi-manifest.json'))}` }
+            : {}),
+        }),
         synced_to: syncedTo,
       },
       null,
@@ -2717,6 +3435,9 @@ switch (subcmd) {
   case 'evaluate':
     cmdEvaluate(rest);
     break;
+  case 'fork-prep':
+    cmdForkPrep(rest);
+    break;
   case 'sim':
     cmdSim(rest);
     break;
@@ -2730,5 +3451,5 @@ switch (subcmd) {
     cmdFinalize(rest);
     break;
   default:
-    die('Usage: rsi-gate.mjs {init|check-scope|rollback|evaluate|sim|critic-packet|brief|finalize} [options]', 64);
+    die('Usage: rsi-gate.mjs {init|check-scope|rollback|evaluate|fork-prep|sim|critic-packet|brief|finalize} [options]', 64);
 }

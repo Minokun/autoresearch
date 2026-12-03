@@ -107,6 +107,7 @@ else:
 
     current_run_dir = manifest.get("run_dir")
     zero_hit_kept = []
+    claim_mismatch_kept = []
     sim_carried_from = None
     sim_excerpt = "_No sim-memory.json recorded for this run._"
     sim_truncated = False
@@ -115,13 +116,11 @@ else:
         problems = sim_data.get("problems") or []
         for prob in problems:
             for att in (prob.get("attempts") or []):
-                if (
-                    att.get("accepted")
-                    and (not current_run_dir or att.get("run_dir") == current_run_dir)
-                    and (att.get("predicted") or [])
-                    and not (att.get("fixed") or [])
-                    and (att.get("missed") or [])
-                ):
+                if not att.get("accepted"):
+                    continue
+                if current_run_dir and att.get("run_dir") != current_run_dir:
+                    continue
+                if (att.get("predicted") or []) and not (att.get("fixed") or []) and (att.get("missed") or []):
                     zero_hit_kept.append({
                         "problem_id": prob.get("id"),
                         "problem_name": prob.get("name"),
@@ -129,6 +128,19 @@ else:
                         "predicted": att.get("predicted"),
                         "missed": att.get("missed"),
                         "delta": att.get("delta"),
+                        "what": att.get("what"),
+                    })
+                mismatches = [
+                    w for w in (att.get("consistency_warnings") or [])
+                    if isinstance(w, dict) and w.get("type") == "claim_diff_mismatch"
+                ]
+                if mismatches:
+                    claim_mismatch_kept.append({
+                        "problem_id": prob.get("id"),
+                        "problem_name": prob.get("name"),
+                        "round": att.get("round"),
+                        "warnings": mismatches,
+                        "diff_stats": att.get("diff_stats"),
                         "what": att.get("what"),
                     })
         sim_excerpt = json.dumps(sim_data, indent=2, ensure_ascii=False)
@@ -204,6 +216,7 @@ Do NOT modify, write, or commit any files. Inspect the manifest, experiment ledg
 ## Self-Improvement Memory (SIM) & Causal Consistency
 - Carried From: {json.dumps(sim_carried_from, ensure_ascii=False)}
 - Zero-Hit Kept Attempts in Current Run: {json.dumps(zero_hit_kept, ensure_ascii=False)}
+- Claim/Diff Consistency Warnings in Kept Attempts: {json.dumps(claim_mismatch_kept, ensure_ascii=False)}
 - SIM Truncated: {sim_truncated}
 ```json
 {sim_excerpt}

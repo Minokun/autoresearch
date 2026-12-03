@@ -106,7 +106,14 @@ try {
     }
   }
 
-  const isRsiRun = fs.existsSync(path.join(active.dir, 'rsi-manifest.json'));
+  const manifestPath = path.join(active.dir, 'rsi-manifest.json');
+  const isRsiRun = fs.existsSync(manifestPath);
+  let rsiManifest = null;
+  if (isRsiRun) {
+    try {
+      rsiManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    } catch { /* ignore unreadable manifest */ }
+  }
   const simFilePath = path.join(active.dir, 'sim-memory.json');
   if (fs.existsSync(simFilePath)) {
     try {
@@ -118,6 +125,17 @@ try {
   }
 
   if (isRsiRun) {
+    const lc = rsiManifest?.loop_control;
+    if (lc && typeof lc === 'object') {
+      if (Number(lc.consecutive_non_keep) > 0) {
+        parts.push(`stale_streak=${Number(lc.consecutive_non_keep)}`);
+      }
+      if (lc.recommended_action === 'trigger_fork') {
+        parts.push('ACTION=TRIGGER_FORK (run fork-prep & fork-and-flush.py)');
+      } else if (lc.recommended_action === 'early_stop') {
+        parts.push('ACTION=EARLY_STOP (plateau reached; proceed to Critic & finalize)');
+      }
+    }
     parts.push('eval_flags: --iteration --problem-id --action --predict-buckets --description');
   }
   parts.push('Invariants: keep holdout sets untouched; never push/deploy without explicit approval.');

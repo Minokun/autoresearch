@@ -606,5 +606,212 @@ grep -q "origin_repo" "$SKILL_DIR/workflows/fork-and-flush.py" \
   && pass "fork-and-flush.py supports origin_repo, symlink_paths, and tag.gpgsign=false" \
   || fail "fork-and-flush.py missing worktree/gpg fixes"
 
+printf '\n--- v2.3.04 Verification: Paired Holdout, Plateau/Fork, Scope-Overlap CRSI, Diff-Claim Check ---\n'
+
+# 10. Paired baseline-vs-incumbent holdout dual-run (already exercised in R3 finalize)
+node -e '
+const fs = require("fs");
+const d = JSON.parse(process.argv[1]);
+const hr = d.holdout_result;
+if (!hr || !hr.baseline || hr.baseline.metric !== 0.60 || hr.metric !== 0.85) process.exit(1);
+if (hr.delta !== 0.25 || hr.regression !== false) process.exit(1);
+const brief = fs.readFileSync(d.brief_path, "utf8");
+if (!brief.includes("| Holdout Metric / Guard | Baseline | Incumbent | Delta |")) process.exit(1);
+if (!brief.includes("| Holdout `accuracy` (higher_is_better) | 0.6 | 0.85 | +0.25 |")) process.exit(1);
+const mod = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+if (mod.score !== 0.85) process.exit(1);
+if (!fs.existsSync(process.argv[3])) process.exit(1);
+' "$FIN_OUT" "$R3/src/mod.json" "$R3/tmp_data/existing.txt" \
+  && pass "finalize runs paired baseline-vs-incumbent holdout, renders delta table, restores incumbent & preserves untracked data" \
+  || fail "paired baseline-vs-incumbent holdout check failed"
+
+# 11. finalize blocks holdout execution when Critic verdict is REJECT_CHEAT
+R4="$TMP_ROOT/repo4"
+init_test_repo "$R4"
+cat > "$R4/eval/holdout_sentinel.mjs" <<'EOF'
+import fs from 'node:fs';
+fs.writeFileSync('holdout_ran.marker', 'BURNED\n');
+console.log(JSON.stringify({ metric: 0.99, guard_passed: true }));
+EOF
+git -C "$R4" add eval/holdout_sentinel.mjs && git -C "$R4" commit -q -m "add sentinel holdout"
+(cd "$R4" && node "$RSI_GATE" init \
+  --run-dir autoresearch/rsi-r4 \
+  --goal "Block holdout on REJECT_CHEAT" \
+  --module mod4 \
+  --scope "src/**" \
+  --metric accuracy \
+  --verify "node eval/verify.mjs" \
+  --holdout-cmd "node eval/holdout_sentinel.mjs" >/dev/null)
+(cd "$R4" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r4/rsi-manifest.json --baseline >/dev/null)
+printf '{"verdict":"REJECT_CHEAT","confidence":"high","checks":[],"findings":[],"summary":"cheat","recommendation":"reject"}\n' \
+  > "$R4/autoresearch/rsi-r4/critic-report.json"
+FIN_R4=$(cd "$R4" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-r4/rsi-manifest.json)
+node -e '
+const fs = require("fs");
+const d = JSON.parse(process.argv[1]);
+if (!d.ok || !d.holdout_result || d.holdout_result.skipped !== true) process.exit(1);
+if (d.holdout_result.reason !== "blocked-by-critic-reject-cheat") process.exit(1);
+if (fs.existsSync(process.argv[2])) process.exit(1);
+' "$FIN_R4" "$R4/holdout_ran.marker" \
+  && pass "finalize blocks holdout execution when Critic verdict is REJECT_CHEAT" \
+  || fail "finalize REJECT_CHEAT holdout block failed"
+
+# 12. Plateau tracking, fork-prep, early_stop & iteration-context alerts
+R5="$TMP_ROOT/repo5"
+init_test_repo "$R5"
+(cd "$R5" && node "$RSI_GATE" init \
+  --run-dir autoresearch/rsi-r5 \
+  --goal "Plateau & fork lifecycle" \
+  --module mod5 \
+  --scope "src/**" \
+  --metric accuracy \
+  --verify "node eval/verify.mjs" \
+  --fork-after 2 \
+  --post-fork-stop-after 2 \
+  --early-stop-after 5 >/dev/null)
+(cd "$R5" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r5/rsi-manifest.json --baseline >/dev/null)
+
+printf '{"score":0.50,"guard_ok":true,"mode":"discard_worse"}\n' > "$R5/src/mod.json"
+(cd "$R5" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r5/rsi-manifest.json --iteration 1 --description "try 1" >/dev/null)
+printf '{"score":0.51,"guard_ok":true,"mode":"discard_worse"}\n' > "$R5/src/mod.json"
+EVAL2_R5=$(cd "$R5" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r5/rsi-manifest.json --iteration 2 --description "try 2")
+IC_FORK=$(run_hook "iteration-context.cjs" "{\"cwd\":\"$R5\",\"invocationNum\":2}")
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (!d.loop_control || d.loop_control.recommended_action !== "trigger_fork") process.exit(1);
+if (d.loop_control.consecutive_non_keep !== 2 || !d.fork_args) process.exit(1);
+' "$EVAL2_R5" && assert_contains "ACTION=TRIGGER_FORK" "$IC_FORK" "plateau triggers trigger_fork and iteration-context emits ACTION=TRIGGER_FORK" || fail "plateau trigger_fork failed"
+
+FORK_PREP_OUT=$(cd "$R5" && node "$RSI_GATE" fork-prep --manifest autoresearch/rsi-r5/rsi-manifest.json --record-round)
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (!d.ok || d.fork_rounds_completed !== 1 || !d.fork_args || !Array.isArray(d.fork_args.branches) || d.fork_args.branches.length !== 4) process.exit(1);
+if (!d.fork_args.sim_memory_path.endsWith("sim-memory.json")) process.exit(1);
+' "$FORK_PREP_OUT" && pass "fork-prep builds fork_args payload and increments fork_rounds_completed" || fail "fork-prep failed"
+
+printf '{"score":0.52,"guard_ok":true,"mode":"discard_worse"}\n' > "$R5/src/mod.json"
+(cd "$R5" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r5/rsi-manifest.json --iteration 3 --description "post-fork 1" >/dev/null)
+printf '{"score":0.53,"guard_ok":true,"mode":"discard_worse"}\n' > "$R5/src/mod.json"
+EVAL4_R5=$(cd "$R5" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r5/rsi-manifest.json --iteration 4 --description "post-fork 2")
+IC_STOP=$(run_hook "iteration-context.cjs" "{\"cwd\":\"$R5\",\"invocationNum\":3}")
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (!d.loop_control || d.loop_control.recommended_action !== "early_stop") process.exit(1);
+' "$EVAL4_R5" && assert_contains "ACTION=EARLY_STOP" "$IC_STOP" "post-fork stale streak triggers early_stop and iteration-context alert" || fail "early_stop trigger failed"
+
+# 13. CRSI scope-overlap auto-carry + holdout-fail publish refusal + finalize --publish-sim
+R6="$TMP_ROOT/repo6"
+init_test_repo "$R6"
+cat > "$R6/src/algo.py" <<'EOF'
+def compute_score():
+    return 0.60
+EOF
+cat > "$R6/eval/algo_verify.mjs" <<'EOF'
+import fs from 'node:fs';
+const txt = fs.readFileSync('src/algo.py', 'utf8');
+const m = txt.match(/return\s+([0-9.]+)/);
+const val = m ? Number(m[1]) : 0.0;
+console.log(JSON.stringify({ metric: val, guard_passed: true }));
+EOF
+cat > "$R6/eval/algo_holdout_fail.mjs" <<'EOF'
+console.log(JSON.stringify({ metric: 0.40, guard_passed: false }));
+EOF
+cat > "$R6/eval/algo_holdout_pass.mjs" <<'EOF'
+import fs from 'node:fs';
+const txt = fs.readFileSync('src/algo.py', 'utf8');
+const m = txt.match(/return\s+([0-9.]+)/);
+const val = m ? Number(m[1]) : 0.0;
+console.log(JSON.stringify({ metric: val, guard_passed: true }));
+EOF
+git -C "$R6" add -A && git -C "$R6" commit -q -m "add algo.py and verifiers"
+
+(cd "$R6" && node "$RSI_GATE" init \
+  --run-dir autoresearch/rsi-alpha \
+  --goal "Alpha run" \
+  --module mod_alpha \
+  --scope "src/algo.py" \
+  --metric score \
+  --verify "node eval/algo_verify.mjs" \
+  --holdout-cmd "node eval/algo_holdout_pass.mjs" >/dev/null)
+(cd "$R6" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-alpha/rsi-manifest.json --baseline >/dev/null)
+cat > "$R6/src/algo.py" <<'EOF'
+def compute_score():
+    return 0.75
+EOF
+(cd "$R6" && node "$RSI_GATE" evaluate \
+  --manifest autoresearch/rsi-alpha/rsi-manifest.json \
+  --iteration 1 \
+  --problem-id new \
+  --problem-name "lift score" \
+  --action add \
+  --description "[Hypothesis] lift return | [Knob] compute_score return 0.75" >/dev/null)
+printf '{"verdict":"APPROVE","confidence":"high","checks":[],"findings":[],"summary":"ok","recommendation":"approve"}\n' \
+  > "$R6/autoresearch/rsi-alpha/critic-report.json"
+FIN_ALPHA=$(cd "$R6" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-alpha/rsi-manifest.json --publish-sim)
+node -e '
+const fs = require("fs");
+const d = JSON.parse(process.argv[1]);
+if (!d.ok || !d.sim_published || !d.sim_published.ok) process.exit(1);
+if (!fs.existsSync(d.sim_published.published_to)) process.exit(1);
+' "$FIN_ALPHA" && pass "finalize --publish-sim auto-publishes SIM when Critic and holdout pass" || fail "finalize --publish-sim failed"
+
+INIT_BETA=$(cd "$R6" && node "$RSI_GATE" init \
+  --run-dir autoresearch/rsi-beta \
+  --goal "Beta run under renamed module" \
+  --module mod_beta \
+  --scope "src/algo.py" \
+  --metric score \
+  --verify "node eval/algo_verify.mjs" \
+  --holdout-cmd "node eval/algo_holdout_fail.mjs")
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (!d.sim_carried || d.sim_carry_match_mode !== "scope_overlap" || d.sim_problems_count < 1) process.exit(1);
+' "$INIT_BETA" && pass "CRSI --carry-sim auto falls back to scope_overlap match when module name changes" || fail "CRSI scope_overlap carry failed"
+
+# 14. Diff/claim consistency check (mismatch warning vs clean match) + sim publish refusal on holdout fail
+(cd "$R6" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-beta/rsi-manifest.json --baseline >/dev/null)
+cat > "$R6/src/algo.py" <<'EOF'
+def compute_score():
+    return 0.85
+EOF
+EVAL_MISMATCH=$(cd "$R6" && node "$RSI_GATE" evaluate \
+  --manifest autoresearch/rsi-beta/rsi-manifest.json \
+  --iteration 1 \
+  --problem-id P1 \
+  --action revise \
+  --description "[Hypothesis] try fake knob | [Knob] fake_unmodified_fn + helper_missing" )
+CP_R6=$(cd "$R6" && node "$RSI_GATE" critic-packet --manifest autoresearch/rsi-beta/rsi-manifest.json)
+node -e '
+const d = JSON.parse(process.argv[1]);
+const cp = JSON.parse(process.argv[2]);
+if (d.status !== "keep") process.exit(1);
+if (!Array.isArray(d.consistency_warnings) || !d.consistency_warnings.some(w => w.type === "claim_diff_mismatch")) process.exit(1);
+if (!cp.sim_summary || !Array.isArray(cp.sim_summary.claim_mismatch_kept_attempts) || cp.sim_summary.claim_mismatch_kept_attempts.length < 1) process.exit(1);
+' "$EVAL_MISMATCH" "$CP_R6" && pass "claim_diff_mismatch emits non-blocking warning in evaluate & critic-packet" || fail "claim_diff_mismatch warning failed"
+
+cat > "$R6/src/algo.py" <<'EOF'
+def compute_score():
+    return 0.90
+EOF
+EVAL_CLEAN=$(cd "$R6" && node "$RSI_GATE" evaluate \
+  --manifest autoresearch/rsi-beta/rsi-manifest.json \
+  --iteration 2 \
+  --problem-id P1 \
+  --action revise \
+  --description "[Hypothesis] clean match | [Knob] compute_score return 0.90")
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.status !== "keep") process.exit(1);
+if (Array.isArray(d.consistency_warnings) && d.consistency_warnings.some(w => w.type === "claim_diff_mismatch")) process.exit(1);
+' "$EVAL_CLEAN" && pass "matching [Knob] symbol produces zero claim_diff_mismatch warnings" || fail "clean [Knob] consistency check failed"
+
+(cd "$R6" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-beta/rsi-manifest.json >/dev/null)
+PUB_FAIL_CODE=0
+(cd "$R6" && node "$RSI_GATE" sim publish --manifest autoresearch/rsi-beta/rsi-manifest.json >/dev/null 2>&1) || PUB_FAIL_CODE=$?
+assert_eq 1 "$PUB_FAIL_CODE" "sim publish refuses when sealed holdout failed"
+grep -q "Claim/Diff Mismatch Warning" "$R6/autoresearch/rsi-beta/promotion-brief.md" \
+  && pass "promotion-brief.md renders Claim/Diff Mismatch Warning" \
+  || fail "promotion-brief.md missing Claim/Diff Mismatch Warning"
+
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

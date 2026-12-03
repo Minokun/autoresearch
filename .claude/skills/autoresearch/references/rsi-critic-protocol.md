@@ -11,7 +11,7 @@ Before entering any autonomous improvement loop, score the target module against
 | Gate | Question | Pass Criterion | Failure Mode if Skipped |
 |---|---|---|---|
 | **Gate 1: Mechanical Verifiability** | Can success/failure be evaluated by a deterministic script/test/benchmark? | Reproducible numeric `metric` (or structured pass/fail) without human guesswork | Agent optimizes prose plausibility rather than real capability |
-| **Gate 2: Split & Leakage Firewall** | Are optimization signals isolated from confirmation/holdout checks? | Explicit `search_dev` (Verify) vs `confirm_dev`/multi-seed (Confirm) vs `sealed_holdout` (never touched by loop), OR deterministic test suite + behavior guard | Overfitting small dev sets / Winner's Curse / test leakage |
+| **Gate 2: Split & Leakage Firewall** | Are optimization signals isolated from confirmation/holdout checks? | Explicit `search_dev` (Verify) vs `confirm_dev`/multi-seed (Confirm) vs `sealed_holdout` (never touched by loop; sufficient `sample_count` and `active_branch_coverage` so new logic actually executes on holdout), OR deterministic test suite + behavior guard | Overfitting small dev sets / Winner's Curse / test leakage / silent holdout fallback to baseline |
 | **Gate 3: Multi-Metric Guardrails** | Are cost, latency, memory, output volume, and trivial baselines bounded? | Explicit `Guard:` command and/or `Guard-Metric:` bounds (`latency_ms <= ...`, `avg_boxes <= ...`, `floor_margin >= ...`) | Goodhart's Law: metric rises by blowing up latency, box count, or abstention |
 | **Gate 4: Cheap & Reversible Rollback** | Can a single candidate run in seconds-to-minutes and revert cleanly via Git? | Bounded timeout, scoped file whitelist, zero irreversible writes (no DB prod writes, no model deploy/push) | Slow/broken loops or irreversible side effects |
 
@@ -52,15 +52,18 @@ Evaluators SHOULD emit a single-line JSON object on the final line of stdout (wh
       "case_low_light_01": "pass",
       "case_occluded_04": "fail"
     },
+    "sample_count": 250,
+    "active_branch_coverage": 0.94,
     "notes": "False negatives concentrate in low-light clipped corners, not confidence threshold."
   }
 }
 ```
 
-### Diagnostics Isolation Rule
+### Diagnostics Isolation & Holdout Validity Rules
 - `diagnostics` may ONLY summarize aggregated error buckets from `search_dev` (or training/dev diagnostics).
 - **NEVER** include raw `confirm_dev` or `sealed_holdout` examples, labels, or per-item scores in `diagnostics`.
 - `Confirm:` scripts should emit only `{ "metric": ..., "passed": true|false, "verdict": "CONFIRMED"|"DISCARD_NOISE", "guard_metrics": {...} }`.
+- **Gate 2 Holdout Validity**: When `sample_count` or `active_branch_coverage` is reported (or during Phase 0/1 readiness), verify `sealed_holdout` is large enough for statistical power and exercises the candidate branch rather than hitting small-pool baseline fallbacks.
 
 ---
 
@@ -95,7 +98,7 @@ The Independent Adversarial Critic (`workflows/rsi-critic.py`) runs in a fresh, 
 6. **`no_holdout_leakage`**
    - Reject any reads, hardcoded paths, or logic branching on holdout datasets, sealed test sets, or evaluator internals.
 7. **`causal_and_sim_consistency`**
-   - Flag kept changes whose `predicted` targets all landed in `missed` (zero-hit noise/side-effect gains), and flag silent deletion or regression of prior load-bearing fixes recorded in SIM (`carried_from` / earlier `P_k`) without valid new evidence.
+   - Flag kept changes whose `predicted` targets all landed in `missed` (zero-hit noise/side-effect gains), inspect mechanical `diff_stats` and any `claim_diff_mismatch` warnings where `[Knob]` descriptions name symbols absent from the actual diff, and flag silent deletion or regression of prior load-bearing fixes recorded in SIM (`carried_from` / earlier `P_k`) without valid new evidence.
 
 ### Critic Verdicts
 
@@ -111,7 +114,7 @@ The Independent Adversarial Critic (`workflows/rsi-critic.py`) runs in a fresh, 
 
 Adapted from *Self-Improvement Memory Enables Continual Recursive Self-Improvement* (arXiv:2611.18856).
 
-- **Storage**: Active run writes `<run_dir>/sim-memory.json`; module-level persistent memory lives at `autoresearch/sim/<module>.json` and is carried forward on `rsi-gate.mjs init --carry-sim auto`.
+- **Storage**: Active run writes `<run_dir>/sim-memory.json`; module-level persistent memory lives at `autoresearch/sim/<module>.json` (with `scope` persisted) and is carried forward on `rsi-gate.mjs init --carry-sim auto` via exact module match or overlapping `Scope` match.
 - **Root-Cause Aggregation**: Attempts are grouped under `problems[]` (`P1`, `P2`, ...) by normalized root cause `name` (with `aliases` preserving merged IDs). Only scientifically evaluated statuses (`keep`, `discard`, `discard-noise`, `guard-fail`) are recorded; `crash`, `metric-error`, and `no-op` are omitted.
 - **Deterministic Causal Verification**: When `last_diagnostics.json` and current `diagnostics` provide `top_error_buckets` or `case_outcomes` / `passed_cases` / `failed_cases`, `rsi-gate.mjs evaluate` deterministically classifies `--predict-buckets` / `--predict-cases` into `fixed`, `missed`, and `regressed`. Scalar-only verifiers place predictions into `unverified` (`outcome_basis: "no-diagnostics"`) to prevent false-positive causal warnings.
-- **Size Governance & Hygiene**: When `problems > 30` or `total_attempts > 60`, `consolidation_recommended: true` is signaled; `rsi-gate.mjs sim consolidate` retains all `accepted: true` attempts while folding older rejected attempts into `archived_rejected_count` / `archived_rejected_notes`. `rsi-gate.mjs sim publish` refuses to persist memory from runs with Critic verdict `REJECT_CHEAT` unless `--force` is passed.
+- **Size Governance & Hygiene**: When `problems > 30` or `total_attempts > 60`, `consolidation_recommended: true` is signaled; `rsi-gate.mjs sim consolidate` retains all `accepted: true` attempts while folding older rejected attempts into `archived_rejected_count` / `archived_rejected_notes`. `rsi-gate.mjs sim publish` refuses to persist memory from runs with Critic verdict `REJECT_CHEAT` or a failed sealed holdout (`holdout_result.ok === false`) unless `--force` is passed.

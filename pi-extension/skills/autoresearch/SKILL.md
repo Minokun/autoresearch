@@ -1,7 +1,7 @@
 ---
 name: autoresearch
 description: "Autonomous iteration & RSI (Recursive Self-Improvement) loop: 4-gate readiness audit, immutable verifier lock, Self-Improvement Memory (SIM), modify, verify, keep/discard, and adversarial critic review against any metric"
-version: 2.3.03
+version: 2.3.04
 ---
 
 # Autoresearch — Autonomous Goal-directed Iteration
