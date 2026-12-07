@@ -1,7 +1,7 @@
 ---
 name: autoresearch_reason
 description: "Adversarial debate with blind judges until convergence"
-argument-hint: "[Task: <question>] [Domain: <type>] [--mode convergent|creative|debate] [--judges N] [Iterations: N] [--evals]"
+argument-hint: "[Task: <question>] [Domain: <type>] [--mode convergent|creative|debate] [--judges N] [Iterations: N] [--evals] [--no-swarm] [--swarm]"
 disable-model-invocation: true
 ---
 
@@ -20,6 +20,8 @@ Extract from $ARGUMENTS:
 - `--no-synthesis` — skip synthesis, pure debate only
 - `--temperature` — generation temperature hint
 - `--evals`, `--evals-interval N`, `--chain`, `--<subcommand>`
+- `--no-swarm` / `--serial` — opt out of Swarm Mode and run the sequential round loop below
+- `--swarm` — explicit backward-compatible alias for Mode B Swarm parallel exploration and `#debate` cross-examination (`references/swarm-protocol.md`; already **ON by default** on Swarm-capable hosts) while keeping blind judges isolated in `#blind`
 
 Remaining text not matching flags = task description.
 
@@ -66,6 +68,8 @@ If all provided → skip.
 - Dispatch each judge in an isolated cold-start context (e.g., parallel `invoke_subagent` calls in Antigravity, passing ONLY task + domain criteria + anonymized `Label-X/Y/Z` texts — never share prior rounds or candidate origins)
 - Each judge evaluates independently and produces `{"judge": N, "winner": "Label-?", "ranking": [...]}` + one-paragraph justification
 - Run `node scripts/blind-judge.mjs tally <mapping.json> <votes.json>` to de-anonymize votes, compute majority vote + `agreement_rate`, and apply tie-break (`Candidate-AB` wins ties cleanly regardless of which randomized label it received)
+
+> **Swarm Mode (Mode B Default-ON; opt-out `--no-swarm` / `--serial`):** By default on Swarm-capable hosts (Antigravity `swarm`, Claude Code Agent Teams, DSH `dsh-agent-team`), unless `--no-swarm`/`--serial` or `--dry-run` is passed (`--swarm` accepted as explicit alias; `--dry-run` prints planned topology without spawning), follow Mode B in `references/swarm-protocol.md` (`swarm-ctl.mjs init --mode debate`): run Author-A/Critic/Author-B/Synthesizer across `#control` and `#debate` (max 2 rounds), then ALWAYS run Phase 5 Blind Judge Panel in isolated `#blind` (`scripts/blind-judge.mjs` with zero `#debate` history or author lobbying). **Hard Non-Swarm Blind Judge Rule:** Blind Judges MUST NEVER be spawned as Swarm or Team members (`swarm.add` on Antigravity, `Agent(team_name=...)` on Claude Code, and team `subagent` on DSH are FORBIDDEN for judges) — dispatch judges strictly via `run_workflow` (Antigravity), standalone non-team `Agent` (Claude Code), or the `workflow` tool (DSH). If `--no-swarm`/`--serial` is passed or the host lacks native swarm/team tools, fall back silently to the sequential Phases 1–5 protocol above.
 
 ### Phase 6: Convergence Check
 - If winner == incumbent → convergence_count++

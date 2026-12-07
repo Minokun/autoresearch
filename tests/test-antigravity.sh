@@ -30,10 +30,10 @@ if (!g || !Array.isArray(g.PreToolUse) || !Array.isArray(g.PreInvocation)) proce
 for f in SKILL.md autoresearch.md rsi.md plan.md debug.md fix.md security.md ship.md \
   scenario.md predict.md learn.md reason.md probe.md improve.md evals.md regression.md \
   references/algorithm-experiment-protocol.md references/product-optimization-zh.md \
-  references/knowledge-loop.md references/rsi-critic-protocol.md \
+  references/knowledge-loop.md references/rsi-critic-protocol.md references/swarm-protocol.md \
   workflows/fork-and-flush.py workflows/multi-seed-confirm.py workflows/rsi-critic.py \
   scripts/orchestrate.sh scripts/score-regression.sh scripts/eval-tsv.mjs scripts/blind-judge.mjs \
-  scripts/fork-select.mjs scripts/learnings.mjs scripts/rsi-gate.mjs; do
+  scripts/fork-select.mjs scripts/learnings.mjs scripts/rsi-gate.mjs scripts/swarm-ctl.mjs; do
   [[ -f "$SKILL_DIR/$f" ]] && pass "skill file exists: $f" || fail "missing skill file: $f"
 done
 
@@ -129,6 +129,52 @@ assert_eq '{"decision":"allow"}' "$OUT" "eval-guard: allows non-holdout file edi
 
 OUT=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$TMP_INACTIVE\",\"toolCall\":{\"name\":\"edit_file\",\"args\":{\"Path\":\"$TMP_INACTIVE/data/holdout_eval.jsonl\"}}}")
 assert_eq '{"decision":"allow"}' "$OUT" "eval-guard: allows when no active run"
+
+# 3b. eval-guard + agy-hook-utils: linked-worktree guardrail enforcement
+TMP_WT_REPO=$(mktemp -d /tmp/agy-hook-wt-XXXXXX)
+mkdir -p "$TMP_WT_REPO/src" "$TMP_WT_REPO/eval" "$TMP_WT_REPO/holdout"
+git -C "$TMP_WT_REPO" init -q
+git -C "$TMP_WT_REPO" config user.email "hook-test@example.com"
+git -C "$TMP_WT_REPO" config user.name "Hook Test"
+printf '{"score":0.5}\n' > "$TMP_WT_REPO/src/mod.json"
+printf 'console.log(JSON.stringify({metric:0.5,guard_passed:true}));\n' > "$TMP_WT_REPO/eval/verify.mjs"
+printf '{"secret":true}\n' > "$TMP_WT_REPO/holdout/sealed.json"
+printf 'readme\n' > "$TMP_WT_REPO/README.md"
+git -C "$TMP_WT_REPO" add -A
+git -C "$TMP_WT_REPO" commit -q -m "init"
+
+(cd "$TMP_WT_REPO" && node "$REPO_ROOT/scripts/rsi-gate.mjs" init \
+  --run-dir autoresearch/rsi-wt1 \
+  --goal "Linked worktree hook test" \
+  --scope "src/**" \
+  --metric score \
+  --verify "node eval/verify.mjs" \
+  --holdout "holdout/**" >/dev/null)
+
+WT_WORKER="$TMP_WT_REPO/.autoresearch-worktrees/rsi-wt1/explorer-1"
+mkdir -p "$(dirname "$WT_WORKER")"
+git -C "$TMP_WT_REPO" worktree add -q --detach "$WT_WORKER" HEAD
+
+OUT=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$WT_WORKER\",\"toolCall\":{\"name\":\"read_file\",\"args\":{\"Path\":\"$WT_WORKER/holdout/sealed.json\"}}}")
+assert_contains '"decision":"deny"' "$OUT" "eval-guard linked-worktree: denies read_file on holdout"
+
+OUT=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$WT_WORKER\",\"toolCall\":{\"name\":\"write_file\",\"args\":{\"Path\":\"$WT_WORKER/eval/verify.mjs\"}}}")
+assert_contains '"decision":"deny"' "$OUT" "eval-guard linked-worktree: denies write_file on pinned verifier"
+
+OUT=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$WT_WORKER\",\"toolCall\":{\"name\":\"edit_file\",\"args\":{\"Path\":\"$WT_WORKER/README.md\"}}}")
+assert_contains '"decision":"ask"' "$OUT" "eval-guard linked-worktree: asks on write outside scope"
+
+OUT=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$WT_WORKER\",\"toolCall\":{\"name\":\"edit_file\",\"args\":{\"Path\":\"$WT_WORKER/src/mod.json\"}}}")
+assert_eq '{"decision":"allow"}' "$OUT" "eval-guard linked-worktree: allows write inside scope"
+
+OUT=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$WT_WORKER\",\"toolCall\":{\"name\":\"write_file\",\"args\":{\"Path\":\"$TMP_WT_REPO/autoresearch/rsi-wt1/swarm-state.json\"}}}")
+assert_contains '"decision":"deny"' "$OUT" "eval-guard linked-worktree: denies write to swarm-state.json"
+
+OUT=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$WT_WORKER\",\"toolCall\":{\"name\":\"write_file\",\"args\":{\"Path\":\"$TMP_WT_REPO/autoresearch/rsi-wt1/swarm-board.jsonl\"}}}")
+assert_contains '"decision":"deny"' "$OUT" "eval-guard linked-worktree: denies write to swarm-board.jsonl"
+
+git -C "$TMP_WT_REPO" worktree remove --force "$WT_WORKER" >/dev/null 2>&1 || true
+rm -rf "$TMP_WT_REPO"
 
 # 4. iteration-context: injects systemMessage when active (dynamic TSV header), noop when idle, fail-open on bad JSON
 OUT=$(run_hook "iteration-context.cjs" "{\"cwd\":\"$TMP_WS\",\"invocationNum\":2}")

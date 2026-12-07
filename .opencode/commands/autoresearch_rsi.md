@@ -1,7 +1,7 @@
 ---
 name: autoresearch_rsi
 description: "RSI (Recursive Self-Improvement) & CRSI (Continual RSI) module-improvement system: 4-Gate readiness audit, immutable verifier lock, Self-Improvement Memory (SIM), diagnostics-driven bounded loop, adversarial Critic audit, and human promotion brief"
-argument-hint: "[Goal: <text>] [Scope: <glob>] [Metric: <text>] [Verify: <cmd>] [Confirm: <cmd>] [Guard: <cmd>] [Guard-Metric: <rule>] [Dataset: <label>] [Policy: <label>] [Carry-SIM: auto|none|<path>] [Iterations: N]"
+argument-hint: "[Goal: <text>] [Scope: <glob>] [Metric: <text>] [Verify: <cmd>] [Confirm: <cmd>] [Guard: <cmd>] [Guard-Metric: <rule>] [Dataset: <label>] [Policy: <label>] [Carry-SIM: auto|none|<path>] [Iterations: N] [--no-swarm] [--swarm] [Swarm-Workers: N]"
 disable-model-invocation: true
 ---
 
@@ -34,6 +34,9 @@ Extract from `$ARGUMENTS` (any missing required items are derived in Phases 0–
 - `Iterations:` or `--iterations` — bounded iteration count (default `20`)
 - `--allow-dirty` — allow starting on a dirty tracked tree (pre-existing edits are hashed and protected from rollback; default refuses dirty trees)
 - `--no-fork`, `--fork-after N` (default `5`), `--early-stop-after N` (default `8`), `--post-fork-stop-after N` (default `3`), `Forks: K`, `Guided: R`, `--shared-resource`, `--persist-memory`
+- `--no-swarm` / `--serial` — opt out of Swarm Mode and run the sequential Phase 2 RSI loop below
+- `--swarm` — explicit backward-compatible alias for Mode A-RSI Swarm (`references/swarm-protocol.md`; already **ON by default** on Swarm-capable hosts)
+- `Swarm-Workers: N` — number of parallel explorer workers when Swarm Mode is active (default `3`)
 
 ## Phase 0: 4-Gate RSI Readiness Audit
 
@@ -121,6 +124,14 @@ For `iteration = 1 .. max_iterations`:
 4. **Escape Local Optima (`Fork-and-Flush`) & Plateau Stop**: unless `--no-fork`, follow `loop_control.recommended_action` emitted by `rsi-gate.mjs evaluate` (and `iteration-context` hook alerts):
    - When `recommended_action === "trigger_fork"` (default after 5 consecutive non-`keep` iterations, or at 33%/66% checkpoints), run `node <skill_dir>/scripts/rsi-gate.mjs fork-prep --manifest <run_dir>/rsi-manifest.json --record-round` (or pass `--shared-resource`) to generate ready-to-run `fork_args` (including `sim_memory_path`, `origin_repo`, and `symlink_paths`), then execute `workflows/fork-and-flush.py` (`references/fork-and-flush.md`). To promote a winning branch safely without triggering `history-tampered`, bring its changes in via `git merge --squash <winner_sha>` and run `node <skill_dir>/scripts/rsi-gate.mjs evaluate --manifest <run_dir>/rsi-manifest.json --iteration <next_iter> --problem-id <P_k|new> --action <add|revise|replace|remove> [--predict-buckets "<b1,b2>"] --description "fork winner: ..."` so Confirm + Guard + SHA256 integrity + SIM recording are enforced identically.
    - When `recommended_action === "early_stop"` (plateau persists after fork rounds or `--early-stop-after`), stop the search loop cleanly and proceed to Phase 3 (Critic Audit).
+
+## Swarm Mode (Mode A-RSI Default-ON; opt-out `--no-swarm` / `--serial`)
+
+By default on Swarm-capable hosts (Antigravity `swarm`, Claude Code Agent Teams, DSH `dsh-agent-team`), unless `--no-swarm` or `--serial` is passed (`--swarm` accepted as an explicit alias; `--dry-run` prints planned topology without spawning), check the **Auto-Scale Guard** first: if `Iterations <= 5` or the goal is a trivial single-parameter sweep, print `[swarm] auto-serial: <reason>` and run the sequential Phase 2 loop above. Otherwise replace sequential Phase 2 with **Mode A-RSI** of `references/swarm-protocol.md` (while keeping Phases 0, 1, 3, and 4 identical); if `--no-swarm`/`--serial` is set or the host lacks native swarm/team primitives, fall back silently and gracefully to the sequential Phase 2 loop above:
+- After `rsi-gate.mjs init` and baseline evaluation, initialize `node <skill_dir>/scripts/swarm-ctl.mjs init --run-dir <run_dir> --mode experiment ...` and prepare per-worker worktrees via `node <skill_dir>/scripts/rsi-gate.mjs worktree-prep --manifest <run_dir>/rsi-manifest.json --name <worker_slug>`.
+- Spawn `diagnostician`, `explorer-1..M` (`Swarm-Workers: N`), a `#debate`-excluded `wildcard` (`board --exclude-channel debate`), `live-critic` (`critique_cap = 1`), and optional `evaluator` (when `--shared-resource` is set). On Antigravity, use the native `swarm` tool (`workspace:"share"`, `swarm_monitor`, `swarm.model` failover).
+- Only `coordinator` calls `swarm-ctl.mjs next-eval`, `node <skill_dir>/scripts/rsi-gate.mjs evaluate --manifest <run_dir>/rsi-manifest.json --iteration <iter> --from-sha <candidate_sha> ...`, and `swarm-ctl.mjs resolve`; handle `STALE_BASE` runner-ups via `git cherry-pick` stacking and run periodic Wildcard Flush.
+- On completion, run `swarm-ctl.mjs close` and `node <skill_dir>/scripts/rsi-gate.mjs worktree-clean --manifest <run_dir>/rsi-manifest.json --all`, then proceed directly to mandatory Phase 3 (`workflows/rsi-critic.py` in isolated `#blind` context) and Phase 4 (`rsi-gate.mjs finalize` + `promotion-brief.md`).
 
 ## Phase 3: Independent Adversarial Critic Audit
 

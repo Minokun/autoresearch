@@ -10,6 +10,8 @@ const {
   isEnabled,
   readStdinJson,
   getAgentCwd,
+  realpathSafe,
+  resolveGitWorktreeContext,
   findActiveRun,
   emitPreToolAllow,
   emitPreTool
@@ -106,17 +108,9 @@ function isProtectedEvalPath(filePath) {
   return false;
 }
 
-function realpathSafe(p) {
-  const abs = path.resolve(p);
-  try {
-    return fs.realpathSync(abs);
-  } catch {
-    const parent = path.dirname(abs);
-    if (parent && parent !== abs) {
-      return path.join(realpathSafe(parent), path.basename(abs));
-    }
-    return abs;
-  }
+function isInsideDir(absTarget, absRoot) {
+  const rel = toPosix(path.relative(absRoot, absTarget));
+  return Boolean(rel && rel !== '..' && !rel.startsWith('../') && !path.isAbsolute(rel));
 }
 
 function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
@@ -134,11 +128,31 @@ function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
     return null;
   }
 
-  const repoRoot = realpathSafe(manifest.repo_root || cwd);
+  const manifestRepoRoot = realpathSafe(manifest.repo_root || cwd);
+  const wtCtx = resolveGitWorktreeContext(cwd);
   const absTarget = path.isAbsolute(targetPath)
     ? realpathSafe(targetPath)
     : realpathSafe(path.resolve(cwd, targetPath));
-  const relTarget = toPosix(path.relative(repoRoot, absTarget));
+
+  const wtMatchesOrigin = Boolean(
+    wtCtx &&
+      wtCtx.isLinkedWorktree &&
+      (wtCtx.originRepoRoot === manifestRepoRoot ||
+        (manifest.origin_repo_root && wtCtx.originRepoRoot === realpathSafe(manifest.origin_repo_root)))
+  );
+
+  // Check linked worktree root before manifestRepoRoot because swarm worktrees
+  // reside under <manifestRepoRoot>/.autoresearch-worktrees/<run>/<worker>.
+  let effectiveRoot = null;
+  if (wtMatchesOrigin && isInsideDir(absTarget, wtCtx.worktreeRoot)) {
+    effectiveRoot = wtCtx.worktreeRoot;
+  } else if (isInsideDir(absTarget, manifestRepoRoot)) {
+    effectiveRoot = manifestRepoRoot;
+  } else {
+    return { decision: 'allow' };
+  }
+
+  const relTarget = toPosix(path.relative(effectiveRoot, absTarget));
   if (!relTarget || relTarget.startsWith('..')) {
     return { decision: 'allow' };
   }
@@ -169,7 +183,9 @@ function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
       base === 'rsi-manifest.json' ||
       base === 'rsi-results.tsv' ||
       base === 'sim-memory.json' ||
-      base === 'initial-untracked.json'
+      base === 'initial-untracked.json' ||
+      base === 'swarm-state.json' ||
+      base === 'swarm-board.jsonl'
     ) {
       return {
         decision: 'deny',

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Transform Claude Code canonical source → OpenCode / Codex / pi / Muse / Antigravity platform formats.
+# Transform Claude Code canonical source → OpenCode / Codex / pi / Muse / Antigravity / Devin / DSH platform formats.
 # Run after any change to .claude/ source files.
 #
 # Usage:
@@ -9,6 +9,8 @@
 #   ./scripts/transform.sh --pi           # pi only
 #   ./scripts/transform.sh --muse         # Muse only
 #   ./scripts/transform.sh --antigravity  # Antigravity only
+#   ./scripts/transform.sh --devin        # Devin only
+#   ./scripts/transform.sh --dsh          # DSH only
 
 set -euo pipefail
 
@@ -24,15 +26,19 @@ DO_CLAUDE=1
 DO_PI=1
 DO_MUSE=1
 DO_ANTIGRAVITY=1
+DO_DEVIN=1
+DO_DSH=1
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --opencode)    DO_OPENCODE=1; DO_CODEX=0; DO_CLAUDE=0; DO_PI=0; DO_MUSE=0; DO_ANTIGRAVITY=0 ;;
-    --codex)       DO_OPENCODE=0; DO_CODEX=1; DO_CLAUDE=0; DO_PI=0; DO_MUSE=0; DO_ANTIGRAVITY=0 ;;
-    --pi)          DO_OPENCODE=0; DO_CODEX=0; DO_CLAUDE=0; DO_PI=1; DO_MUSE=0; DO_ANTIGRAVITY=0 ;;
-    --muse)        DO_OPENCODE=0; DO_CODEX=0; DO_CLAUDE=0; DO_PI=0; DO_MUSE=1; DO_ANTIGRAVITY=0 ;;
-    --antigravity) DO_OPENCODE=0; DO_CODEX=0; DO_CLAUDE=0; DO_PI=0; DO_MUSE=0; DO_ANTIGRAVITY=1 ;;
-    -h|--help)     printf 'Usage: %s [--opencode|--codex|--pi|--muse|--antigravity]\n' "$0"; exit 0 ;;
+    --opencode)    DO_OPENCODE=1; DO_CODEX=0; DO_CLAUDE=0; DO_PI=0; DO_MUSE=0; DO_ANTIGRAVITY=0; DO_DEVIN=0; DO_DSH=0 ;;
+    --codex)       DO_OPENCODE=0; DO_CODEX=1; DO_CLAUDE=0; DO_PI=0; DO_MUSE=0; DO_ANTIGRAVITY=0; DO_DEVIN=0; DO_DSH=0 ;;
+    --pi)          DO_OPENCODE=0; DO_CODEX=0; DO_CLAUDE=0; DO_PI=1; DO_MUSE=0; DO_ANTIGRAVITY=0; DO_DEVIN=0; DO_DSH=0 ;;
+    --muse)        DO_OPENCODE=0; DO_CODEX=0; DO_CLAUDE=0; DO_PI=0; DO_MUSE=1; DO_ANTIGRAVITY=0; DO_DEVIN=0; DO_DSH=0 ;;
+    --antigravity) DO_OPENCODE=0; DO_CODEX=0; DO_CLAUDE=0; DO_PI=0; DO_MUSE=0; DO_ANTIGRAVITY=1; DO_DEVIN=0; DO_DSH=0 ;;
+    --devin)       DO_OPENCODE=0; DO_CODEX=0; DO_CLAUDE=0; DO_PI=0; DO_MUSE=0; DO_ANTIGRAVITY=0; DO_DEVIN=1; DO_DSH=0 ;;
+    --dsh)         DO_OPENCODE=0; DO_CODEX=0; DO_CLAUDE=0; DO_PI=0; DO_MUSE=0; DO_ANTIGRAVITY=0; DO_DEVIN=0; DO_DSH=1 ;;
+    -h|--help)     printf 'Usage: %s [--opencode|--codex|--pi|--muse|--antigravity|--devin|--dsh]\n' "$0"; exit 0 ;;
     *)             printf 'Unknown flag: %s\n' "$1" >&2; exit 1 ;;
   esac
   shift
@@ -66,11 +72,17 @@ sync_runtime_helpers() {
   if [[ $DO_ANTIGRAVITY -eq 1 ]]; then
     destinations+=("$REPO_ROOT/antigravity-plugin/skills/autoresearch")
   fi
+  if [[ $DO_DEVIN -eq 1 ]]; then
+    destinations+=("$REPO_ROOT/devin-plugin/skills/autoresearch")
+  fi
+  if [[ $DO_DSH -eq 1 ]]; then
+    destinations+=("$REPO_ROOT/dsh-plugin/skills/autoresearch")
+  fi
 
   for dst in "${destinations[@]}"; do
     rm -rf "$dst/scripts"
     mkdir -p "$dst/scripts"
-    for helper in orchestrate.sh score-regression.sh eval-tsv.mjs blind-judge.mjs fork-select.mjs learnings.mjs rsi-gate.mjs; do
+    for helper in orchestrate.sh score-regression.sh eval-tsv.mjs blind-judge.mjs fork-select.mjs learnings.mjs rsi-gate.mjs swarm-ctl.mjs; do
       cp "$REPO_ROOT/scripts/$helper" "$dst/scripts/$helper"
       chmod +x "$dst/scripts/$helper"
     done
@@ -481,6 +493,130 @@ transform_antigravity() {
   printf 'Antigravity: transformed %s → %s\n' ".claude/" "antigravity-plugin/skills/autoresearch/"
 }
 
+# --- Devin Transform ---
+# Differences from canonical .claude/: colon → space in invocations,
+# /autoresearch:X → /autoresearch X, AskUserQuestion → ask_user_question,
+# WebSearch → web_search, WebFetch → webfetch. Commands are merged into
+# devin-plugin/skills/autoresearch/. Preserves .devin-plugin/, hooks.json,
+# and hooks/.
+
+transform_devin() {
+  local dst_skills="$REPO_ROOT/devin-plugin/skills/autoresearch"
+
+  rm -rf "$dst_skills"
+  mkdir -p "$dst_skills/references"
+
+  adapt_devin() {
+    sed \
+      -e 's|\.\./\.\./commands/autoresearch/<name>\.md|<name>.md|g' \
+      -e 's|\.\./\.\./commands/autoresearch\.md|autoresearch.md|g' \
+      -e 's|\.claude/skills/autoresearch/|@@DEVIN_SKILL@@/|g' \
+      -e 's|\.claude/commands/autoresearch/|@@DEVIN_SKILL@@/|g' \
+      -e 's|\.claude/commands/|@@DEVIN_SKILL@@/|g' \
+      -e 's|`AskUserQuestion`|`ask_user_question`|g' \
+      -e 's/AskUserQuestion/ask_user_question/g' \
+      -e 's|`WebSearch`|`web_search`|g' \
+      -e 's/WebSearch/web_search/g' \
+      -e 's|`WebFetch`|`webfetch`|g' \
+      -e 's/WebFetch/webfetch/g' \
+      -e 's|/autoresearch:plan|/autoresearch plan|g' \
+      -e 's|/autoresearch:rsi|/autoresearch rsi|g' \
+      -e 's|/autoresearch:debug|/autoresearch debug|g' \
+      -e 's|/autoresearch:fix|/autoresearch fix|g' \
+      -e 's|/autoresearch:security|/autoresearch security|g' \
+      -e 's|/autoresearch:ship|/autoresearch ship|g' \
+      -e 's|/autoresearch:scenario|/autoresearch scenario|g' \
+      -e 's|/autoresearch:predict|/autoresearch predict|g' \
+      -e 's|/autoresearch:learn|/autoresearch learn|g' \
+      -e 's|/autoresearch:reason|/autoresearch reason|g' \
+      -e 's|/autoresearch:probe|/autoresearch probe|g' \
+      -e 's|/autoresearch:evals|/autoresearch evals|g' \
+      -e 's|/autoresearch:improve|/autoresearch improve|g' \
+      -e 's|/autoresearch:regression|/autoresearch regression|g' \
+      -e 's|@@DEVIN_SKILL@@|skills/autoresearch|g' \
+      "$1"
+  }
+
+  # SKILL.md + references
+  adapt_devin "$CLAUDE_SKILLS/SKILL.md" > "$dst_skills/SKILL.md"
+  for ref in "$CLAUDE_SKILLS"/references/*.md; do
+    [[ -f "$ref" ]] || continue
+    adapt_devin "$ref" > "$dst_skills/references/$(basename "$ref")"
+  done
+
+  # Core command + subcommands merged into skill folder
+  adapt_devin "$CLAUDE_COMMANDS/autoresearch.md" > "$dst_skills/autoresearch.md"
+  for cmd in "$CLAUDE_COMMANDS"/autoresearch/*.md; do
+    [[ -f "$cmd" ]] || continue
+    adapt_devin "$cmd" > "$dst_skills/$(basename "$cmd")"
+  done
+
+  printf 'Devin: transformed %s → %s\n' ".claude/" "devin-plugin/skills/autoresearch/"
+}
+
+# --- DSH Transform ---
+# Differences from canonical .claude/: colon → space in invocations,
+# /autoresearch:X → autoresearch X, AskUserQuestion → ask_user,
+# WebSearch → web_search, WebFetch → web_fetch. Commands are merged into
+# dsh-plugin/skills/autoresearch/. Preserves dsh-plugin/package.json,
+# dsh-plugin/cordis.patch.yml, and dsh-plugin/lib/.
+
+transform_dsh() {
+  local dst_skills="$REPO_ROOT/dsh-plugin/skills/autoresearch"
+
+  rm -rf "$dst_skills"
+  mkdir -p "$dst_skills/references"
+
+  adapt_dsh() {
+    sed \
+      -e 's|\.\./\.\./commands/autoresearch/<name>\.md|<name>.md|g' \
+      -e 's|\.\./\.\./commands/autoresearch\.md|autoresearch.md|g' \
+      -e 's|\.claude/skills/autoresearch/|@@DSH_SKILL@@/|g' \
+      -e 's|\.claude/commands/autoresearch/|@@DSH_SKILL@@/|g' \
+      -e 's|\.claude/skills/|@@DSH_SKILL@@/|g' \
+      -e 's|\.claude/commands/|@@DSH_SKILL@@/|g' \
+      -e 's|`AskUserQuestion`|`ask_user`|g' \
+      -e 's/AskUserQuestion/ask_user/g' \
+      -e 's|`WebSearch`|`web_search`|g' \
+      -e 's/WebSearch/web_search/g' \
+      -e 's|`WebFetch`|`web_fetch`|g' \
+      -e 's/WebFetch/web_fetch/g' \
+      -e 's|/autoresearch:plan|autoresearch plan|g' \
+      -e 's|/autoresearch:rsi|autoresearch rsi|g' \
+      -e 's|/autoresearch:debug|autoresearch debug|g' \
+      -e 's|/autoresearch:fix|autoresearch fix|g' \
+      -e 's|/autoresearch:security|autoresearch security|g' \
+      -e 's|/autoresearch:ship|autoresearch ship|g' \
+      -e 's|/autoresearch:scenario|autoresearch scenario|g' \
+      -e 's|/autoresearch:predict|autoresearch predict|g' \
+      -e 's|/autoresearch:learn|autoresearch learn|g' \
+      -e 's|/autoresearch:reason|autoresearch reason|g' \
+      -e 's|/autoresearch:probe|autoresearch probe|g' \
+      -e 's|/autoresearch:evals|autoresearch evals|g' \
+      -e 's|/autoresearch:improve|autoresearch improve|g' \
+      -e 's|/autoresearch:regression|autoresearch regression|g' \
+      -e 's|/autoresearch|autoresearch|g' \
+      -e 's|@@DSH_SKILL@@|skills/autoresearch|g' \
+      "$1"
+  }
+
+  # SKILL.md + references
+  adapt_dsh "$CLAUDE_SKILLS/SKILL.md" > "$dst_skills/SKILL.md"
+  for ref in "$CLAUDE_SKILLS"/references/*.md; do
+    [[ -f "$ref" ]] || continue
+    adapt_dsh "$ref" > "$dst_skills/references/$(basename "$ref")"
+  done
+
+  # Core command + subcommands merged into skill folder
+  adapt_dsh "$CLAUDE_COMMANDS/autoresearch.md" > "$dst_skills/autoresearch.md"
+  for cmd in "$CLAUDE_COMMANDS"/autoresearch/*.md; do
+    [[ -f "$cmd" ]] || continue
+    adapt_dsh "$cmd" > "$dst_skills/$(basename "$cmd")"
+  done
+
+  printf 'DSH: transformed %s → %s\n' ".claude/" "dsh-plugin/skills/autoresearch/"
+}
+
 # --- Main ---
 
 if [[ $DO_CLAUDE -eq 1 ]]; then transform_claude; fi
@@ -489,6 +625,8 @@ if [[ $DO_CODEX -eq 1 ]]; then transform_codex; fi
 if [[ $DO_PI -eq 1 ]]; then transform_pi; fi
 if [[ $DO_MUSE -eq 1 ]]; then transform_muse; fi
 if [[ $DO_ANTIGRAVITY -eq 1 ]]; then transform_antigravity; fi
+if [[ $DO_DEVIN -eq 1 ]]; then transform_devin; fi
+if [[ $DO_DSH -eq 1 ]]; then transform_dsh; fi
 sync_runtime_helpers
 if [[ $DO_CLAUDE -eq 1 ]]; then transform_hooks; fi
 

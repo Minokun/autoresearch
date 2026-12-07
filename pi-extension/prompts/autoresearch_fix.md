@@ -1,7 +1,7 @@
 ---
 name: autoresearch_fix
 description: "Crush errors one-by-one until zero remain: tests, types, lint, build"
-argument-hint: "[Target: <cmd>] [Scope: <glob>] [Guard: <cmd>] [Iterations: N] [--evals] [--from-debug]"
+argument-hint: "[Target: <cmd>] [Scope: <glob>] [Guard: <cmd>] [Iterations: N] [--evals] [--from-debug] [--no-swarm]"
 disable-model-invocation: true
 ---
 
@@ -17,6 +17,9 @@ Extract from $ARGUMENTS:
 - `--from-debug` — read handoff.json from previous debug run
 - `--category` — filter: test, type, lint, build
 - `--evals`, `--evals-interval N`, `--chain`
+- `--no-swarm` / `--serial` — opt out of Swarm Mode and run the sequential single-agent error loop below
+- `--swarm` — explicit backward-compatible alias for Mode C Disjoint Error-Shard Swarm (`references/swarm-protocol.md`; already **ON by default** on Swarm-capable hosts)
+- `Swarm-Workers: N` — override parallel `fixer-*` worker count when Swarm Mode is active
 
 ## Setup (if required context missing)
 
@@ -42,6 +45,8 @@ Verify: git repo exists, clean working tree, no lock files, no detached HEAD. Fa
 4. Record baseline as iteration 0 in TSV
 
 ## Iteration Loop (until zero errors or max_iterations)
+
+> **Swarm Mode (Mode C Default-ON; opt-out `--no-swarm` / `--serial`):** By default on Swarm-capable hosts (Antigravity `swarm`, Claude Code Agent Teams, DSH `dsh-agent-team`), unless `--no-swarm`/`--serial` or `--dry-run` is passed (`--swarm` accepted as explicit alias; `--dry-run` prints planned topology without spawning), run `Target` once to collect the baseline error list and check the **Auto-Scale Guard**: if there are `< 3` errors total OR all errors reside in a single file / single shared root symbol, print `[swarm] auto-serial: <reason>` and run the sequential Iteration Loop below. Otherwise follow **Mode C (Disjoint Error-Shard Swarm)** in `references/swarm-protocol.md`: initialize `node <skill_dir>/scripts/swarm-ctl.mjs init --run-dir <run_dir> --mode pipeline --incumbent-sha <head_sha> --budget <N> --critique-cap 1`, partition errors by disjoint file/module `write_scopes`, spawn parallel `fixer-*` workers in isolated worktrees (`workspace:"share"` / `isolation:"worktree"` / `git worktree`) claiming shards via `propose --channel pipeline --write-scopes ...` (`scope_conflict` mutex enforced), run targeted checks per shard and `swarm-ctl.mjs submit`, and funnel candidate SHAs through Coordinator's serial `next-eval` -> `git merge --squash <sha>` -> full `Target` + `Guard` (Verify-before-Commit, confirming strict error-count reduction and handling `STALE_BASE` rebases if needed). If `--no-swarm`/`--serial` is passed or the host lacks native swarm/team tools, fall back silently to the sequential Iteration Loop below.
 
 ### Phase 1: Review
 - Read results TSV + recent `git log --oneline -20`

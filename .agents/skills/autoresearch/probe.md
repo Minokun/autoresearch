@@ -1,7 +1,7 @@
 ---
 name: autoresearch:probe
 description: "8 personas interrogate requirements until constraints saturate"
-argument-hint: "[Topic: <text>] [Scope: <glob>] [--depth shallow|standard|deep] [--personas N] [--mode interactive|autonomous] [Iterations: N] [--evals]"
+argument-hint: "[Topic: <text>] [Scope: <glob>] [--depth shallow|standard|deep] [--personas N] [--mode interactive|autonomous] [Iterations: N] [--evals] [--no-swarm]"
 disable-model-invocation: true
 ---
 
@@ -19,6 +19,8 @@ Extract from $ARGUMENTS:
 - `--adversarial` — rotate hostile personas to front
 - `Iterations:` or `--iterations` — default 15 rounds. "unlimited" for unbounded.
 - `--evals`, `--evals-interval N`, `--chain`, `--<subcommand>`
+- `--no-swarm` / `--serial` — opt out of Swarm Mode and run the sequential persona round loop below
+- `--swarm` — explicit backward-compatible alias for Mode B Swarm in `--mode autonomous` (`references/swarm-protocol.md`; already **ON by default** on Swarm-capable hosts when `--mode autonomous`)
 
 ## Setup (if Topic missing)
 
@@ -52,6 +54,10 @@ Apply `--personas N` (default 6, range 3-8) by taking the first `N` personas fro
 - Initialize constraint registry (empty)
 
 ## Round Loop
+
+> **Swarm Mode (Mode B Default-ON in `--mode autonomous`; Auto-Serial in `--mode interactive`):**
+> - In **`--mode interactive`**, the **Auto-Scale Guard** always applies: print `[swarm] auto-serial: interactive human Q&A` and run the sequential Round Loop below so the user is never spammed by concurrent `request_user_input` prompts.
+> - In **`--mode autonomous`** on Swarm-capable hosts (Antigravity `swarm`, Claude Code Agent Teams, DSH `dsh-agent-team`), unless `--no-swarm`/`--serial` or `--dry-run` is passed (`--swarm` accepted as explicit alias; `--dry-run` prints planned topology without spawning), follow **Mode B** in `references/swarm-protocol.md` (`swarm-ctl.mjs init --mode debate`): spawn the 6–8 active Persona workers in parallel read-only (`workspace:"inherit"`) to ground constraints in the codebase, have `Contradiction Finder` + `Skeptic` cross-check conflicts in `#debate`, and let Coordinator synthesize `constraints.md` / `conflicts.md`. If `--no-swarm`/`--serial` is passed or the host lacks native swarm/team tools, fall back silently to the sequential Round Loop below.
 
 ### Phase 2: Persona Activation
 - Select 2-3 personas for this round (rotate through all 8)

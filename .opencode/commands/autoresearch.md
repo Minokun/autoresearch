@@ -1,7 +1,7 @@
 ---
 name: autoresearch
 description: "Autonomous iteration loop: modify, verify, keep/discard against any metric"
-argument-hint: "[Goal: <text>] [Scope: <glob>] [Metric: <text>] [Verify: <cmd>] [Guard: <cmd>] [Iterations: N] [--evals]"
+argument-hint: "[Goal: <text>] [Scope: <glob>] [Metric: <text>] [Verify: <cmd>] [Guard: <cmd>] [Iterations: N] [--evals] [--no-swarm]"
 disable-model-invocation: true
 ---
 
@@ -26,6 +26,10 @@ Extract from $ARGUMENTS:
 - `--no-fork` — disable fork-and-flush rounds
 - `Forks: K` — branches per fork-and-flush round (default 4)
 - `Guided: R` — fraction of each round's branches that get an Advisor-assigned experiment (default 0.5); the rest are random
+- `--no-swarm` / `--serial` — opt out of Swarm Mode and force the single-agent serial loop + `fork-and-flush` protocol below
+- `--swarm` — explicit backward-compatible alias for Mode A-Classic Swarm (`references/swarm-protocol.md`; already **ON by default** on Swarm-capable hosts)
+- `Swarm-Workers: N` — number of parallel explorer workers when Swarm Mode is active (default 3)
+- `--shared-resource` — serialize shared GPU/DB evaluations via a single `evaluator` queue in Swarm Mode (or sequential fork in serial mode)
 
 ## Setup (if required context missing)
 
@@ -113,6 +117,9 @@ every 20 when unbounded), or the last 5 iterations since the last `keep` or fork
 incumbent before the next iteration. Follow `references/fork-and-flush.md`. An early round replaces the next
 scheduled one. Of the K branches, `floor(K × R)` are guided (a stateless Advisor assigns each one experiment)
 and the rest are random (fresh context, no assignment).
+
+### Swarm Mode (Mode A-Classic Default-ON; opt-out `--no-swarm` / `--serial`)
+By default on Swarm-capable hosts (Antigravity `swarm`, Claude Code Agent Teams, DSH `dsh-agent-team`), unless `--no-swarm` / `--serial` or `--dry-run` is passed (if `--dry-run`, print planned topology without spawning; `--swarm` is accepted as an explicit alias), check the Auto-Scale Guard first: if `Iterations <= 5` or this is a trivial single-parameter sweep, print `[swarm] auto-serial: <reason>` and run the serial Iteration Loop below. Otherwise follow **Mode A-Classic** in `references/swarm-protocol.md` (**explicitly NO `rsi-gate.mjs`, NO `rsi-manifest.json`, and NO `diagnostician` required**): initialize `node <skill_dir>/scripts/swarm-ctl.mjs init --run-dir <run_dir> --mode experiment ...`, spawn lightweight isolated workers (`explorer-1..2` or `Swarm-Workers: N`, a `#debate`-excluded `wildcard`, optional `live-critic`, and optional `evaluator` if `--shared-resource`) using native `workspace:"share"` / `git worktree add --detach`, and funnel candidate SHAs through the Coordinator's serial `git merge --squash <sha>` -> `Verify`/`Confirm`/`Guard` (Verify-before-Commit) -> commit or clean rollback -> `loop-results.tsv` + `STALE_BASE` cherry-pick stacking. If `--no-swarm` / `--serial` is set or the host lacks native swarm/team tools, fall back silently and gracefully to the serial Iteration Loop + `fork-and-flush` protocol above.
 
 ### Eval Checkpoint
 If --evals: check if current_iteration % interval == 0 → run checkpoint analysis.

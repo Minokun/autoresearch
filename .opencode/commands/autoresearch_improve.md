@@ -1,7 +1,7 @@
 ---
 name: autoresearch_improve
 description: "Research ICP challenges, discover improvements, generate PRDs"
-argument-hint: "[Goal: <text>] [--icp <text>] [--discover] [--no-discover] [--seeds <categories>] [--depth shallow|standard|deep] [Iterations: N] [--evals] [--chain <targets>|--plan]"
+argument-hint: "[Goal: <text>] [--icp <text>] [--discover] [--no-discover] [--seeds <categories>] [--depth shallow|standard|deep] [Iterations: N] [--evals] [--chain <targets>|--plan] [--no-swarm]"
 disable-model-invocation: true
 ---
 
@@ -20,6 +20,8 @@ Extract from $ARGUMENTS:
 - `Iterations:` or `--iterations` — default 15. "unlimited" for unbounded.
 - `--evals`, `--evals-interval N`
 - `--chain <targets>` / `--plan` — optional downstream chain target (e.g., `--chain plan` or `--plan` to pass selected `experiment_seed` configs directly into `plan`)
+- `--no-swarm` / `--serial` — opt out of Swarm Mode and run the sequential research, Pre-mortem, and PRD phases below
+- `--swarm` — explicit backward-compatible alias for Mode C + Mode B Swarm (`references/swarm-protocol.md`; already **ON by default** on Swarm-capable hosts)
 
 If the request is in Chinese or targets a Chinese product workflow, load `references/product-optimization-zh.md` for Wiki/codebase grounding, Chinese output rules, RICE matrix, hypothesis cards, and Chinese PRD templates.
 
@@ -50,6 +52,12 @@ Resolve product context (priority chain):
 6. If nothing found → warn: "No product context. Run `/autoresearch_learn --mode summarize` for better results."
 
 ## Phase 2: Research Loop
+
+> **Swarm Mode (Mode C + Mode B Default-ON; opt-out `--no-swarm` / `--serial`):** By default on Swarm-capable hosts (Antigravity `swarm`, Claude Code Agent Teams, DSH `dsh-agent-team`), unless `--no-swarm`/`--serial` or `--dry-run` is passed (`--swarm` accepted as explicit alias; `--dry-run` prints planned topology without spawning), check the **Auto-Scale Guard** first: if `--depth shallow` or the target scope is 1–2 small files, print `[swarm] auto-serial: <reason>` and run Phases 2–4 sequentially below. Otherwise follow **Mode C + Mode B** in `references/swarm-protocol.md`:
+> - **Stage 1 (Mode C Parallel Research):** initialize `swarm-ctl.mjs init --mode pipeline --critique-cap 1` and dispatch parallel read-only scouts across the 5 research categories (ICP challenges, Competitor gaps, Market trends, UX & experience, Revenue & growth), grounding via `WebSearch` + codebase/Wiki/Memory.
+> - **Stage 2 (Mode B Pre-mortem):** spawn a hostile `pre-mortem` critic challenging every `Must-have` candidate's strongest failure modes & cheapest falsification checks before user selection (`question`).
+> - **Stage 3 (Mode C Parallel PRDs):** generate each selected `prd-{feature-slug}.md` in parallel across disjoint output paths (`--write-scopes` per PRD file, preserving `Verification Bridge` + `experiment_seed`).
+> If `--no-swarm`/`--serial` is passed or the host lacks native swarm/team tools, fall back silently to the sequential Phases 2–4 flow below.
 
 Create output directory: `autoresearch/improve-{YYMMDD}-{HHMM}/`
 Write `improve-results.tsv` with header:

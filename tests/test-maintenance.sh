@@ -73,13 +73,47 @@ git -C "$SNAPSHOT" reset --hard -q
   [[ "$before" == "$after" ]]
 ) && pass "--muse leaves Claude, OpenCode, and Codex surfaces untouched" || fail "--muse leaves Claude, OpenCode, and Codex surfaces untouched"
 
+git -C "$SNAPSHOT" reset --hard -q
+(
+  cd "$SNAPSHOT" || exit 1
+  printf '\ncanonical sentinel\n' >> .claude/skills/autoresearch/scripts/orchestrate.sh
+  printf '\nclaude sentinel\n' >> claude-plugin/commands/autoresearch.md
+  printf '\nopencode sentinel\n' >> .opencode/commands/autoresearch.md
+  printf '\ncodex sentinel\n' >> plugins/autoresearch/skills/autoresearch/autoresearch.md
+  printf '\nmuse sentinel\n' >> .muse/skills/autoresearch/SKILL.md
+  printf '\nantigravity sentinel\n' >> antigravity-plugin/skills/autoresearch/SKILL.md
+  printf '\ndsh sentinel\n' >> dsh-plugin/skills/autoresearch/SKILL.md
+  before=$(git hash-object .claude/skills/autoresearch/scripts/orchestrate.sh claude-plugin/commands/autoresearch.md .opencode/commands/autoresearch.md plugins/autoresearch/skills/autoresearch/autoresearch.md .muse/skills/autoresearch/SKILL.md antigravity-plugin/skills/autoresearch/SKILL.md dsh-plugin/skills/autoresearch/SKILL.md)
+  bash scripts/transform.sh --devin >/dev/null
+  after=$(git hash-object .claude/skills/autoresearch/scripts/orchestrate.sh claude-plugin/commands/autoresearch.md .opencode/commands/autoresearch.md plugins/autoresearch/skills/autoresearch/autoresearch.md .muse/skills/autoresearch/SKILL.md antigravity-plugin/skills/autoresearch/SKILL.md dsh-plugin/skills/autoresearch/SKILL.md)
+  [[ "$before" == "$after" ]]
+) && pass "--devin leaves Claude, OpenCode, Codex, Muse, Antigravity, and DSH surfaces untouched" || fail "--devin leaves Claude, OpenCode, Codex, Muse, Antigravity, and DSH surfaces untouched"
+
+git -C "$SNAPSHOT" reset --hard -q
+(
+  cd "$SNAPSHOT" || exit 1
+  printf '\ncanonical sentinel\n' >> .claude/skills/autoresearch/scripts/orchestrate.sh
+  printf '\nclaude sentinel\n' >> claude-plugin/commands/autoresearch.md
+  printf '\nopencode sentinel\n' >> .opencode/commands/autoresearch.md
+  printf '\ncodex sentinel\n' >> plugins/autoresearch/skills/autoresearch/autoresearch.md
+  printf '\nmuse sentinel\n' >> .muse/skills/autoresearch/SKILL.md
+  printf '\nantigravity sentinel\n' >> antigravity-plugin/skills/autoresearch/SKILL.md
+  printf '\ndevin sentinel\n' >> devin-plugin/skills/autoresearch/SKILL.md
+  before=$(git hash-object .claude/skills/autoresearch/scripts/orchestrate.sh claude-plugin/commands/autoresearch.md .opencode/commands/autoresearch.md plugins/autoresearch/skills/autoresearch/autoresearch.md .muse/skills/autoresearch/SKILL.md antigravity-plugin/skills/autoresearch/SKILL.md devin-plugin/skills/autoresearch/SKILL.md)
+  bash scripts/transform.sh --dsh >/dev/null
+  after=$(git hash-object .claude/skills/autoresearch/scripts/orchestrate.sh claude-plugin/commands/autoresearch.md .opencode/commands/autoresearch.md plugins/autoresearch/skills/autoresearch/autoresearch.md .muse/skills/autoresearch/SKILL.md antigravity-plugin/skills/autoresearch/SKILL.md devin-plugin/skills/autoresearch/SKILL.md)
+  [[ "$before" == "$after" ]]
+) && pass "--dsh leaves Claude, OpenCode, Codex, Muse, Antigravity, and Devin surfaces untouched" || fail "--dsh leaves Claude, OpenCode, Codex, Muse, Antigravity, and Devin surfaces untouched"
+
 for skill in \
   .claude/skills/autoresearch \
   claude-plugin/skills/autoresearch \
   .opencode/skills/autoresearch \
   .agents/skills/autoresearch \
   plugins/autoresearch/skills/autoresearch \
-  .muse/skills/autoresearch; do
+  .muse/skills/autoresearch \
+  devin-plugin/skills/autoresearch \
+  dsh-plugin/skills/autoresearch; do
   for helper in orchestrate.sh score-regression.sh; do
     generated="$REPO_ROOT/$skill/scripts/$helper"
     [[ -x "$generated" ]] && cmp -s "$REPO_ROOT/scripts/$helper" "$generated" \

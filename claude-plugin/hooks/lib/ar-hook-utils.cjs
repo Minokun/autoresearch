@@ -4,8 +4,10 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
+const { execFileSync } = require('child_process');
 
 function isEnabled(hookName) {
+  if (process.env.AR_DISABLE_HOOKS === '1') return false;
   const envKey = 'AR_DISABLE_' + hookName.replace(/-/g, '_').toUpperCase();
   return !process.env[envKey];
 }
@@ -441,6 +443,205 @@ function askPermission(reason) {
   process.exit(0);
 }
 
+function denyPermission(reason) {
+  output({
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: reason
+    }
+  });
+  process.exit(0);
+}
+
+/** Resolve a path through symlinks, falling back to resolving existing parent segments. */
+function realpathSafe(p) {
+  const abs = path.resolve(p);
+  try {
+    return fs.realpathSync(abs);
+  } catch {
+    const parent = path.dirname(abs);
+    if (parent && parent !== abs) {
+      return path.join(realpathSafe(parent), path.basename(abs));
+    }
+    return abs;
+  }
+}
+
+function isClosedRsiDir(subdir) {
+  const manifestPath = path.join(subdir, 'rsi-manifest.json');
+  if (!fs.existsSync(manifestPath)) return false;
+  try {
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    if (manifest.status === 'closed' || Boolean(manifest.closed_at)) return true;
+  } catch {
+    // ignore malformed manifest
+  }
+  if (!fs.existsSync(path.join(subdir, '.ar-active'))) return true;
+  return false;
+}
+
+function scanCandidateDir(subdir, now, maxAge, isWorktree = false) {
+  let stat;
+  try {
+    stat = fs.statSync(subdir);
+  } catch {
+    return null;
+  }
+  if (!stat.isDirectory()) return null;
+  if (isClosedRsiDir(subdir)) return null;
+
+  let files;
+  try {
+    files = fs.readdirSync(subdir);
+  } catch {
+    return null;
+  }
+
+  let stateFile = null;
+  let tsvFile = null;
+  let dirLatest = 0;
+
+  for (const f of files) {
+    if (
+      f !== '.ar-active' &&
+      f !== 'orchestrator-state.json' &&
+      f !== 'swarm-state.json' &&
+      !f.endsWith('-results.tsv') &&
+      !f.endsWith('.tsv')
+    ) {
+      continue;
+    }
+    const fp = path.join(subdir, f);
+    let fstat;
+    try {
+      fstat = fs.statSync(fp);
+    } catch {
+      continue;
+    }
+    if (now - fstat.mtimeMs > maxAge) continue;
+    if (f === 'swarm-state.json') {
+      try {
+        const swarm = JSON.parse(fs.readFileSync(fp, 'utf8'));
+        if (!swarm || swarm.status !== 'active') continue;
+      } catch {
+        continue;
+      }
+    }
+    if (fstat.mtimeMs > dirLatest) dirLatest = fstat.mtimeMs;
+    if (f === 'orchestrator-state.json') stateFile = fp;
+    if (f.endsWith('.tsv')) tsvFile = fp;
+  }
+
+  if (dirLatest <= 0) return null;
+  return { dir: subdir, stateFile, tsvFile, mtime: dirLatest, isWorktree };
+}
+
+/** Detect whether cwd is inside a git repository or linked git worktree. */
+function resolveGitWorktreeContext(cwd) {
+  try {
+    const out = execFileSync(
+      'git',
+      ['rev-parse', '--show-toplevel', '--git-dir', '--git-common-dir'],
+      { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
+    );
+    const lines = String(out || '')
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length < 3) return null;
+
+    const worktreeRoot = realpathSafe(lines[0]);
+    const gitDirAbs = realpathSafe(path.resolve(cwd, lines[1]));
+    const commonDirAbs = realpathSafe(path.resolve(cwd, lines[2]));
+    const isLinkedWorktree = gitDirAbs !== commonDirAbs;
+    const originRepoRoot = isLinkedWorktree
+      ? realpathSafe(path.dirname(commonDirAbs))
+      : worktreeRoot;
+
+    return {
+      worktreeRoot,
+      gitDirAbs,
+      commonDirAbs,
+      originRepoRoot,
+      isLinkedWorktree
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Find the freshest active autoresearch run across local, worktree registry, and origin repo. */
+function findActiveRun(cwd, ttlMs) {
+  if (process.env.AR_ACTIVE === '1') {
+    return { dir: path.join(cwd, 'autoresearch'), stateFile: null, tsvFile: null };
+  }
+  const maxAge = typeof ttlMs === 'number'
+    ? ttlMs
+    : Number(process.env.AR_ACTIVE_TTL_MS || 2 * 60 * 60 * 1000);
+  const now = Date.now();
+
+  let best = null;
+  let bestMtime = 0;
+  const seenDirs = new Set();
+
+  const consider = (cand) => {
+    if (!cand) return;
+    const key = realpathSafe(cand.dir);
+    if (seenDirs.has(key)) return;
+    seenDirs.add(key);
+    if (cand.mtime > bestMtime) {
+      bestMtime = cand.mtime;
+      best = {
+        dir: cand.dir,
+        stateFile: cand.stateFile,
+        tsvFile: cand.tsvFile,
+        ...(cand.isWorktree ? { isWorktree: true } : {})
+      };
+    }
+  };
+
+  const scanArDir = (arDir, markAsWorktree) => {
+    try {
+      for (const name of fs.readdirSync(arDir)) {
+        consider(scanCandidateDir(path.join(arDir, name), now, maxAge, markAsWorktree));
+      }
+    } catch {
+      // arDir may not exist locally when running in a linked worktree
+    }
+
+    const regPath = path.join(arDir, '.worktree-runs.json');
+    try {
+      if (fs.existsSync(regPath)) {
+        const entries = JSON.parse(fs.readFileSync(regPath, 'utf8'));
+        if (Array.isArray(entries)) {
+          for (const entry of entries) {
+            if (entry && typeof entry.run_dir_abs === 'string') {
+              consider(scanCandidateDir(entry.run_dir_abs, now, maxAge, true));
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore unreadable worktree registry
+    }
+  };
+
+  const localArDir = path.join(cwd, 'autoresearch');
+  scanArDir(localArDir, false);
+
+  const wtCtx = resolveGitWorktreeContext(cwd);
+  if (wtCtx && wtCtx.isLinkedWorktree && wtCtx.originRepoRoot) {
+    const originArDir = path.join(wtCtx.originRepoRoot, 'autoresearch');
+    if (realpathSafe(originArDir) !== realpathSafe(localArDir)) {
+      scanArDir(originArDir, true);
+    }
+  }
+
+  return best;
+}
+
 function failOpen(hookName, category) {
   const remediation = 'Retry the action or inspect the hook installation.';
   log(hookName, { action: 'fail-open', category, remediation });
@@ -505,5 +706,9 @@ module.exports = {
   allow,
   inject,
   askPermission,
+  denyPermission,
+  realpathSafe,
+  resolveGitWorktreeContext,
+  findActiveRun,
   failOpen
 };

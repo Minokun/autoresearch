@@ -1,7 +1,7 @@
 ---
 name: autoresearch:debug
 description: "Hunt bugs with scientific method: hypothesize, test, falsify, repeat"
-argument-hint: "[Scope: <glob>] [Symptom: <text>] [Iterations: N] [--fix] [--evals]"
+argument-hint: "[Scope: <glob>] [Symptom: <text>] [Iterations: N] [--fix] [--evals] [--no-swarm] [--swarm]"
 disable-model-invocation: true
 ---
 
@@ -17,6 +17,8 @@ Extract from $ARGUMENTS:
 - `--severity` — filter: critical, high, medium, low
 - `--technique` — force specific technique
 - `--evals`, `--evals-interval N`, `--chain`
+- `--no-swarm` / `--serial` — opt out of Swarm Mode and run the sequential hypothesis loop below
+- `--swarm` — explicit backward-compatible alias for Mode C Race-to-Repro Swarm parallel technique sharding and dynamic `verify-poc`/`fix` handoff (`references/swarm-protocol.md`; already **ON by default** on Swarm-capable hosts)
 
 ## Setup (if required context missing)
 
@@ -48,6 +50,8 @@ If all provided → skip.
 4. Metric = cumulative confirmed findings count
 
 ## Iteration Loop
+
+> **Swarm Mode (Mode C Race-to-Repro Default-ON; opt-out `--no-swarm` / `--serial`):** By default on Swarm-capable hosts (Antigravity `swarm`, Claude Code Agent Teams, DSH `dsh-agent-team`), unless `--no-swarm`/`--serial` or `--dry-run` is passed (`--swarm` accepted as explicit alias; `--dry-run` prints planned topology without spawning), check the **Auto-Scale Guard** first: if the stack trace/error pinpoints a single file + single line with no competing hypotheses, print `[swarm] auto-serial: <reason>` and run the sequential Iteration Loop below. Otherwise follow **Mode C (Race-to-Repro)** in `references/swarm-protocol.md` (`swarm-ctl.mjs init --mode pipeline --critique-cap 1`): dispatch parallel technique-sharded investigators (`Trace`, `Differential`, `Pattern`, `Binary-search`) claiming shards via `propose --channel pipeline` (no forced 2-round `#debate`). **Race-to-Repro Early Halt:** the first investigator to confirm a Minimal Reproduction broadcasts `[FOUND_REPRO]` and closes the race via `node <skill_dir>/scripts/swarm-ctl.mjs close --state <run_dir>/swarm-state.json --reason found_repro` to halt sibling scouts immediately, then hands off to root-cause writeup or an isolated `fix` worktree worker when `--fix` is set. If `--no-swarm`/`--serial` is passed or the host lacks native swarm/team tools, fall back silently to the sequential Iteration Loop below.
 
 ### Phase 1: Review Context
 - Read results TSV (past findings)

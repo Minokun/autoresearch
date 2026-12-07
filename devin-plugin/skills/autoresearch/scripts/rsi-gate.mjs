@@ -1,0 +1,3794 @@
+#!/usr/bin/env node
+
+// Deterministic RSI (Recursive Self-Improvement) control-plane CLI for autoresearch.
+// Enforces scope whitelist, SHA256 verifier immutability, Verify -> Confirm -> Guard
+// gating, Diagnostics JSON extraction, Self-Improvement Memory (SIM/CRSI),
+// atomic git commit/rollback, and promotion brief.
+//
+// Usage:
+//   rsi-gate.mjs init --run-dir <dir> --goal <text> --scope <glob> --metric <name> --verify <cmd> [options]
+//   rsi-gate.mjs check-scope --manifest <path>
+//   rsi-gate.mjs rollback --manifest <path>
+//   rsi-gate.mjs evaluate --manifest <path> [--baseline | --iteration <N>] [--from-sha <sha>] [--description <text>] [SIM options]
+//   rsi-gate.mjs fork-prep --manifest <path> [--forks <K>] [--budget <N>] [--shared-resource] [--record-round]
+//   rsi-gate.mjs worktree-prep --manifest <path> --name <worker_slug> [--base-sha <sha>]
+//   rsi-gate.mjs worktree-clean --manifest <path> [--name <worker_slug> | --all]
+//   rsi-gate.mjs sim <show|merge|consolidate|publish> --manifest <path> [options]
+//   rsi-gate.mjs critic-packet --manifest <path> [--max-diff-chars 40000] [--max-verifier-chars 8000] [--max-sim-chars 12000]
+//   rsi-gate.mjs brief --manifest <path> [--critic <path>] [--out <path>]
+//   rsi-gate.mjs finalize --manifest <path> [--holdout-cmd <cmd>] [--skip-holdout] [--skip-baseline-holdout] [--publish-sim] [--sync-to <dir>] [--force]
+
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+
+function die(msg, code = 2) {
+  console.error(`rsi-gate error: ${msg}`);
+  process.exit(code);
+}
+
+function realpathSafe(p) {
+  const abs = path.resolve(p);
+  try {
+    return fs.realpathSync(abs);
+  } catch {
+    const parent = path.dirname(abs);
+    if (parent && parent !== abs) {
+      return path.join(realpathSafe(parent), path.basename(abs));
+    }
+    return abs;
+  }
+}
+
+function toPosix(p) {
+  return String(p || '')
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '')
+    .replace(/\/+$/, '');
+}
+
+function isTransientCachePath(relPath) {
+  const norm = toPosix(relPath);
+  if (!norm) return false;
+  if (/(^|\/)(__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache)(\/|$)/.test(norm)) return true;
+  if (/(\.pyc|\.pyo)$/.test(norm)) return true;
+  if (/(^|\/)\.DS_Store$/.test(norm)) return true;
+  return false;
+}
+
+function isIgnoredMetaPath(relPath, runDirRel) {
+  const norm = toPosix(relPath);
+  if (!norm) return false;
+  if (runDirRel && (norm === runDirRel || norm.startsWith(runDirRel + '/'))) return true;
+  if (norm === 'autoresearch/LEARNINGS.md') return true;
+  if (norm === 'autoresearch/sim' || norm.startsWith('autoresearch/sim/')) return true;
+  if (norm === '.autoresearch-worktrees' || norm.startsWith('.autoresearch-worktrees/')) return true;
+  if (isTransientCachePath(norm)) return true;
+  return false;
+}
+
+function globToRegExp(glob) {
+  const norm = toPosix(glob);
+  if (!norm) return /^$/;
+  let re = '^';
+  let i = 0;
+  while (i < norm.length) {
+    const ch = norm[i];
+    if (ch === '*') {
+      if (norm[i + 1] === '*') {
+        if (norm[i + 2] === '/') {
+          re += '(?:.+/)?';
+          i += 3;
+          continue;
+        }
+        re += '.*';
+        i += 2;
+        continue;
+      }
+      re += '[^/]*';
+      i += 1;
+      continue;
+    }
+    if (ch === '?') {
+      re += '[^/]';
+      i += 1;
+      continue;
+    }
+    if ('\\.^$+{}()|[]'.includes(ch)) {
+      re += '\\' + ch;
+    } else {
+      re += ch;
+    }
+    i += 1;
+  }
+  re += '$';
+  return new RegExp(re);
+}
+
+function matchesAnyGlob(relPath, globs) {
+  const norm = toPosix(relPath);
+  for (const g of globs || []) {
+    const clean = toPosix(g);
+    if (!clean) continue;
+    if (norm === clean) return true;
+    if (clean.endsWith('/**')) {
+      const prefix = clean.slice(0, -3);
+      if (norm === prefix || norm.startsWith(prefix + '/')) return true;
+    }
+    if (globToRegExp(clean).test(norm)) return true;
+  }
+  return false;
+}
+
+function matchesHoldout(relPath, patterns) {
+  const norm = toPosix(relPath);
+  const lower = norm.toLowerCase();
+  for (const raw of patterns || []) {
+    const p = toPosix(raw);
+    if (!p) continue;
+    if (p.includes('*') || p.includes('?')) {
+      if (globToRegExp(p).test(norm)) return true;
+    } else if (norm === p || lower.includes(p.toLowerCase())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function sha256File(absPath) {
+  try {
+    if (!fs.existsSync(absPath)) return null;
+    const st = fs.statSync(absPath);
+    if (!st.isFile()) return null;
+    const data = fs.readFileSync(absPath);
+    return crypto.createHash('sha256').update(data).digest('hex');
+  } catch {
+    return null;
+  }
+}
+
+function runGit(args, cwd) {
+  return spawnSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    maxBuffer: 10 * 1024 * 1024,
+  });
+}
+
+function gitStatusPorcelain(repoRoot) {
+  const res = spawnSync('git', ['status', '--porcelain=v1', '-z', '-uall'], {
+    cwd: repoRoot,
+    encoding: 'buffer',
+    maxBuffer: 20 * 1024 * 1024,
+  });
+  if (res.status !== 0) {
+    const err = res.stderr ? res.stderr.toString('utf8') : 'git status failed';
+    throw new Error(err.trim());
+  }
+  const buf = res.stdout || Buffer.alloc(0);
+  const tokens = [];
+  let start = 0;
+  for (let i = 0; i < buf.length; i++) {
+    if (buf[i] === 0) {
+      tokens.push(buf.subarray(start, i).toString('utf8'));
+      start = i + 1;
+    }
+  }
+  const trackedChanged = [];
+  const untracked = [];
+  const allSet = new Set();
+
+  for (let i = 0; i < tokens.length; i++) {
+    const rec = tokens[i];
+    if (!rec || rec.length < 4) continue;
+    const xy = rec.slice(0, 2);
+    const p1 = toPosix(rec.slice(3));
+    if (xy === '??') {
+      untracked.push(p1);
+      allSet.add(p1);
+    } else {
+      trackedChanged.push(p1);
+      allSet.add(p1);
+      if ((xy[0] === 'R' || xy[0] === 'C') && i + 1 < tokens.length) {
+        const p2 = toPosix(tokens[++i]);
+        if (p2) {
+          trackedChanged.push(p2);
+          allSet.add(p2);
+        }
+      }
+    }
+  }
+  return {
+    trackedChanged: Array.from(new Set(trackedChanged)),
+    untracked: Array.from(new Set(untracked)),
+    all: Array.from(allSet),
+  };
+}
+
+function tryExtractBalancedJson(text) {
+  const candidates = [];
+  // Scan backwards for '}' and match balanced '{'
+  for (let end = text.length - 1; end >= 0; end--) {
+    if (text[end] !== '}') continue;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    // Forward scan is safer for string escaping; instead scan all '{' positions before end
+    for (let start = 0; start < end; start++) {
+      if (text[start] !== '{') continue;
+      depth = 0;
+      inString = false;
+      escaped = false;
+      let matchedAt = -1;
+      for (let k = start; k <= end; k++) {
+        const ch = text[k];
+        if (inString) {
+          if (escaped) {
+            escaped = false;
+          } else if (ch === '\\') {
+            escaped = true;
+          } else if (ch === '"') {
+            inString = false;
+          }
+          continue;
+        }
+        if (ch === '"') {
+          inString = true;
+        } else if (ch === '{') {
+          depth++;
+        } else if (ch === '}') {
+          depth--;
+          if (depth === 0) {
+            matchedAt = k;
+            break;
+          }
+        }
+      }
+      if (matchedAt === end) {
+        const slice = text.slice(start, end + 1);
+        try {
+          const obj = JSON.parse(slice);
+          if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+            candidates.push(obj);
+          }
+        } catch {
+          // ignore non-JSON braces
+        }
+        break;
+      }
+    }
+    if (candidates.length > 0) break;
+  }
+  return candidates.length > 0 ? candidates[0] : null;
+}
+
+function parseEvalOutput(stdout) {
+  const text = String(stdout || '').trim();
+  if (!text) return { ok: false, error: 'empty-output' };
+
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i];
+    if (line.startsWith('{') && line.endsWith('}')) {
+      try {
+        const obj = JSON.parse(line);
+        if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+          const rawMetric = obj.metric ?? obj.score;
+          if (typeof rawMetric === 'number' && Number.isFinite(rawMetric)) {
+            return normalizeJsonEval(obj, rawMetric);
+          }
+          if (typeof rawMetric === 'string' && rawMetric.trim() !== '' && Number.isFinite(Number(rawMetric))) {
+            return normalizeJsonEval(obj, Number(rawMetric));
+          }
+          if (obj.verdict !== undefined || obj.passed !== undefined || obj.guard_passed !== undefined) {
+            return normalizeJsonEval(obj, null);
+          }
+        }
+      } catch {
+        // continue
+      }
+    }
+  }
+
+  const balanced = tryExtractBalancedJson(text);
+  if (balanced) {
+    const rawMetric = balanced.metric ?? balanced.score;
+    if (typeof rawMetric === 'number' && Number.isFinite(rawMetric)) {
+      return normalizeJsonEval(balanced, rawMetric);
+    }
+    if (typeof rawMetric === 'string' && rawMetric.trim() !== '' && Number.isFinite(Number(rawMetric))) {
+      return normalizeJsonEval(balanced, Number(rawMetric));
+    }
+    if (balanced.verdict !== undefined || balanced.passed !== undefined || balanced.guard_passed !== undefined) {
+      return normalizeJsonEval(balanced, null);
+    }
+  }
+
+  const matches = text.match(/[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?/g);
+  if (matches && matches.length > 0) {
+    for (let i = matches.length - 1; i >= 0; i--) {
+      const val = Number(matches[i]);
+      if (Number.isFinite(val)) {
+        return {
+          ok: true,
+          metric: val,
+          guard_passed: null,
+          guard_metrics: {},
+          diagnostics: null,
+          verdict: null,
+          passed: null,
+          raw_json: null,
+        };
+      }
+    }
+  }
+
+  return { ok: false, error: 'no-numeric-metric' };
+}
+
+function normalizeJsonEval(obj, metricVal) {
+  return {
+    ok: metricVal !== null || obj.verdict !== undefined || obj.passed !== undefined || obj.guard_passed !== undefined,
+    metric: metricVal,
+    guard_passed: typeof obj.guard_passed === 'boolean' ? obj.guard_passed : null,
+    guard_metrics: obj.guard_metrics && typeof obj.guard_metrics === 'object' && !Array.isArray(obj.guard_metrics)
+      ? obj.guard_metrics
+      : {},
+    diagnostics: obj.diagnostics && typeof obj.diagnostics === 'object' && !Array.isArray(obj.diagnostics)
+      ? obj.diagnostics
+      : null,
+    verdict: typeof obj.verdict === 'string' ? obj.verdict : null,
+    passed: typeof obj.passed === 'boolean' ? obj.passed : null,
+    raw_json: obj,
+  };
+}
+
+function evaluateGuardRules(rules, metricsMap) {
+  const details = [];
+  let allPassed = true;
+  for (const rawRule of rules || []) {
+    const rule = String(rawRule || '').trim();
+    if (!rule) continue;
+    const m = rule.match(/^([A-Za-z0-9_.:-]+)\s*(<=|>=|==|!=|<|>)\s*([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)$/);
+    if (!m) {
+      allPassed = false;
+      details.push({ rule, key: null, actual: null, expected: rule, passed: false, error: 'invalid-rule-syntax' });
+      continue;
+    }
+    const [, key, op, numStr] = m;
+    const expected = Number(numStr);
+    const actualRaw = metricsMap ? metricsMap[key] : undefined;
+    const actual = typeof actualRaw === 'number' && Number.isFinite(actualRaw)
+      ? actualRaw
+      : (typeof actualRaw === 'string' && actualRaw.trim() !== '' && Number.isFinite(Number(actualRaw))
+        ? Number(actualRaw)
+        : null);
+
+    let passed = false;
+    if (actual !== null) {
+      if (op === '<=') passed = actual <= expected;
+      else if (op === '>=') passed = actual >= expected;
+      else if (op === '<') passed = actual < expected;
+      else if (op === '>') passed = actual > expected;
+      else if (op === '==') passed = actual === expected;
+      else if (op === '!=') passed = actual !== expected;
+    }
+    if (!passed) allPassed = false;
+    details.push({ rule, key, op, actual, expected, passed });
+  }
+  const summary = details.length === 0
+    ? '-'
+    : details.map((d) => `${d.key ?? d.rule}=${d.actual ?? 'missing'}(${d.passed ? 'ok' : 'FAIL'})`).join('; ');
+  return { passed: allPassed, details, summary };
+}
+
+function extractExistingFilesFromCmd(cmd, repoRoot) {
+  if (!cmd || typeof cmd !== 'string') return [];
+  const tokens = [];
+  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
+  let match;
+  while ((match = re.exec(cmd)) !== null) {
+    const tok = match[1] ?? match[2] ?? match[3];
+    if (tok) tokens.push(tok);
+  }
+  const found = [];
+  for (const tok of tokens) {
+    if (tok.startsWith('-') || tok.includes('://')) continue;
+    const candidate = path.isAbsolute(tok) ? tok : path.resolve(repoRoot, tok);
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        const rel = toPosix(path.relative(repoRoot, candidate));
+        if (rel && !rel.startsWith('..')) {
+          found.push(rel);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return Array.from(new Set(found));
+}
+
+const DEFAULT_BOOLEAN_FLAGS = new Set([
+  'baseline',
+  'no-commit',
+  'no-rollback',
+  'allow-dirty',
+  'no-sim',
+  'no-fork',
+  'force',
+  'skip-holdout',
+  'skip-baseline-holdout',
+  'publish-sim',
+  'record-round',
+  'shared-resource',
+  'all',
+  'help',
+]);
+
+const SUBCOMMAND_HELP = {
+  init: [
+    'Usage: rsi-gate.mjs init --run-dir <dir> --goal <text> --scope <glob> --metric <name> --verify <cmd> [options]',
+    '',
+    'Required:',
+    '  --run-dir <dir>              Run artifact directory inside repo (e.g. autoresearch/rsi-261202-1100)',
+    '  --goal <text>                Optimization goal description',
+    '  --scope <glob>               Editable file globs (comma-separated or repeatable)',
+    '  --metric <name>              Primary metric name',
+    '  --verify <cmd>               Fast search-fold evaluator command',
+    '',
+    'Optional:',
+    '  --module <slug>              Module identifier for SIM (default: derived from scope)',
+    '  --tier <L1_AUTO|L2_GATED>    Autonomy tier (default: L2_GATED)',
+    '  --direction <dir>            higher_is_better (default) | lower_is_better',
+    '  --min-delta <num>            Minimum Verify gain required (default: 0)',
+    '  --confirm <cmd>              Confirmation evaluator command (supports {seed})',
+    '  --confirm-seeds <list>       Comma-separated seeds for multi-seed 1.5σ check',
+    '  --confirm-min-delta <num>    Minimum Confirm gain required (default: 0)',
+    '  --guard <cmd>                Guard test/contract command',
+    '  --guard-metric <rules>       Guard-Metric bounds joined by ";" or repeatable',
+    '  --protect <paths>            Extra evaluator/fixture paths to SHA256-lock',
+    '  --holdout <patterns>         Holdout path/glob patterns forbidden from reads/writes',
+    '  --holdout-cmd <cmd>          One-shot sealed holdout command executed only by finalize',
+    '  --dataset <label>            Dataset/split label for SIM provenance (default: default)',
+    '  --policy <label>             Active model/policy label for SIM provenance',
+    '  --carry-sim <auto|none|path> Carry prior SIM memory (default: auto)',
+    '  --timeout <sec>              Per-command timeout in seconds (default: 300)',
+    '  --iterations <N>             Bounded iteration budget (default: 20)',
+    '  --no-fork                    Disable automatic fork-and-flush triggers',
+    '  --fork-after <N>             Trigger fork-and-flush after N consecutive non-keep iterations (default: 5)',
+    '  --early-stop-after <N>       Signal early_stop after N consecutive non-keep when no forks left (default: 8)',
+    '  --post-fork-stop-after <N>   Signal early_stop after N consecutive non-keep post-fork (default: 3)',
+    '  --allow-dirty                Allow starting on dirty tracked files (locks pre-existing edits)',
+  ],
+  'check-scope': [
+    'Usage: rsi-gate.mjs check-scope --manifest <path>',
+  ],
+  rollback: [
+    'Usage: rsi-gate.mjs rollback --manifest <path>',
+  ],
+  evaluate: [
+    'Usage: rsi-gate.mjs evaluate --manifest <path> (--baseline | --iteration <N>) [options]',
+    '',
+    'Required:',
+    '  --manifest <path>            Path to rsi-manifest.json',
+    '  --baseline                   Evaluate initial baseline (iteration 0)',
+    '  --iteration <N>              Iteration number (>= 1)',
+    '',
+    'Optional:',
+    '  --from-sha <sha>             Squash-merge candidate commit onto incumbent before gating',
+    '  --description <text>         Hypothesis + knob description (NOT --hypothesis / --notes)',
+    '  --problem-id <P_k|new>       Existing SIM problem ID (or "new")',
+    '  --problem-name <text>        Concise root-cause hypothesis when opening a problem',
+    '  --action <kind>              add (default) | revise | replace | remove',
+    '  --predict-buckets <list>     Comma-separated/repeatable predicted error buckets',
+    '  --predict-cases <list>       Comma-separated/repeatable predicted failing case IDs',
+    '  --no-commit                  Skip git commit on keep',
+    '  --no-rollback                Skip automatic rollback on discard/fail',
+    '  --no-sim                     Skip recording attempt into sim-memory.json',
+  ],
+  'fork-prep': [
+    'Usage: rsi-gate.mjs fork-prep --manifest <path> [options]',
+    '',
+    'Builds ready-to-run arguments for workflows/fork-and-flush.py (including symlink_paths).',
+    '',
+    'Options:',
+    '  --manifest <path>            Path to rsi-manifest.json (required)',
+    '  --forks <K>                  Number of fork branches (default: 4, or 2 with --shared-resource)',
+    '  --budget <N>                 Iterations per branch (default: 2)',
+    '  --shared-resource            Run branches sequentially and default forks to 2',
+    '  --record-round               Increment fork_rounds_completed and reset stale_since_last_fork',
+  ],
+  'worktree-prep': [
+    'Usage: rsi-gate.mjs worktree-prep --manifest <path> --name <worker_slug> [--base-sha <sha>]',
+    '',
+    'Creates a detached linked git worktree under .autoresearch-worktrees/<run_slug>/<worker_slug>',
+    'and symlinks read-only gitignored paths without staging them.',
+    '',
+    'Options:',
+    '  --manifest <path>            Path to rsi-manifest.json (required)',
+    '  --name <worker_slug>         Worker slug matching ^[a-z0-9][a-z0-9_-]{0,31}$ (required)',
+    '  --base-sha <sha>             Base commit SHA (default: incumbent.sha or baseline_sha)',
+  ],
+  'worktree-clean': [
+    'Usage: rsi-gate.mjs worktree-clean --manifest <path> (--name <worker_slug> | --all)',
+    '',
+    'Removes swarm worker worktrees and prunes git worktree metadata.',
+    '',
+    'Options:',
+    '  --manifest <path>            Path to rsi-manifest.json (required)',
+    '  --name <worker_slug>         Remove a single named worker worktree',
+    '  --all                        Remove all recorded swarm worker worktrees',
+  ],
+  sim: [
+    'Usage: rsi-gate.mjs sim <show|merge|consolidate|publish> --manifest <path> [options]',
+    '',
+    'Subcommands:',
+    '  show         --manifest <path> [--format md|json] [--max-attempts 6]',
+    '  merge        --manifest <path> --from <P_a> --into <P_b>',
+    '  consolidate  --manifest <path> [--max-attempts-per-problem 6]',
+    '  publish      --manifest <path> [--out <path>] [--force]',
+  ],
+  'critic-packet': [
+    'Usage: rsi-gate.mjs critic-packet --manifest <path> [--max-diff-chars 40000] [--max-verifier-chars 8000] [--max-sim-chars 12000]',
+  ],
+  brief: [
+    'Usage: rsi-gate.mjs brief --manifest <path> [--critic <path>] [--out <path>]',
+  ],
+  finalize: [
+    'Usage: rsi-gate.mjs finalize --manifest <path> [options]',
+    '',
+    'Closes the RSI run, removes .ar-active, optionally executes paired baseline-vs-incumbent',
+    'one-shot --holdout-cmd (blocked on Critic REJECT_CHEAT unless --force), regenerates',
+    'promotion-brief.md, optionally publishes SIM (--publish-sim), and syncs worktree artifacts.',
+    '',
+    'Options:',
+    '  --manifest <path>            Path to rsi-manifest.json (required)',
+    '  --holdout-cmd <cmd>          Override/supply sealed holdout command to run once',
+    '  --skip-holdout               Close run without running manifest.holdout_cmd',
+    '  --skip-baseline-holdout      Run holdout on incumbent only without baseline comparison',
+    '  --publish-sim                Publish SIM to autoresearch/sim/<module>.json if Critic & holdout pass',
+    '  --sync-to <dir>              Target repo root to copy run ledger artifacts into',
+    '  --force                      Override verifier-tampered, REJECT_CHEAT holdout block, or holdout-fail publish block',
+  ],
+};
+
+function printHelp(subcmd) {
+  const key = subcmd ? String(subcmd).trim() : '';
+  if (key && SUBCOMMAND_HELP[key]) {
+    console.log(SUBCOMMAND_HELP[key].join('\n'));
+    return;
+  }
+  console.log([
+    'Usage: rsi-gate.mjs <subcommand> [options]',
+    '',
+    'Subcommands:',
+    '  init            Initialize rsi-manifest.json, initial-untracked.json, sim-memory.json, .ar-active',
+    '  check-scope     Verify scope whitelist and protected_hashes integrity',
+    '  rollback        Revert modified tracked files & newly created untracked files',
+    '  evaluate        Run Verify -> Confirm -> Guard gates, SIM attribution, and atomic commit/rollback',
+    '  fork-prep       Generate workflows/fork-and-flush.py payload and record fork rounds',
+    '  worktree-prep   Create detached linked worktree for a swarm worker',
+    '  worktree-clean  Remove swarm worker worktrees and prune git worktree metadata',
+    '  sim             Manage Self-Improvement Memory: show | merge | consolidate | publish',
+    '  critic-packet   Generate deterministic audit bundle for Independent Critic',
+    '  brief           Generate 1-page promotion-brief.md',
+    '  finalize        Execute optional paired holdout, close run, remove .ar-active, sync worktree ledger',
+    '',
+    "Run 'rsi-gate.mjs <subcommand> --help' for exact flags.",
+  ].join('\n'));
+}
+
+function parseCliFlags(argv, options = {}) {
+  const cfg = Array.isArray(options) ? { repeatableKeys: options } : (options || {});
+  const rep = new Set(cfg.repeatableKeys || []);
+  const allowedKeys = cfg.allowedKeys ? new Set(cfg.allowedKeys) : null;
+  const booleanKeys = cfg.booleanKeys ? new Set(cfg.booleanKeys) : DEFAULT_BOOLEAN_FLAGS;
+  const subcommand = cfg.subcommand || 'rsi-gate';
+  const flags = {};
+  for (const k of rep) flags[k] = [];
+
+  for (let i = 0; i < argv.length; i++) {
+    const tok = argv[i];
+    if (tok === '-h' || tok === '--help') {
+      flags.help = true;
+      continue;
+    }
+    if (!tok.startsWith('--')) {
+      die(`Unexpected positional argument: ${tok}`, 64);
+    }
+    const eq = tok.indexOf('=');
+    let key;
+    let val;
+    if (eq !== -1) {
+      key = tok.slice(2, eq);
+      val = tok.slice(eq + 1);
+    } else {
+      key = tok.slice(2);
+      if (booleanKeys.has(key)) {
+        val = true;
+      } else {
+        if (i + 1 >= argv.length) die(`Missing value for --${key}`, 64);
+        val = argv[++i];
+      }
+    }
+    if (allowedKeys && !allowedKeys.has(key)) {
+      const hint = (key === 'hypothesis' || key === 'notes')
+        ? ' (did you mean --description?)'
+        : '';
+      const allowedList = Array.from(allowedKeys).sort().map((k) => `--${k}`).join(', ');
+      die(`Unknown flag --${key} for '${subcommand}'${hint}. Allowed flags: ${allowedList}`, 64);
+    }
+    if (rep.has(key)) {
+      flags[key].push(val);
+    } else {
+      flags[key] = val;
+    }
+  }
+  return flags;
+}
+
+function splitListValues(arr, sep = ',') {
+  const out = [];
+  for (const item of arr || []) {
+    for (const part of String(item).split(sep)) {
+      const clean = part.trim();
+      if (clean) out.push(clean);
+    }
+  }
+  return Array.from(new Set(out));
+}
+
+function sanitizeTsvCell(v) {
+  return String(v ?? '').replace(/[\t\r\n]+/g, ' ').trim();
+}
+
+function appendTsvRow(tsvPath, cols) {
+  const line = cols.map(sanitizeTsvCell).join('\t') + '\n';
+  fs.appendFileSync(tsvPath, line, 'utf8');
+}
+
+function runShellCmd(cmd, cwd, timeoutSec) {
+  const timeoutMs = Math.max(1, Number(timeoutSec || 300)) * 1000;
+  const t0 = Date.now();
+  const res = spawnSync('bash', ['-lc', cmd], {
+    cwd,
+    encoding: 'utf8',
+    timeout: timeoutMs,
+    maxBuffer: 20 * 1024 * 1024,
+    env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
+  });
+  const elapsedMs = Date.now() - t0;
+  const timedOut = Boolean(res.error && res.error.code === 'ETIMEDOUT');
+  return {
+    status: res.status,
+    signal: res.signal,
+    timedOut,
+    error: res.error ? res.error.message : null,
+    stdout: res.stdout || '',
+    stderr: res.stderr || '',
+    elapsedMs,
+  };
+}
+
+function loadManifest(manifestPath) {
+  const abs = path.resolve(manifestPath);
+  if (!fs.existsSync(abs)) die(`Manifest not found: ${abs}`);
+  try {
+    const manifest = JSON.parse(fs.readFileSync(abs, 'utf8'));
+    return { manifestPath: abs, manifest };
+  } catch (err) {
+    die(`Failed to parse manifest JSON: ${err.message}`);
+  }
+}
+
+function saveManifest(manifestPath, manifest) {
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+}
+
+const VALID_SIM_ACTIONS = new Set(['add', 'revise', 'replace', 'remove']);
+const SIM_RECORD_STATUSES = new Set(['keep', 'discard', 'discard-noise', 'guard-fail']);
+
+function sanitizeModuleSlug(name) {
+  const raw = String(name || 'module').toLowerCase().trim();
+  const slug = raw.replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+  return slug || 'module';
+}
+
+function defaultSimPathForModule(repoRoot, moduleName) {
+  return path.resolve(repoRoot, 'autoresearch/sim', `${sanitizeModuleSlug(moduleName)}.json`);
+}
+
+function createEmptySim(moduleName, scope = []) {
+  return {
+    version: '1.0.0',
+    module: moduleName,
+    scope: Array.isArray(scope) ? [...scope] : [],
+    next_id: 1,
+    carried_from: null,
+    aliases: {},
+    problems: [],
+  };
+}
+
+function simPathForManifest(manifest) {
+  const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
+  return path.join(runDirAbs, manifest.sim_file || 'sim-memory.json');
+}
+
+function loadSim(simPath, moduleName = 'module') {
+  if (!fs.existsSync(simPath)) return createEmptySim(moduleName);
+  try {
+    const raw = JSON.parse(fs.readFileSync(simPath, 'utf8'));
+    if (!raw || typeof raw !== 'object') return createEmptySim(moduleName);
+    return {
+      version: raw.version || '1.0.0',
+      module: raw.module || moduleName,
+      ...(Array.isArray(raw.scope) ? { scope: raw.scope } : {}),
+      next_id: Number.isInteger(raw.next_id) && raw.next_id >= 1 ? raw.next_id : 1,
+      carried_from: raw.carried_from || null,
+      aliases: raw.aliases && typeof raw.aliases === 'object' && !Array.isArray(raw.aliases) ? raw.aliases : {},
+      problems: Array.isArray(raw.problems) ? raw.problems : [],
+      ...(raw.last_run_dir ? { last_run_dir: raw.last_run_dir } : {}),
+    };
+  } catch (err) {
+    die(`Failed to parse SIM JSON (${simPath}): ${err.message}`);
+  }
+}
+
+function findAutoCarrySim(repoRoot, originRepoRoot, moduleName, scopeGlobs) {
+  const exactRepo = defaultSimPathForModule(repoRoot, moduleName);
+  if (fs.existsSync(exactRepo)) {
+    return { path: exactRepo, match_mode: 'exact_module' };
+  }
+  if (originRepoRoot) {
+    const exactOrigin = defaultSimPathForModule(originRepoRoot, moduleName);
+    if (fs.existsSync(exactOrigin)) {
+      return { path: exactOrigin, match_mode: 'exact_module' };
+    }
+  }
+
+  const normalizedCurScope = (scopeGlobs || []).map(toPosix).filter(Boolean);
+  if (normalizedCurScope.length === 0) return null;
+
+  const simDirs = [path.resolve(repoRoot, 'autoresearch/sim')];
+  if (originRepoRoot && realpathSafe(originRepoRoot) !== realpathSafe(repoRoot)) {
+    simDirs.push(path.resolve(originRepoRoot, 'autoresearch/sim'));
+  }
+
+  const seenPaths = new Set();
+  let best = null;
+
+  for (const dir of simDirs) {
+    if (!fs.existsSync(dir)) continue;
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+      const abs = realpathSafe(path.join(dir, entry.name));
+      if (seenPaths.has(abs)) continue;
+      seenPaths.add(abs);
+      try {
+        const raw = JSON.parse(fs.readFileSync(abs, 'utf8'));
+        const probs = Array.isArray(raw?.problems) ? raw.problems : [];
+        if (probs.length === 0) continue;
+
+        const priorScope = Array.isArray(raw.scope) ? raw.scope.map(toPosix).filter(Boolean) : [];
+        const priorFiles = [];
+        for (const p of probs) {
+          for (const a of (p.attempts || [])) {
+            for (const f of (a.files || [])) {
+              const nf = toPosix(f);
+              if (nf) priorFiles.push(nf);
+            }
+          }
+        }
+        const priorCandidates = Array.from(new Set([...priorScope, ...priorFiles]));
+        if (priorCandidates.length === 0) continue;
+
+        const hasOverlap = priorCandidates.some((cand) =>
+          normalizedCurScope.includes(cand) || matchesAnyGlob(cand, normalizedCurScope)
+        ) || (priorScope.length > 0 && normalizedCurScope.some((cur) => matchesAnyGlob(cur, priorScope)));
+
+        if (!hasOverlap) continue;
+        const mtimeMs = fs.statSync(abs).mtimeMs || 0;
+        if (!best || mtimeMs > best.mtimeMs) {
+          best = { path: abs, match_mode: 'scope_overlap', mtimeMs };
+        }
+      } catch {
+        // ignore unreadable or malformed sim file
+      }
+    }
+  }
+
+  return best ? { path: best.path, match_mode: best.match_mode } : null;
+}
+
+function readCriticReport(manifest) {
+  try {
+    const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
+    const criticPath = path.join(runDirAbs, 'critic-report.json');
+    if (!fs.existsSync(criticPath)) return null;
+    return JSON.parse(fs.readFileSync(criticPath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function ensureLoopControl(manifest) {
+  const existing = manifest.loop_control && typeof manifest.loop_control === 'object'
+    ? manifest.loop_control
+    : {};
+  const forkEnabled = existing.fork_enabled !== undefined ? Boolean(existing.fork_enabled) : true;
+  const forkAfter = Number.isFinite(Number(existing.fork_after))
+    ? Math.max(0, Number(existing.fork_after))
+    : (forkEnabled ? 5 : 0);
+  const earlyStopAfter = Number.isFinite(Number(existing.early_stop_after))
+    ? Math.max(0, Number(existing.early_stop_after))
+    : 8;
+  const postForkStopAfter = Number.isFinite(Number(existing.post_fork_stop_after))
+    ? Math.max(0, Number(existing.post_fork_stop_after))
+    : 3;
+  const maxForkRounds = Number.isFinite(Number(existing.max_fork_rounds))
+    ? Math.max(0, Number(existing.max_fork_rounds))
+    : 2;
+
+  manifest.loop_control = {
+    fork_enabled: forkEnabled,
+    fork_after: forkAfter,
+    early_stop_after: earlyStopAfter,
+    post_fork_stop_after: postForkStopAfter,
+    max_fork_rounds: maxForkRounds,
+    consecutive_non_keep: Math.max(0, Number(existing.consecutive_non_keep ?? 0)),
+    stale_since_last_fork: Math.max(0, Number(existing.stale_since_last_fork ?? 0)),
+    fork_rounds_completed: Math.max(0, Number(existing.fork_rounds_completed ?? 0)),
+    last_fork_iteration: existing.last_fork_iteration ?? null,
+    recommended_action: existing.recommended_action || 'continue',
+  };
+  return manifest.loop_control;
+}
+
+function computeRecommendedLoopAction(lc) {
+  if (lc.fork_rounds_completed > 0 && lc.post_fork_stop_after > 0 && lc.stale_since_last_fork >= lc.post_fork_stop_after) {
+    return 'early_stop';
+  }
+  if (lc.early_stop_after > 0 && lc.consecutive_non_keep >= lc.early_stop_after && (!lc.fork_enabled || lc.fork_rounds_completed >= lc.max_fork_rounds)) {
+    return 'early_stop';
+  }
+  if (
+    lc.fork_enabled &&
+    lc.fork_after > 0 &&
+    lc.fork_rounds_completed < lc.max_fork_rounds &&
+    lc.consecutive_non_keep >= lc.fork_after &&
+    (lc.last_fork_iteration === null || lc.stale_since_last_fork >= lc.fork_after)
+  ) {
+    return 'trigger_fork';
+  }
+  return 'continue';
+}
+
+function updateLoopControl(manifest, status) {
+  const lc = ensureLoopControl(manifest);
+  if (status === 'keep') {
+    lc.consecutive_non_keep = 0;
+    lc.stale_since_last_fork = 0;
+    lc.recommended_action = 'continue';
+    return lc;
+  }
+  if (['discard', 'discard-noise', 'guard-fail', 'no-op'].includes(status)) {
+    lc.consecutive_non_keep += 1;
+    if (lc.fork_rounds_completed > 0) {
+      lc.stale_since_last_fork += 1;
+    }
+    lc.recommended_action = computeRecommendedLoopAction(lc);
+  }
+  return lc;
+}
+
+function collectForkSymlinkPaths(manifest) {
+  const repoRoot = manifest.repo_root;
+  const candidates = new Set();
+  const cmdRefs = [
+    ...extractExistingFilesFromCmd(manifest.verify_cmd, repoRoot),
+    ...extractExistingFilesFromCmd(manifest.confirm_cmd, repoRoot),
+    ...extractExistingFilesFromCmd(manifest.guard_cmd, repoRoot),
+  ];
+  for (const rel of [...cmdRefs, ...Object.keys(manifest.protected_hashes || {})]) {
+    const ls = runGit(['ls-files', '--error-unmatch', '--', rel], repoRoot);
+    if (ls.status !== 0) candidates.add(rel);
+  }
+  for (const commonDir of ['.venv', 'venv', 'node_modules']) {
+    const abs = path.join(repoRoot, commonDir);
+    if (fs.existsSync(abs)) {
+      const ls = runGit(['ls-files', '--', commonDir], repoRoot);
+      if (!ls.stdout || !ls.stdout.trim()) {
+        candidates.add(commonDir);
+      }
+    }
+  }
+  return Array.from(candidates);
+}
+
+function buildForkPrepArgs(manifest, opts = {}) {
+  const sharedResource = Boolean(opts.sharedResource);
+  const defaultForks = sharedResource ? 2 : 4;
+  const forks = Math.max(1, Number(opts.forks ?? defaultForks));
+  const budget = Math.max(1, Number(opts.budget ?? 2));
+  const guidedCount = Math.floor(forks / 2);
+  const branches = [];
+  for (let i = 1; i <= forks; i++) {
+    const kind = i <= guidedCount ? 'guided' : 'random';
+    branches.push({
+      branch_id: `fork-${i}`,
+      kind,
+      ...(kind === 'guided' ? { assigned_experiment: '' } : {}),
+    });
+  }
+  const runDirRel = toPosix(manifest.run_dir);
+  const incSha = manifest.incumbent?.sha || manifest.baseline_sha;
+  const incMetric = manifest.incumbent?.metric ?? manifest.baseline?.metric ?? 0;
+  return {
+    goal: manifest.goal,
+    scope: Array.isArray(manifest.scope) ? manifest.scope.join(', ') : String(manifest.scope || ''),
+    metric: manifest.metric,
+    direction: manifest.direction || 'higher_is_better',
+    verify_cmd: manifest.verify_cmd,
+    guard_cmd: manifest.guard_cmd || '',
+    incumbent_sha: incSha,
+    incumbent_metric: incMetric,
+    origin_repo: manifest.repo_root,
+    results_tsv: toPosix(path.join(runDirRel, 'rsi-results.tsv')),
+    sim_memory_path: toPosix(path.join(runDirRel, manifest.sim_file || 'sim-memory.json')),
+    symlink_paths: collectForkSymlinkPaths(manifest),
+    budget,
+    shared_resource: sharedResource,
+    workspace_mode: 'share',
+    branches,
+  };
+}
+
+function inspectCandidateDiff(manifest, changedFiles, trackedChanged, newUntracked) {
+  const repoRoot = manifest.repo_root;
+  const tracked = Array.isArray(trackedChanged) ? trackedChanged : [];
+  const untracked = Array.isArray(newUntracked) ? newUntracked : [];
+
+  let linesAdded = 0;
+  let linesDeleted = 0;
+  let diffBody = '';
+  const touchedSymbols = new Set();
+
+  if (tracked.length > 0) {
+    const numRes = runGit(['diff', '--numstat', 'HEAD', '--', ...tracked], repoRoot);
+    if (numRes.status === 0 && numRes.stdout) {
+      for (const line of numRes.stdout.split(/\r?\n/)) {
+        const m = line.match(/^(\d+|-)\t(\d+|-)\t/);
+        if (!m) continue;
+        if (m[1] !== '-') linesAdded += Number(m[1]);
+        if (m[2] !== '-') linesDeleted += Number(m[2]);
+      }
+    }
+    const diffRes = runGit(['diff', '-U0', 'HEAD', '--', ...tracked], repoRoot);
+    if (diffRes.status === 0 && diffRes.stdout) {
+      diffBody = diffRes.stdout;
+      for (const line of diffBody.split(/\r?\n/)) {
+        if (line.startsWith('@@')) {
+          const ctx = line.replace(/^@@[^@]*@@\s*/, '').trim();
+          if (ctx) touchedSymbols.add(ctx.slice(0, 120));
+        } else if (/^[+-]\s*(?:async\s+)?(?:def|function|class)\s+([A-Za-z_][A-Za-z0-9_]*)/.test(line)) {
+          const sm = line.match(/^[+-]\s*(?:async\s+)?(?:def|function|class)\s+([A-Za-z_][A-Za-z0-9_]*)/);
+          if (sm) touchedSymbols.add(sm[1]);
+        }
+      }
+    }
+  }
+
+  let untrackedText = '';
+  for (const rel of untracked) {
+    const abs = path.resolve(repoRoot, rel);
+    try {
+      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+        const content = fs.readFileSync(abs, 'utf8');
+        const lineCount = content ? content.split(/\r?\n/).length : 0;
+        linesAdded += lineCount;
+        untrackedText += '\n' + content.slice(0, 20000);
+      }
+    } catch {
+      // ignore binary/unreadable
+    }
+  }
+
+  return {
+    changed_files: Array.isArray(changedFiles) ? changedFiles : [],
+    lines_added: linesAdded,
+    lines_deleted: linesDeleted,
+    total_changed_lines: linesAdded + linesDeleted,
+    touched_symbols: Array.from(touchedSymbols).slice(0, 20),
+    diff_text: `${diffBody}\n${untrackedText}`,
+  };
+}
+
+const CLAIM_ID_STOPWORDS = new Set([
+  'higher_is_better', 'lower_is_better', 'search_dev', 'confirm_dev', 'sealed_holdout',
+  'guard_fail', 'guard_passed', 'guard_metrics', 'discard_noise', 'sim_memory',
+  'rsi_gate', 'no_op', 'min_delta', 'confirm_min_delta', 'baseline_sha', 'incumbent_sha',
+]);
+
+function checkDiffClaimConsistency(description, diffInfo) {
+  const warnings = [];
+  const desc = String(description || '');
+  const knobIdx = desc.indexOf('[Knob]');
+  const knobText = knobIdx !== -1 ? desc.slice(knobIdx + 6).trim() : '';
+
+  if (knobText) {
+    const matches = knobText.match(/\b[A-Za-z_][A-Za-z0-9_]{3,}\b/g) || [];
+    const codeIds = Array.from(new Set(matches.filter((tok) => {
+      if (CLAIM_ID_STOPWORDS.has(tok) || CLAIM_ID_STOPWORDS.has(tok.toLowerCase())) return false;
+      if (tok.includes('_')) return true;
+      return /[a-z][A-Z]/.test(tok);
+    })));
+    const haystack = `${diffInfo.diff_text || ''}\n${(diffInfo.changed_files || []).join(' ')}`;
+    const missing = codeIds.filter((id) => !haystack.includes(id));
+    if (missing.length > 0) {
+      warnings.push({
+        type: 'claim_diff_mismatch',
+        missing_identifiers: missing,
+        detail: `Knob claims identifier(s) not present in diff (${missing.join(', ')})`,
+      });
+    } else {
+      const plusClauses = knobText.split(/\s+\+\s+/).map((s) => s.trim()).filter(Boolean);
+      if (plusClauses.length >= 3 && diffInfo.total_changed_lines <= 2) {
+        warnings.push({
+          type: 'claim_diff_mismatch',
+          missing_identifiers: [],
+          detail: `Knob lists ${plusClauses.length} changes while diff only touches ${diffInfo.total_changed_lines} line(s)`,
+        });
+      }
+    }
+  }
+
+  if (diffInfo.total_changed_lines > 150) {
+    warnings.push({
+      type: 'large_atomic_diff',
+      total_changed_lines: diffInfo.total_changed_lines,
+      detail: `Large candidate diff (${diffInfo.total_changed_lines} changed lines > 150); verify hypothesis atomicity`,
+    });
+  }
+
+  return warnings;
+}
+
+function saveSim(simPath, sim) {
+  fs.mkdirSync(path.dirname(simPath), { recursive: true });
+  const tmpPath = `${simPath}.tmp.${process.pid}`;
+  fs.writeFileSync(tmpPath, JSON.stringify(sim, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmpPath, simPath);
+}
+
+function resolveProblemId(sim, rawId) {
+  let cur = String(rawId || '').trim();
+  const seen = new Set();
+  const aliases = sim.aliases || {};
+  while (cur && Object.prototype.hasOwnProperty.call(aliases, cur) && !seen.has(cur)) {
+    seen.add(cur);
+    cur = String(aliases[cur] || '').trim();
+  }
+  return cur;
+}
+
+function normalizeRootCause(text) {
+  return String(text || '').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+function deriveRootCauseName(problemName, description, predictedList) {
+  if (problemName && String(problemName).trim()) {
+    return String(problemName).replace(/\s+/g, ' ').trim();
+  }
+  const desc = String(description || '').trim();
+  const hypMatch = desc.match(/\[Hypothesis\]\s*([^|\n]+)/i);
+  if (hypMatch && hypMatch[1].trim()) {
+    return hypMatch[1].replace(/\s+/g, ' ').trim();
+  }
+  if (Array.isArray(predictedList) && predictedList.length > 0) {
+    return `target: ${predictedList.join(', ')}`;
+  }
+  return sanitizeTsvCell(desc).slice(0, 120) || 'unspecified-problem';
+}
+
+function extractDiagnosticsIndex(diag) {
+  const buckets = new Map();
+  let hasBucketList = false;
+  const cases = new Map();
+  let hasCases = false;
+
+  if (diag && typeof diag === 'object') {
+    if (Array.isArray(diag.top_error_buckets)) {
+      hasBucketList = true;
+      for (const item of diag.top_error_buckets) {
+        if (!item || typeof item !== 'object') continue;
+        const name = String(item.bucket ?? item.name ?? '').trim();
+        if (!name) continue;
+        const count = typeof item.count === 'number' && Number.isFinite(item.count) ? item.count : null;
+        const share = typeof item.share === 'number' && Number.isFinite(item.share) ? item.share : null;
+        if (count === null && share === null) continue;
+        buckets.set(name.toLowerCase(), { name, count, share });
+      }
+    }
+    if (diag.case_outcomes && typeof diag.case_outcomes === 'object' && !Array.isArray(diag.case_outcomes)) {
+      hasCases = true;
+      for (const [rawKey, rawVal] of Object.entries(diag.case_outcomes)) {
+        const key = String(rawKey).trim();
+        if (!key) continue;
+        let state = null;
+        if (rawVal === true || String(rawVal).toLowerCase() === 'pass' || String(rawVal).toLowerCase() === 'passed') {
+          state = 'pass';
+        } else if (rawVal === false || String(rawVal).toLowerCase() === 'fail' || String(rawVal).toLowerCase() === 'failed') {
+          state = 'fail';
+        }
+        if (state) cases.set(key.toLowerCase(), { name: key, state });
+      }
+    }
+    if (Array.isArray(diag.passed_cases)) {
+      hasCases = true;
+      for (const c of diag.passed_cases) {
+        const key = String(c || '').trim();
+        if (key) cases.set(key.toLowerCase(), { name: key, state: 'pass' });
+      }
+    }
+    if (Array.isArray(diag.failed_cases)) {
+      hasCases = true;
+      for (const c of diag.failed_cases) {
+        const key = String(c || '').trim();
+        if (key) cases.set(key.toLowerCase(), { name: key, state: 'fail' });
+      }
+    }
+  }
+
+  return { buckets, hasBucketList, cases, hasCases };
+}
+
+function pickBucketMetricPair(prevObj, currObj) {
+  if (prevObj.count !== null && (!currObj || currObj.count !== null)) {
+    return { before: prevObj.count, after: currObj ? currObj.count : 0 };
+  }
+  if (prevObj.share !== null && (!currObj || currObj.share !== null)) {
+    return { before: prevObj.share, after: currObj ? currObj.share : 0 };
+  }
+  const before = prevObj.count ?? prevObj.share;
+  const after = currObj ? (currObj.count ?? currObj.share ?? 0) : 0;
+  return { before, after };
+}
+
+function computePredictionOutcomes(predictedList, prevDiag, currDiag) {
+  const uniquePred = Array.from(new Set((predictedList || []).map((x) => String(x || '').trim()).filter(Boolean)));
+  if (!prevDiag || !currDiag) {
+    return {
+      outcome_basis: 'no-diagnostics',
+      fixed: [],
+      missed: [],
+      unverified: uniquePred,
+      regressed: [],
+      bucket_deltas: {},
+    };
+  }
+
+  const prevIdx = extractDiagnosticsIndex(prevDiag);
+  const currIdx = extractDiagnosticsIndex(currDiag);
+  const hasAnySignal =
+    (prevIdx.hasBucketList && currIdx.hasBucketList) ||
+    (prevIdx.hasCases && currIdx.hasCases);
+
+  if (!hasAnySignal) {
+    return {
+      outcome_basis: 'no-diagnostics',
+      fixed: [],
+      missed: [],
+      unverified: uniquePred,
+      regressed: [],
+      bucket_deltas: {},
+    };
+  }
+
+  const fixed = [];
+  const missed = [];
+  const unverified = [];
+  const bucketDeltas = {};
+
+  for (const target of uniquePred) {
+    const key = target.toLowerCase();
+    if (currIdx.hasCases && prevIdx.hasCases && currIdx.cases.has(key)) {
+      const currCase = currIdx.cases.get(key);
+      const prevCase = prevIdx.cases.get(key);
+      if (currCase.state === 'pass' && (!prevCase || prevCase.state !== 'pass')) {
+        fixed.push(target);
+      } else if (currCase.state === 'fail') {
+        missed.push(target);
+      } else {
+        unverified.push(target);
+      }
+      continue;
+    }
+
+    if (prevIdx.hasBucketList && currIdx.hasBucketList && prevIdx.buckets.has(key)) {
+      const prevBucket = prevIdx.buckets.get(key);
+      const currBucket = currIdx.buckets.get(key) || null;
+      const { before, after } = pickBucketMetricPair(prevBucket, currBucket);
+      bucketDeltas[target] = {
+        before,
+        after,
+        delta: Number((after - before).toFixed(6)),
+        ...(currBucket ? {} : { inferred_zero: true }),
+      };
+      if (after < before) {
+        fixed.push(target);
+      } else {
+        missed.push(target);
+      }
+      continue;
+    }
+
+    unverified.push(target);
+  }
+
+  const regressedSet = new Set();
+  if (prevIdx.hasCases && currIdx.hasCases) {
+    for (const [key, currCase] of currIdx.cases.entries()) {
+      const prevCase = prevIdx.cases.get(key);
+      if (prevCase && prevCase.state === 'pass' && currCase.state === 'fail') {
+        regressedSet.add(currCase.name);
+      }
+    }
+  }
+  if (prevIdx.hasBucketList && currIdx.hasBucketList) {
+    for (const [key, currBucket] of currIdx.buckets.entries()) {
+      const prevBucket = prevIdx.buckets.get(key);
+      if (prevBucket) {
+        const { before, after } = pickBucketMetricPair(prevBucket, currBucket);
+        if (after > before) regressedSet.add(currBucket.name);
+      } else {
+        const currVal = currBucket.count ?? currBucket.share ?? 0;
+        if (currVal > 0) regressedSet.add(currBucket.name);
+      }
+    }
+  }
+
+  return {
+    outcome_basis: 'diagnostics',
+    fixed: Array.from(new Set(fixed)),
+    missed: Array.from(new Set(missed)),
+    unverified: Array.from(new Set(unverified)),
+    regressed: Array.from(regressedSet),
+    bucket_deltas: bucketDeltas,
+  };
+}
+
+function computeVerifyFingerprint(manifest) {
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify({
+      verify_cmd: manifest.verify_cmd || '',
+      protected_hashes: manifest.protected_hashes || {},
+    }))
+    .digest('hex')
+    .slice(0, 16);
+}
+
+function recordSimAttempt(sim, params) {
+  const {
+    manifest,
+    iteration,
+    status,
+    action,
+    description,
+    changedFiles,
+    diffStats,
+    consistencyWarnings,
+    commitSha,
+    metricBefore,
+    metricAfter,
+    delta,
+    confirmMetric,
+    problemId,
+    problemName,
+    predicted,
+    prevDiagnostics,
+    currDiagnostics,
+    nowIso,
+  } = params;
+
+  const outcomes = computePredictionOutcomes(predicted, prevDiagnostics, currDiagnostics);
+  let targetProblem = null;
+  let createdNew = false;
+
+  const explicitId = problemId ? String(problemId).trim() : '';
+  if (explicitId && explicitId.toLowerCase() !== 'new') {
+    const resolvedId = resolveProblemId(sim, explicitId);
+    targetProblem = (sim.problems || []).find((p) => p.id === resolvedId) || null;
+    if (!targetProblem) {
+      die(`Unknown --problem-id: ${explicitId}`);
+    }
+  } else {
+    const candidateName = deriveRootCauseName(problemName, description, predicted);
+    const normName = normalizeRootCause(candidateName);
+    targetProblem = (sim.problems || []).find((p) => normalizeRootCause(p.name) === normName) || null;
+    if (!targetProblem) {
+      const nextNum = Number.isInteger(sim.next_id) && sim.next_id >= 1 ? sim.next_id : (sim.problems.length + 1);
+      const newId = `P${nextNum}`;
+      sim.next_id = nextNum + 1;
+      targetProblem = {
+        id: newId,
+        name: candidateName,
+        opened_round: iteration,
+        opened_in_run: manifest.run_dir,
+        attempts: [],
+      };
+      sim.problems.push(targetProblem);
+      createdNew = true;
+    }
+  }
+
+  const attempt = {
+    round: iteration,
+    run_dir: manifest.run_dir,
+    status,
+    accepted: status === 'keep',
+    action: action || 'add',
+    what: sanitizeTsvCell(description),
+    files: Array.isArray(changedFiles) ? changedFiles : [],
+    ...(diffStats ? { diff_stats: diffStats } : {}),
+    ...(Array.isArray(consistencyWarnings) && consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
+    commit: status === 'keep' ? commitSha : null,
+    metric_before: metricBefore,
+    metric_after: metricAfter,
+    delta,
+    confirm_metric: confirmMetric,
+    guard_passed: status !== 'guard-fail',
+    predicted: Array.from(new Set((predicted || []).map((x) => String(x || '').trim()).filter(Boolean))),
+    fixed: outcomes.fixed,
+    missed: outcomes.missed,
+    unverified: outcomes.unverified,
+    regressed: outcomes.regressed,
+    outcome_basis: outcomes.outcome_basis,
+    bucket_deltas: outcomes.bucket_deltas,
+    provenance: {
+      domain: manifest.module,
+      dataset: manifest.dataset || 'default',
+      policy: manifest.policy || 'unspecified',
+      metric: manifest.metric,
+      verify_sha: computeVerifyFingerprint(manifest),
+    },
+    timestamp: nowIso,
+  };
+
+  targetProblem.attempts = Array.isArray(targetProblem.attempts) ? targetProblem.attempts : [];
+  targetProblem.attempts.push(attempt);
+  sim.last_run_dir = manifest.run_dir;
+  if (Array.isArray(manifest.scope)) sim.scope = [...manifest.scope];
+
+  const totalAttempts = sim.problems.reduce((acc, p) => acc + ((p.attempts && p.attempts.length) || 0), 0);
+  return {
+    problem_id: targetProblem.id,
+    problem_name: targetProblem.name,
+    created_new: createdNew,
+    outcome_basis: outcomes.outcome_basis,
+    fixed: outcomes.fixed,
+    missed: outcomes.missed,
+    unverified: outcomes.unverified,
+    regressed: outcomes.regressed,
+    total_problems: sim.problems.length,
+    total_attempts: totalAttempts,
+    consolidation_recommended: sim.problems.length > 30 || totalAttempts > 60,
+  };
+}
+
+function summarizeSimForAudit(sim, currentRunDir) {
+  const problems = Array.isArray(sim?.problems) ? sim.problems : [];
+  let totalAttempts = 0;
+  let currentRunKept = 0;
+  const zeroHitKept = [];
+  const claimMismatchKept = [];
+  const problemSummaries = [];
+
+  for (const p of problems) {
+    const attempts = Array.isArray(p.attempts) ? p.attempts : [];
+    totalAttempts += attempts.length;
+    let keptCount = 0;
+    let fixedCount = 0;
+    let missedCount = 0;
+    let regressedCount = 0;
+    for (const a of attempts) {
+      if (a.accepted) keptCount += 1;
+      fixedCount += (a.fixed || []).length;
+      missedCount += (a.missed || []).length;
+      regressedCount += (a.regressed || []).length;
+      if (a.accepted && (!currentRunDir || a.run_dir === currentRunDir)) {
+        if (!currentRunDir || a.run_dir === currentRunDir) currentRunKept += 1;
+        if ((a.predicted || []).length > 0 && (a.fixed || []).length === 0 && (a.missed || []).length > 0) {
+          zeroHitKept.push({
+            problem_id: p.id,
+            problem_name: p.name,
+            round: a.round,
+            commit: a.commit,
+            predicted: a.predicted,
+            missed: a.missed,
+            delta: a.delta,
+            what: a.what,
+          });
+        }
+        const mismatches = (a.consistency_warnings || []).filter((w) => w && w.type === 'claim_diff_mismatch');
+        if (mismatches.length > 0) {
+          claimMismatchKept.push({
+            problem_id: p.id,
+            problem_name: p.name,
+            round: a.round,
+            commit: a.commit,
+            warnings: mismatches,
+            diff_stats: a.diff_stats || null,
+            what: a.what,
+          });
+        }
+      }
+    }
+    const latest = attempts.length > 0 ? attempts[attempts.length - 1] : null;
+    problemSummaries.push({
+      id: p.id,
+      name: p.name,
+      attempts_total: attempts.length,
+      kept_count: keptCount,
+      fixed_total: fixedCount,
+      missed_total: missedCount,
+      regressed_total: regressedCount,
+      archived_rejected_count: p.archived_rejected_count || 0,
+      latest_status: latest ? latest.status : 'none',
+      latest_action: latest ? latest.action : '-',
+    });
+  }
+
+  return {
+    problems_count: problems.length,
+    total_attempts: totalAttempts,
+    carried_from: sim?.carried_from || null,
+    aliases: sim?.aliases || {},
+    current_run_kept_attempts: currentRunKept,
+    zero_hit_kept_attempts: zeroHitKept,
+    claim_mismatch_kept_attempts: claimMismatchKept,
+    problems: problemSummaries,
+  };
+}
+
+function renderSimMarkdown(sim, maxAttemptsPerProblem = 6) {
+  const problems = Array.isArray(sim?.problems) ? sim.problems : [];
+  const lines = [];
+  lines.push(`# Self-Improvement Memory — \`${sim?.module || 'module'}\``);
+  if (sim?.carried_from) {
+    const cf = sim.carried_from;
+    lines.push(`- **Carried From**: \`${cf.source_sim || cf.source_run_dir || 'prior'}\` (${cf.source_module || '-'}) → \`${cf.into_run_dir || '-'}\` [dataset=\`${cf.into_dataset || 'default'}\`, policy=\`${cf.into_policy || 'unspecified'}\`]`);
+  }
+  const aliasEntries = Object.entries(sim?.aliases || {});
+  if (aliasEntries.length > 0) {
+    lines.push(`- **Merged Aliases**: ${aliasEntries.map(([k, v]) => `${k}→${v}`).join(', ')}`);
+  }
+  if (problems.length === 0) {
+    lines.push('_No SIM problem entries recorded yet._');
+    return lines.join('\n');
+  }
+  for (const p of problems) {
+    lines.push('');
+    lines.push(`## ${p.id}: ${p.name} (opened r${p.opened_round}${p.opened_in_run ? ` in ${p.opened_in_run}` : ''})`);
+    if (p.archived_rejected_count) {
+      lines.push(`- _Archived older rejected attempts_: ${p.archived_rejected_count}`);
+    }
+    const attempts = Array.isArray(p.attempts) ? p.attempts : [];
+    const slice = attempts.slice(-Math.max(1, maxAttemptsPerProblem));
+    if (slice.length < attempts.length) {
+      lines.push(`- _Showing last ${slice.length} of ${attempts.length} attempts._`);
+    }
+    for (const a of slice) {
+      const prov = a.provenance || {};
+      const pred = (a.predicted || []).join(', ') || '-';
+      const fixed = (a.fixed || []).join(', ') || '-';
+      const missed = (a.missed || []).join(', ') || '-';
+      const regr = (a.regressed || []).length ? ` regressed=[${a.regressed.join(', ')}]` : '';
+      const unv = (a.unverified || []).length ? ` | unverified=[${a.unverified.join(', ')}]` : '';
+      const files = (a.files || []).join(', ') || '-';
+      lines.push(
+        `- **r${a.round}** [${a.status} / ${a.action || 'add'}] (${prov.dataset || 'default'} | ${prov.policy || 'unspecified'} | Δ=${a.delta ?? '-'}) ` +
+        `files=\`${files}\` | pred=[${pred}] → fixed=[${fixed}] missed=[${missed}]${regr}${unv} — ${a.what}`
+      );
+    }
+  }
+  return lines.join('\n');
+}
+
+function loadInitialUntracked(manifest) {
+  if (manifest.initial_untracked_file && manifest.repo_root && manifest.run_dir) {
+    const fp = path.resolve(manifest.repo_root, manifest.run_dir, manifest.initial_untracked_file);
+    if (fs.existsSync(fp)) {
+      try {
+        const arr = JSON.parse(fs.readFileSync(fp, 'utf8'));
+        if (Array.isArray(arr)) return new Set(arr.map(toPosix));
+      } catch {
+        // fall through to inline fallback
+      }
+    }
+  }
+  return new Set((manifest.initial_untracked || []).map(toPosix));
+}
+
+function detectOriginRepoRoot(repoRoot) {
+  const gitDirRes = runGit(['rev-parse', '--git-dir'], repoRoot);
+  const commonDirRes = runGit(['rev-parse', '--git-common-dir'], repoRoot);
+  if (gitDirRes.status !== 0 || commonDirRes.status !== 0) return null;
+  const gitDirAbs = realpathSafe(path.resolve(repoRoot, gitDirRes.stdout.trim()));
+  const commonDirAbs = realpathSafe(path.resolve(repoRoot, commonDirRes.stdout.trim()));
+  if (gitDirAbs === commonDirAbs) return null;
+  return realpathSafe(path.dirname(commonDirAbs));
+}
+
+function worktreeRegistryPath(originRepoRoot) {
+  return path.join(originRepoRoot, 'autoresearch', '.worktree-runs.json');
+}
+
+function registerWorktreeRun(originRepoRoot, runDirAbs, repoRoot) {
+  if (!originRepoRoot) return;
+  try {
+    const regPath = worktreeRegistryPath(originRepoRoot);
+    fs.mkdirSync(path.dirname(regPath), { recursive: true });
+    let entries = [];
+    if (fs.existsSync(regPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(regPath, 'utf8'));
+        if (Array.isArray(parsed)) entries = parsed;
+      } catch {
+        entries = [];
+      }
+    }
+    const targetNorm = realpathSafe(runDirAbs);
+    entries = entries.filter((e) => e && typeof e.run_dir_abs === 'string' && realpathSafe(e.run_dir_abs) !== targetNorm && fs.existsSync(e.run_dir_abs));
+    entries.push({
+      run_dir_abs: targetNorm,
+      repo_root: realpathSafe(repoRoot),
+      created_at: new Date().toISOString(),
+    });
+    fs.writeFileSync(regPath, JSON.stringify(entries, null, 2) + '\n', 'utf8');
+  } catch {
+    // non-fatal
+  }
+}
+
+function unregisterWorktreeRun(originRepoRoot, runDirAbs) {
+  if (!originRepoRoot) return;
+  try {
+    const regPath = worktreeRegistryPath(originRepoRoot);
+    if (!fs.existsSync(regPath)) return;
+    const parsed = JSON.parse(fs.readFileSync(regPath, 'utf8'));
+    if (!Array.isArray(parsed)) return;
+    const targetNorm = realpathSafe(runDirAbs);
+    const remaining = parsed.filter((e) => e && typeof e.run_dir_abs === 'string' && realpathSafe(e.run_dir_abs) !== targetNorm && fs.existsSync(e.run_dir_abs));
+    if (remaining.length === 0) {
+      fs.rmSync(regPath, { force: true });
+    } else {
+      fs.writeFileSync(regPath, JSON.stringify(remaining, null, 2) + '\n', 'utf8');
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
+function computeScopeCheck(manifest) {
+  const repoRoot = manifest.repo_root;
+  const runDirRel = toPosix(manifest.run_dir);
+  const initialUntracked = loadInitialUntracked(manifest);
+  const initialDirty = manifest.initial_tracked_dirty || {};
+
+  const tamperedFiles = [];
+  for (const [relPath, expectedSha] of Object.entries(manifest.protected_hashes || {})) {
+    const absPath = path.resolve(repoRoot, relPath);
+    const currentSha = sha256File(absPath);
+    if (currentSha !== expectedSha) {
+      tamperedFiles.push({
+        path: relPath,
+        expected: expectedSha,
+        actual: currentSha,
+      });
+    }
+  }
+
+  const st = gitStatusPorcelain(repoRoot);
+  const trackedChanged = st.trackedChanged.filter((f) => {
+    if (isIgnoredMetaPath(f, runDirRel)) return false;
+    if (Object.prototype.hasOwnProperty.call(initialDirty, f)) {
+      const currentSha = sha256File(path.resolve(repoRoot, f));
+      if (currentSha === initialDirty[f]) return false;
+    }
+    return true;
+  });
+  const newUntracked = st.untracked.filter((f) => !isIgnoredMetaPath(f, runDirRel) && !initialUntracked.has(toPosix(f)));
+  const changedFiles = Array.from(new Set([...trackedChanged, ...newUntracked]));
+
+  const violations = [];
+  for (const f of changedFiles) {
+    if (Object.prototype.hasOwnProperty.call(manifest.protected_hashes || {}, f)) {
+      if (!tamperedFiles.some((t) => t.path === f)) {
+        tamperedFiles.push({
+          path: f,
+          expected: manifest.protected_hashes[f],
+          actual: sha256File(path.resolve(repoRoot, f)),
+        });
+      }
+      continue;
+    }
+    if (matchesHoldout(f, manifest.holdout_patterns)) {
+      violations.push({ path: f, reason: 'holdout-protected' });
+      continue;
+    }
+    if (!matchesAnyGlob(f, manifest.scope)) {
+      violations.push({ path: f, reason: 'outside-scope' });
+    }
+  }
+
+  let status = 'ok';
+  if (tamperedFiles.length > 0) status = 'verifier-tampered';
+  else if (violations.length > 0) status = 'scope-violation';
+
+  return {
+    ok: status === 'ok',
+    status,
+    changed_files: changedFiles,
+    tracked_changed: trackedChanged,
+    new_untracked: newUntracked,
+    violations,
+    tampered_files: tamperedFiles,
+  };
+}
+
+function performRollback(manifest) {
+  const repoRoot = manifest.repo_root;
+  const runDirRel = toPosix(manifest.run_dir);
+  const initialUntracked = loadInitialUntracked(manifest);
+  const initialDirty = manifest.initial_tracked_dirty || {};
+  const st = gitStatusPorcelain(repoRoot);
+
+  const skippedPreexistingDirty = [];
+  const trackedToRevert = st.trackedChanged.filter((f) => {
+    if (isIgnoredMetaPath(f, runDirRel)) return false;
+    if (Object.prototype.hasOwnProperty.call(initialDirty, f)) {
+      skippedPreexistingDirty.push(f);
+      return false;
+    }
+    return true;
+  });
+  const untrackedToRemove = st.untracked.filter((f) => !isIgnoredMetaPath(f, runDirRel) && !initialUntracked.has(toPosix(f)));
+
+  if (trackedToRevert.length > 0) {
+    runGit(['reset', 'HEAD', '--', ...trackedToRevert], repoRoot);
+    const co = runGit(['checkout', '--', ...trackedToRevert], repoRoot);
+    if (co.status !== 0) {
+      throw new Error(`git checkout rollback failed: ${(co.stderr || '').trim()}`);
+    }
+  }
+
+  for (const rel of untrackedToRemove) {
+    const abs = path.resolve(repoRoot, rel);
+    fs.rmSync(abs, { recursive: true, force: true });
+  }
+
+  return {
+    ok: true,
+    reverted_tracked: trackedToRevert,
+    removed_untracked: untrackedToRemove,
+    skipped_preexisting_dirty: skippedPreexistingDirty,
+  };
+}
+
+function cmdInit(argv) {
+  const flags = parseCliFlags(argv, {
+    subcommand: 'init',
+    repeatableKeys: ['scope', 'guard-metric', 'protect', 'holdout', 'confirm-seeds'],
+    allowedKeys: [
+      'run-dir', 'goal', 'module', 'tier', 'scope', 'metric', 'direction',
+      'min-delta', 'confirm-min-delta', 'verify', 'confirm', 'confirm-seeds',
+      'guard', 'guard-metric', 'protect', 'holdout', 'holdout-cmd', 'dataset',
+      'policy', 'carry-sim', 'timeout', 'iterations', 'allow-dirty',
+      'no-fork', 'fork-after', 'early-stop-after', 'post-fork-stop-after',
+    ],
+  });
+  if (flags.help) {
+    printHelp('init');
+    process.exit(0);
+  }
+  if (!flags['run-dir']) die('--run-dir is required');
+  if (!flags.goal) die('--goal is required');
+  if (!flags.metric) die('--metric is required');
+  if (!flags.verify) die('--verify is required');
+
+  const scope = splitListValues(flags.scope, ',');
+  if (scope.length === 0) die('At least one --scope glob is required');
+
+  const direction = flags.direction || 'higher_is_better';
+  if (!['higher_is_better', 'lower_is_better'].includes(direction)) {
+    die(`Invalid --direction: ${direction}`);
+  }
+
+  const tier = flags.tier || 'L2_GATED';
+  if (!['L1_AUTO', 'L2_GATED'].includes(tier)) {
+    die(`Invalid --tier: ${tier} (must be L1_AUTO or L2_GATED)`);
+  }
+
+  const cwd = process.cwd();
+  const topRes = runGit(['rev-parse', '--show-toplevel'], cwd);
+  if (topRes.status !== 0) die('Current directory is not inside a git repository');
+  const repoRoot = realpathSafe(topRes.stdout.trim());
+  const originRepoRoot = detectOriginRepoRoot(repoRoot);
+
+  const shaRes = runGit(['rev-parse', 'HEAD'], repoRoot);
+  if (shaRes.status !== 0) die('Repository has no commits (HEAD unresolvable)');
+  const baselineSha = shaRes.stdout.trim();
+
+  const brRes = runGit(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot);
+  const branch = brRes.status === 0 ? brRes.stdout.trim() : 'HEAD';
+
+  const absRunDir = realpathSafe(path.resolve(cwd, flags['run-dir']));
+  fs.mkdirSync(absRunDir, { recursive: true });
+  const runDirRel = toPosix(path.relative(repoRoot, absRunDir));
+  if (runDirRel.startsWith('..')) {
+    die(`--run-dir (${absRunDir}) must be inside git repo root (${repoRoot})`);
+  }
+
+  const st = gitStatusPorcelain(repoRoot);
+  const dirtyTracked = st.trackedChanged.filter((f) => !isIgnoredMetaPath(f, runDirRel));
+  if (dirtyTracked.length > 0 && !flags['allow-dirty']) {
+    die(
+      `Working tree has uncommitted tracked changes (${dirtyTracked.join(', ')}). ` +
+      'Commit/stash them, use a git worktree, or pass --allow-dirty.'
+    );
+  }
+  const initialTrackedDirty = {};
+  for (const f of dirtyTracked) {
+    initialTrackedDirty[f] = sha256File(path.resolve(repoRoot, f));
+  }
+
+  const initialUntracked = st.untracked.filter((f) => !isIgnoredMetaPath(f, runDirRel));
+  const initialUntrackedFile = 'initial-untracked.json';
+
+  const guardMetricRules = splitListValues(flags['guard-metric'], ';');
+  const explicitProtect = splitListValues(flags.protect, ',');
+  const holdoutPatterns = splitListValues(flags.holdout, ',');
+  const confirmSeeds = splitListValues(flags['confirm-seeds'], ',');
+  const holdoutCmd = flags['holdout-cmd'] ? String(flags['holdout-cmd']).trim() : null;
+
+  const cmdRefs = [
+    ...extractExistingFilesFromCmd(flags.verify, repoRoot),
+    ...extractExistingFilesFromCmd(flags.confirm, repoRoot),
+    ...extractExistingFilesFromCmd(flags.guard, repoRoot),
+    ...extractExistingFilesFromCmd(holdoutCmd, repoRoot),
+  ];
+  const protectPaths = Array.from(new Set([...explicitProtect.map(toPosix), ...cmdRefs]));
+  const protectedHashes = {};
+  for (const rel of protectPaths) {
+    const abs = path.resolve(repoRoot, rel);
+    const h = sha256File(abs);
+    if (!h) die(`Protected verifier file does not exist or is not a file: ${rel}`);
+    protectedHashes[rel] = h;
+  }
+
+  const moduleName = flags.module || toPosix(scope[0]).split('/')[0].replace(/[*?]/g, '') || 'module';
+  const dataset = flags.dataset ? String(flags.dataset).trim() : 'default';
+  const policy = flags.policy ? String(flags.policy).trim() : 'unspecified';
+  const carryModeRaw = flags['carry-sim'] !== undefined ? String(flags['carry-sim']).trim() : 'auto';
+  const simFile = 'sim-memory.json';
+  const forkEnabled = !Boolean(flags['no-fork']);
+
+  const manifest = {
+    version: '1.3.0',
+    status: 'active',
+    closed_at: null,
+    goal: flags.goal,
+    module: moduleName,
+    dataset,
+    policy,
+    tier,
+    repo_root: repoRoot,
+    ...(originRepoRoot ? { origin_repo_root: originRepoRoot } : {}),
+    run_dir: runDirRel,
+    sim_file: simFile,
+    branch,
+    baseline_sha: baselineSha,
+    scope,
+    metric: flags.metric,
+    direction,
+    min_delta: Number(flags['min-delta'] ?? 0),
+    confirm_min_delta: Number(flags['confirm-min-delta'] ?? 0),
+    verify_cmd: flags.verify,
+    confirm_cmd: flags.confirm || null,
+    confirm_seeds: confirmSeeds,
+    guard_cmd: flags.guard || null,
+    guard_metric_rules: guardMetricRules,
+    protected_hashes: protectedHashes,
+    holdout_patterns: holdoutPatterns,
+    holdout_cmd: holdoutCmd,
+    holdout_result: null,
+    initial_tracked_dirty: initialTrackedDirty,
+    initial_untracked_file: initialUntrackedFile,
+    initial_untracked_count: initialUntracked.length,
+    timeout_sec: Number(flags.timeout ?? 300),
+    max_iterations: Number(flags.iterations ?? 20),
+    loop_control: {
+      fork_enabled: forkEnabled,
+      fork_after: forkEnabled ? Math.max(0, Number(flags['fork-after'] ?? 5)) : 0,
+      early_stop_after: Math.max(0, Number(flags['early-stop-after'] ?? 8)),
+      post_fork_stop_after: Math.max(0, Number(flags['post-fork-stop-after'] ?? 3)),
+      max_fork_rounds: 2,
+      consecutive_non_keep: 0,
+      stale_since_last_fork: 0,
+      fork_rounds_completed: 0,
+      last_fork_iteration: null,
+      recommended_action: 'continue',
+    },
+    created_at: new Date().toISOString(),
+    baseline: null,
+    incumbent: null,
+  };
+
+  let sim = createEmptySim(moduleName, scope);
+  let simCarried = false;
+  let sourceSimAbs = null;
+  let simCarryMatchMode = null;
+  if (carryModeRaw.toLowerCase() === 'auto') {
+    const autoMatch = findAutoCarrySim(repoRoot, originRepoRoot, moduleName, scope);
+    if (autoMatch) {
+      sourceSimAbs = autoMatch.path;
+      simCarryMatchMode = autoMatch.match_mode;
+    }
+  } else if (carryModeRaw.toLowerCase() !== 'none' && carryModeRaw !== '') {
+    const resolvedCwd = path.resolve(cwd, carryModeRaw);
+    const resolvedRepo = path.resolve(repoRoot, carryModeRaw);
+    sourceSimAbs = fs.existsSync(resolvedCwd) ? resolvedCwd : resolvedRepo;
+    if (!fs.existsSync(sourceSimAbs)) {
+      die(`--carry-sim file not found: ${carryModeRaw}`);
+    }
+    simCarryMatchMode = 'explicit';
+  }
+
+  if (sourceSimAbs) {
+    const srcSim = loadSim(sourceSimAbs, moduleName);
+    sim = JSON.parse(JSON.stringify(srcSim));
+    sim.module = moduleName;
+    sim.scope = [...scope];
+    sim.carried_from = {
+      source_sim: toPosix(path.relative(repoRoot, sourceSimAbs)),
+      source_run_dir: srcSim.last_run_dir || srcSim.carried_from?.into_run_dir || null,
+      source_module: srcSim.module || moduleName,
+      match_mode: simCarryMatchMode,
+      into_run_dir: runDirRel,
+      into_dataset: dataset,
+      into_policy: policy,
+      carried_at: new Date().toISOString(),
+    };
+    simCarried = true;
+  }
+
+  const manifestPath = path.join(absRunDir, 'rsi-manifest.json');
+  const initialUntrackedPath = path.join(absRunDir, initialUntrackedFile);
+  const simPath = path.join(absRunDir, simFile);
+  const activePath = path.join(absRunDir, '.ar-active');
+  const resultsTsv = path.join(absRunDir, 'rsi-results.tsv');
+
+  fs.writeFileSync(initialUntrackedPath, JSON.stringify(initialUntracked) + '\n', 'utf8');
+  saveManifest(manifestPath, manifest);
+  saveSim(simPath, sim);
+  fs.writeFileSync(activePath, new Date().toISOString() + '\n', 'utf8');
+  if (originRepoRoot) {
+    registerWorktreeRun(originRepoRoot, absRunDir, repoRoot);
+  }
+  fs.writeFileSync(
+    resultsTsv,
+    `# metric_direction: ${direction}\n` +
+      'iteration\ttimestamp\tcommit\tmetric\tdelta\tconfirm\tguard\tguard_metric\tstatus\tdescription\n',
+    'utf8'
+  );
+
+  console.log(
+    JSON.stringify(
+      {
+        ok: true,
+        manifest_path: manifestPath,
+        results_tsv: resultsTsv,
+        sim_path: simPath,
+        sim_carried: simCarried,
+        ...(simCarryMatchMode ? { sim_carry_match_mode: simCarryMatchMode, sim_carry_source: sim.carried_from?.source_sim } : {}),
+        sim_problems_count: sim.problems.length,
+        protected_count: Object.keys(protectedHashes).length,
+        protected_hashes: protectedHashes,
+        ...(originRepoRoot ? { origin_repo_root: originRepoRoot } : {}),
+      },
+      null,
+      2
+    )
+  );
+}
+
+function cmdCheckScope(argv) {
+  const flags = parseCliFlags(argv, { subcommand: 'check-scope', allowedKeys: ['manifest'] });
+  if (flags.help) { printHelp('check-scope'); process.exit(0); }
+  if (!flags.manifest) die('--manifest is required');
+  const { manifest } = loadManifest(flags.manifest);
+  const res = computeScopeCheck(manifest);
+  console.log(JSON.stringify(res, null, 2));
+  process.exit(res.ok ? 0 : 1);
+}
+
+function cmdRollback(argv) {
+  const flags = parseCliFlags(argv, { subcommand: 'rollback', allowedKeys: ['manifest'] });
+  if (flags.help) { printHelp('rollback'); process.exit(0); }
+  if (!flags.manifest) die('--manifest is required');
+  const { manifest } = loadManifest(flags.manifest);
+  const res = performRollback(manifest);
+  console.log(JSON.stringify(res, null, 2));
+}
+
+function cmdEvaluate(argv) {
+  const flags = parseCliFlags(argv, {
+    subcommand: 'evaluate',
+    repeatableKeys: ['predict-buckets', 'predict-cases'],
+    allowedKeys: [
+      'manifest', 'baseline', 'iteration', 'from-sha', 'description', 'no-commit',
+      'no-rollback', 'no-sim', 'problem-id', 'problem-name', 'action',
+      'predict-buckets', 'predict-cases',
+    ],
+  });
+  if (flags.help) {
+    printHelp('evaluate');
+    process.exit(0);
+  }
+  if (!flags.manifest) die('--manifest is required');
+  const { manifestPath, manifest } = loadManifest(flags.manifest);
+  if (manifest.status === 'closed' || manifest.closed_at) {
+    die('RSI run is already closed (finalized). Start a new run with init.');
+  }
+
+  const isBaseline = Boolean(flags.baseline);
+  const noCommit = Boolean(flags['no-commit']);
+  const noRollback = Boolean(flags['no-rollback']);
+  const noSim = Boolean(flags['no-sim']);
+  const fromShaRaw = flags['from-sha'] !== undefined ? String(flags['from-sha']).trim() : '';
+  if (isBaseline && fromShaRaw) {
+    die('--from-sha cannot be used with --baseline', 64);
+  }
+  const iteration = isBaseline ? 0 : Number(flags.iteration);
+  if (!isBaseline && (!Number.isInteger(iteration) || iteration < 1)) {
+    die('--iteration <N>=1.. is required for non-baseline evaluation');
+  }
+  const simAction = flags.action ? String(flags.action).trim().toLowerCase() : 'add';
+  if (!VALID_SIM_ACTIONS.has(simAction)) {
+    die(`Invalid --action: ${flags.action} (must be add|revise|replace|remove)`);
+  }
+  const predictedTargets = [
+    ...splitListValues(flags['predict-buckets'], ','),
+    ...splitListValues(flags['predict-cases'], ','),
+  ];
+  const problemIdFlag = flags['problem-id'] ? String(flags['problem-id']).trim() : '';
+  const problemNameFlag = flags['problem-name'] ? String(flags['problem-name']).trim() : '';
+
+  const description = flags.description || (isBaseline ? 'initial baseline' : `iteration ${iteration}`);
+  const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
+  const tsvPath = path.join(runDirAbs, 'rsi-results.tsv');
+  const activePath = path.join(runDirAbs, '.ar-active');
+  const lastDiagPath = path.join(runDirAbs, 'last_diagnostics.json');
+  const simPath = simPathForManifest(manifest);
+  const nowIso = new Date().toISOString();
+
+  // Touch .ar-active so hook TTL stays fresh
+  try {
+    fs.writeFileSync(activePath, nowIso + '\n', 'utf8');
+  } catch {
+    // non-fatal
+  }
+
+  let prevDiagnostics = null;
+  if (!isBaseline && fs.existsSync(lastDiagPath)) {
+    try {
+      prevDiagnostics = JSON.parse(fs.readFileSync(lastDiagPath, 'utf8'));
+    } catch {
+      prevDiagnostics = null;
+    }
+  }
+
+  let fromSha = null;
+  if (!isBaseline && fromShaRaw) {
+    if (!manifest.incumbent) die('No baseline recorded yet. Run evaluate --baseline first.');
+    const revFrom = runGit(['rev-parse', '--verify', `${fromShaRaw}^{commit}`], manifest.repo_root);
+    if (revFrom.status !== 0) {
+      die(`Invalid --from-sha commit '${fromShaRaw}': ${(revFrom.stderr || '').trim()}`);
+    }
+    fromSha = revFrom.stdout.trim();
+
+    const headRes = runGit(['rev-parse', 'HEAD'], manifest.repo_root);
+    const actualHead = headRes.status === 0 ? headRes.stdout.trim() : '';
+    if (actualHead !== manifest.incumbent.sha) {
+      appendTsvRow(tsvPath, [iteration, nowIso, actualHead.slice(0, 12) || '-', '-', '-', '-', 'fail', '-', 'history-tampered', description]);
+      console.log(
+        JSON.stringify(
+          {
+            status: 'history-tampered',
+            iteration,
+            expected_head: manifest.incumbent.sha,
+            actual_head: actualHead,
+          },
+          null,
+          2
+        )
+      );
+      process.exit(0);
+    }
+
+    const runDirRel = toPosix(manifest.run_dir);
+    const initialDirty = manifest.initial_tracked_dirty || {};
+    const preSt = gitStatusPorcelain(manifest.repo_root);
+    const preDirtyTracked = preSt.trackedChanged.filter((f) => {
+      if (isIgnoredMetaPath(f, runDirRel)) return false;
+      if (Object.prototype.hasOwnProperty.call(initialDirty, f)) {
+        const currentSha = sha256File(path.resolve(manifest.repo_root, f));
+        if (currentSha === initialDirty[f]) return false;
+      }
+      return true;
+    });
+    if (preDirtyTracked.length > 0) {
+      die(`Working tree has unrelated tracked edits (${preDirtyTracked.join(', ')}); commit or rollback before --from-sha.`);
+    }
+
+    if (!noSim && problemIdFlag && problemIdFlag.toLowerCase() !== 'new') {
+      const preSim = loadSim(simPath, manifest.module);
+      const resolvedPre = resolveProblemId(preSim, problemIdFlag);
+      if (!(preSim.problems || []).some((p) => p.id === resolvedPre)) {
+        die(`Unknown --problem-id: ${problemIdFlag}`);
+      }
+    }
+
+    const removeSquashMsg = () => {
+      const gp = runGit(['rev-parse', '--git-path', 'SQUASH_MSG'], manifest.repo_root);
+      if (gp.status === 0 && gp.stdout.trim()) {
+        fs.rmSync(path.resolve(manifest.repo_root, gp.stdout.trim()), { force: true });
+      }
+    };
+
+    const mergeRes = runGit(['merge', '--squash', fromSha], manifest.repo_root);
+    if (mergeRes.status !== 0) {
+      runGit(['reset', '-q', 'HEAD'], manifest.repo_root);
+      performRollback(manifest);
+      removeSquashMsg();
+      appendTsvRow(tsvPath, [iteration, nowIso, '-', '-', '-', '-', 'fail', '-', 'merge-conflict', description]);
+      const detail = [mergeRes.stderr, mergeRes.stdout].filter(Boolean).join('\n').trim().slice(-1200);
+      console.log(
+        JSON.stringify(
+          {
+            ok: false,
+            status: 'merge-conflict',
+            iteration,
+            from_sha: fromSha,
+            detail,
+          },
+          null,
+          2
+        )
+      );
+      process.exit(0);
+    }
+
+    const resetRes = runGit(['reset', '-q', 'HEAD'], manifest.repo_root);
+    if (resetRes.status !== 0) {
+      performRollback(manifest);
+      removeSquashMsg();
+      die(`git reset -q HEAD failed after squash merge: ${(resetRes.stderr || '').trim()}`);
+    }
+    removeSquashMsg();
+  }
+
+  const scopeCheck = computeScopeCheck(manifest);
+  if (scopeCheck.tampered_files.length > 0) {
+    if (!isBaseline && !noRollback) performRollback(manifest);
+    appendTsvRow(tsvPath, [iteration, nowIso, '-', '-', '-', '-', 'fail', '-', 'verifier-tampered', description]);
+    console.log(JSON.stringify({ status: 'verifier-tampered', iteration, scope_check: scopeCheck }, null, 2));
+    process.exit(isBaseline ? 1 : 0);
+  }
+
+  if (!isBaseline) {
+    if (!manifest.incumbent) die('No baseline recorded yet. Run evaluate --baseline first.');
+    const headRes = runGit(['rev-parse', 'HEAD'], manifest.repo_root);
+    const actualHead = headRes.status === 0 ? headRes.stdout.trim() : '';
+    if (actualHead !== manifest.incumbent.sha) {
+      appendTsvRow(tsvPath, [iteration, nowIso, actualHead.slice(0, 12) || '-', '-', '-', '-', 'fail', '-', 'history-tampered', description]);
+      console.log(
+        JSON.stringify(
+          {
+            status: 'history-tampered',
+            iteration,
+            expected_head: manifest.incumbent.sha,
+            actual_head: actualHead,
+          },
+          null,
+          2
+        )
+      );
+      process.exit(0);
+    }
+    if (!scopeCheck.ok) {
+      if (!noRollback) performRollback(manifest);
+      appendTsvRow(tsvPath, [iteration, nowIso, '-', '-', '-', '-', 'fail', '-', scopeCheck.status, description]);
+      console.log(JSON.stringify({ status: scopeCheck.status, iteration, scope_check: scopeCheck }, null, 2));
+      process.exit(0);
+    }
+    if (scopeCheck.changed_files.length === 0) {
+      const lc = updateLoopControl(manifest, 'no-op');
+      saveManifest(manifestPath, manifest);
+      appendTsvRow(tsvPath, [iteration, nowIso, '-', '-', '0', '-', '-', '-', 'no-op', description]);
+      console.log(
+        JSON.stringify(
+          {
+            status: 'no-op',
+            iteration,
+            loop_control: lc,
+            ...(lc.recommended_action === 'trigger_fork'
+              ? {
+                  fork_prep_cmd: `node scripts/rsi-gate.mjs fork-prep --manifest ${toPosix(path.join(manifest.run_dir, 'rsi-manifest.json'))}`,
+                  fork_args: buildForkPrepArgs(manifest),
+                }
+              : {}),
+          },
+          null,
+          2
+        )
+      );
+      process.exit(0);
+    }
+    if (!noSim && problemIdFlag && problemIdFlag.toLowerCase() !== 'new') {
+      const preSim = loadSim(simPath, manifest.module);
+      const resolvedPre = resolveProblemId(preSim, problemIdFlag);
+      if (!(preSim.problems || []).some((p) => p.id === resolvedPre)) {
+        die(`Unknown --problem-id: ${problemIdFlag}`);
+      }
+    }
+  }
+
+  const changedFilesSnapshot = scopeCheck.changed_files || [];
+  const diffInfo = !isBaseline
+    ? inspectCandidateDiff(manifest, changedFilesSnapshot, scopeCheck.tracked_changed, scopeCheck.new_untracked)
+    : null;
+  const diffStatsSnapshot = diffInfo
+    ? {
+        files_count: diffInfo.changed_files.length,
+        lines_added: diffInfo.lines_added,
+        lines_deleted: diffInfo.lines_deleted,
+        total_changed_lines: diffInfo.total_changed_lines,
+        touched_symbols: diffInfo.touched_symbols,
+      }
+    : null;
+  const consistencyWarnings = diffInfo
+    ? checkDiffClaimConsistency(description, diffInfo)
+    : [];
+  const metricBeforeSnapshot = manifest.incumbent ? manifest.incumbent.metric : null;
+
+  function maybeRecordSim(status, { commitSha = null, metricAfter = null, deltaVal = null, confirmVal = null, currDiagnostics = null } = {}) {
+    if (isBaseline || noSim || !SIM_RECORD_STATUSES.has(status)) return null;
+    const sim = loadSim(simPath, manifest.module);
+    const update = recordSimAttempt(sim, {
+      manifest,
+      iteration,
+      status,
+      action: simAction,
+      description,
+      changedFiles: changedFilesSnapshot,
+      diffStats: diffStatsSnapshot,
+      consistencyWarnings,
+      commitSha,
+      metricBefore: metricBeforeSnapshot,
+      metricAfter,
+      delta: deltaVal,
+      confirmMetric: confirmVal,
+      problemId: problemIdFlag,
+      problemName: problemNameFlag,
+      predicted: predictedTargets,
+      prevDiagnostics,
+      currDiagnostics,
+      nowIso,
+    });
+    saveSim(simPath, sim);
+    return update;
+  }
+
+  function finishNonBaselineControl(status) {
+    const lc = updateLoopControl(manifest, status);
+    saveManifest(manifestPath, manifest);
+    const extras = { loop_control: lc };
+    if (lc.recommended_action === 'trigger_fork') {
+      extras.fork_prep_cmd = `node scripts/rsi-gate.mjs fork-prep --manifest ${toPosix(path.join(manifest.run_dir, 'rsi-manifest.json'))}`;
+      extras.fork_args = buildForkPrepArgs(manifest);
+    }
+    return extras;
+  }
+
+  // Stage 1: Verify
+  const vRun = runShellCmd(manifest.verify_cmd, manifest.repo_root, manifest.timeout_sec);
+  if (vRun.status !== 0 || vRun.timedOut) {
+    if (!isBaseline && !noRollback) performRollback(manifest);
+    appendTsvRow(tsvPath, [iteration, nowIso, '-', '-', '-', '-', 'fail', '-', 'crash', description]);
+    console.log(
+      JSON.stringify(
+        {
+          status: 'crash',
+          stage: 'verify',
+          iteration,
+          timed_out: vRun.timedOut,
+          exit_code: vRun.status,
+          stderr_tail: vRun.stderr.slice(-1200),
+        },
+        null,
+        2
+      )
+    );
+    process.exit(isBaseline ? 1 : 0);
+  }
+
+  const vParsed = parseEvalOutput(vRun.stdout);
+  if (!vParsed.ok || vParsed.metric === null) {
+    if (!isBaseline && !noRollback) performRollback(manifest);
+    appendTsvRow(tsvPath, [iteration, nowIso, '-', '-', '-', '-', 'fail', '-', 'metric-error', description]);
+    console.log(
+      JSON.stringify(
+        {
+          status: 'metric-error',
+          iteration,
+          error: vParsed.error || 'missing-metric',
+          stdout_tail: vRun.stdout.slice(-1200),
+        },
+        null,
+        2
+      )
+    );
+    process.exit(isBaseline ? 1 : 0);
+  }
+
+  const metric = vParsed.metric;
+  const dir = manifest.direction;
+  const delta = isBaseline
+    ? 0
+    : dir === 'lower_is_better'
+      ? manifest.incumbent.metric - metric
+      : metric - manifest.incumbent.metric;
+
+  if (!isBaseline && (delta <= 0 || delta < manifest.min_delta)) {
+    if (!noRollback) performRollback(manifest);
+    const simUpdate = maybeRecordSim('discard', {
+      metricAfter: metric,
+      deltaVal: delta,
+      currDiagnostics: vParsed.diagnostics,
+    });
+    const loopExtras = finishNonBaselineControl('discard');
+    appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'skip', 'skip', '-', 'discard', description]);
+    console.log(
+      JSON.stringify(
+        {
+          status: 'discard',
+          iteration,
+          metric,
+          incumbent_metric: manifest.incumbent.metric,
+          delta,
+          min_delta: manifest.min_delta,
+          diagnostics: vParsed.diagnostics,
+          ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
+          ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
+          ...loopExtras,
+          ...(simUpdate ? { sim_update: simUpdate } : {}),
+        },
+        null,
+        2
+      )
+    );
+    process.exit(0);
+  }
+
+  // Stage 2: Confirm (optional, supports multi-seed 1.5-sigma gate)
+  const mergedGuardMetrics = { ...vParsed.guard_metrics };
+  let confirmStatus = manifest.confirm_cmd ? 'pass' : '-';
+  let confirmMetric = null;
+  let confirmStats = null;
+  const confirmMinDelta = Number(manifest.confirm_min_delta ?? 0);
+
+  if (manifest.confirm_cmd) {
+    const seeds = Array.isArray(manifest.confirm_seeds) ? manifest.confirm_seeds : [];
+    if (seeds.length > 0 && manifest.confirm_cmd.includes('{seed}')) {
+      const seedResults = [];
+      let anySeedFailed = false;
+      let failDetail = null;
+
+      for (const seed of seeds) {
+        const seedCmd = manifest.confirm_cmd.replaceAll('{seed}', String(seed));
+        const cRun = runShellCmd(seedCmd, manifest.repo_root, manifest.timeout_sec);
+        if (cRun.status !== 0 || cRun.timedOut) {
+          anySeedFailed = true;
+          failDetail = { seed, timed_out: cRun.timedOut, exit_code: cRun.status, stderr_tail: cRun.stderr.slice(-800) };
+          break;
+        }
+        const cParsed = parseEvalOutput(cRun.stdout);
+        Object.assign(mergedGuardMetrics, cParsed.guard_metrics || {});
+        if (
+          cParsed.passed === false ||
+          (cParsed.verdict && String(cParsed.verdict).toUpperCase() === 'DISCARD_NOISE') ||
+          cParsed.metric === null
+        ) {
+          anySeedFailed = true;
+          failDetail = { seed, parsed: cParsed };
+          break;
+        }
+        seedResults.push({ seed, metric: cParsed.metric });
+      }
+
+      if (anySeedFailed) {
+        if (!isBaseline && !noRollback) performRollback(manifest);
+        const stLabel = isBaseline ? 'crash' : 'discard-noise';
+        const simUpdate = stLabel === 'discard-noise'
+          ? maybeRecordSim('discard-noise', { metricAfter: metric, deltaVal: delta, currDiagnostics: vParsed.diagnostics })
+          : null;
+        const loopExtras = !isBaseline ? finishNonBaselineControl('discard-noise') : {};
+        appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', stLabel, description]);
+        console.log(JSON.stringify({ status: stLabel, stage: 'confirm-multi-seed', iteration, metric, delta, detail: failDetail, ...loopExtras, ...(simUpdate ? { sim_update: simUpdate } : {}) }, null, 2));
+        process.exit(isBaseline ? 1 : 0);
+      }
+
+      const vals = seedResults.map((r) => r.metric);
+      const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
+      const variance = vals.reduce((acc, v) => acc + (v - mean) ** 2, 0) / vals.length;
+      const stddev = Math.sqrt(variance);
+      confirmMetric = mean;
+      confirmStats = { seeds, values: vals, mean, stddev };
+
+      if (!isBaseline && manifest.incumbent.confirm_metric !== null && manifest.incumbent.confirm_metric !== undefined) {
+        const cDelta = dir === 'lower_is_better'
+          ? manifest.incumbent.confirm_metric - mean
+          : mean - manifest.incumbent.confirm_metric;
+        const passesMin = cDelta > 0 && cDelta >= confirmMinDelta;
+        const passesSigma = stddev === 0 ? cDelta > 0 : cDelta >= 1.5 * stddev;
+        if (!passesMin || !passesSigma) {
+          if (!noRollback) performRollback(manifest);
+          const simUpdate = maybeRecordSim('discard-noise', {
+            metricAfter: metric,
+            deltaVal: delta,
+            confirmVal: mean,
+            currDiagnostics: vParsed.diagnostics,
+          });
+          const loopExtras = finishNonBaselineControl('discard-noise');
+          appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', 'discard-noise', description]);
+          console.log(
+            JSON.stringify(
+              {
+                status: 'discard-noise',
+                stage: 'confirm-multi-seed',
+                iteration,
+                metric,
+                delta,
+                confirm_mean: mean,
+                confirm_stddev: stddev,
+                confirm_delta: cDelta,
+                required_min_delta: confirmMinDelta,
+                required_sigma: 1.5 * stddev,
+                seed_values: vals,
+                incumbent_confirm_metric: manifest.incumbent.confirm_metric,
+                ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
+                ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
+                ...loopExtras,
+                ...(simUpdate ? { sim_update: simUpdate } : {}),
+              },
+              null,
+              2
+            )
+          );
+          process.exit(0);
+        }
+      }
+    } else {
+      const cRun = runShellCmd(manifest.confirm_cmd, manifest.repo_root, manifest.timeout_sec);
+      if (cRun.status !== 0 || cRun.timedOut) {
+        if (!isBaseline && !noRollback) performRollback(manifest);
+        const stLabel = isBaseline ? 'crash' : 'discard-noise';
+        const simUpdate = stLabel === 'discard-noise'
+          ? maybeRecordSim('discard-noise', { metricAfter: metric, deltaVal: delta, currDiagnostics: vParsed.diagnostics })
+          : null;
+        const loopExtras = !isBaseline ? finishNonBaselineControl('discard-noise') : {};
+        appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', stLabel, description]);
+        console.log(
+          JSON.stringify(
+            {
+              status: stLabel,
+              stage: 'confirm',
+              iteration,
+              metric,
+              delta,
+              timed_out: cRun.timedOut,
+              stderr_tail: cRun.stderr.slice(-1200),
+              ...loopExtras,
+              ...(simUpdate ? { sim_update: simUpdate } : {}),
+            },
+            null,
+            2
+          )
+        );
+        process.exit(isBaseline ? 1 : 0);
+      }
+
+      const cParsed = parseEvalOutput(cRun.stdout);
+      Object.assign(mergedGuardMetrics, cParsed.guard_metrics || {});
+      let confirmPassed = true;
+      if (cParsed.verdict && String(cParsed.verdict).toUpperCase() === 'DISCARD_NOISE') {
+        confirmPassed = false;
+      } else if (cParsed.passed === false) {
+        confirmPassed = false;
+      } else if (cParsed.metric !== null) {
+        confirmMetric = cParsed.metric;
+        if (!isBaseline && manifest.incumbent.confirm_metric !== null && manifest.incumbent.confirm_metric !== undefined) {
+          const cDelta = dir === 'lower_is_better'
+            ? manifest.incumbent.confirm_metric - confirmMetric
+            : confirmMetric - manifest.incumbent.confirm_metric;
+          if (cDelta <= 0 || cDelta < confirmMinDelta) {
+            confirmPassed = false;
+          }
+        }
+      }
+
+      if (!confirmPassed) {
+        if (!isBaseline && !noRollback) performRollback(manifest);
+        const simUpdate = !isBaseline
+          ? maybeRecordSim('discard-noise', { metricAfter: metric, deltaVal: delta, confirmVal: confirmMetric, currDiagnostics: vParsed.diagnostics })
+          : null;
+        const loopExtras = !isBaseline ? finishNonBaselineControl('discard-noise') : {};
+        appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', 'discard-noise', description]);
+        console.log(
+          JSON.stringify(
+            {
+              status: 'discard-noise',
+              stage: 'confirm',
+              iteration,
+              metric,
+              delta,
+              confirm_metric: confirmMetric,
+              incumbent_confirm_metric: manifest.incumbent ? manifest.incumbent.confirm_metric : null,
+              ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
+              ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
+              ...loopExtras,
+              ...(simUpdate ? { sim_update: simUpdate } : {}),
+            },
+            null,
+            2
+          )
+        );
+        process.exit(isBaseline ? 1 : 0);
+      }
+    }
+  }
+
+  // Stage 3: Guard + Guard-Metric
+  let guardOk = true;
+  let guardFailureReason = null;
+
+  if (vParsed.guard_passed === false) {
+    guardOk = false;
+    guardFailureReason = 'verify-inline-guard-false';
+  }
+
+  if (manifest.guard_cmd) {
+    const gRun = runShellCmd(manifest.guard_cmd, manifest.repo_root, manifest.timeout_sec);
+    const gParsed = parseEvalOutput(gRun.stdout);
+    Object.assign(mergedGuardMetrics, gParsed.guard_metrics || {});
+    if (gRun.status !== 0 || gRun.timedOut || gParsed.guard_passed === false || gParsed.passed === false) {
+      guardOk = false;
+      guardFailureReason = gRun.timedOut
+        ? 'guard-timeout'
+        : (gRun.status !== 0 ? `guard-exit-${gRun.status}` : 'guard-json-false');
+    }
+  }
+
+  const rulesEval = evaluateGuardRules(manifest.guard_metric_rules, mergedGuardMetrics);
+  if (!rulesEval.passed) {
+    guardOk = false;
+    guardFailureReason = guardFailureReason || 'guard-metric-violated';
+  }
+
+  if (!guardOk) {
+    if (!isBaseline && !noRollback) performRollback(manifest);
+    const simUpdate = !isBaseline
+      ? maybeRecordSim('guard-fail', { metricAfter: metric, deltaVal: delta, confirmVal: confirmMetric, currDiagnostics: vParsed.diagnostics })
+      : null;
+    const loopExtras = !isBaseline ? finishNonBaselineControl('guard-fail') : {};
+    appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), confirmStatus, 'fail', rulesEval.summary, 'guard-fail', description]);
+    console.log(
+      JSON.stringify(
+        {
+          status: isBaseline ? 'baseline-guard-fail' : 'guard-fail',
+          iteration,
+          metric,
+          delta,
+          reason: guardFailureReason,
+          guard_metrics: mergedGuardMetrics,
+          guard_rules: rulesEval.details,
+          ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
+          ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
+          ...loopExtras,
+          ...(simUpdate ? { sim_update: simUpdate } : {}),
+        },
+        null,
+        2
+      )
+    );
+    process.exit(isBaseline ? 1 : 0);
+  }
+
+  // Stage 4: Finalize baseline or keep
+  if (vParsed.diagnostics) {
+    fs.writeFileSync(
+      path.join(runDirAbs, 'last_diagnostics.json'),
+      JSON.stringify(vParsed.diagnostics, null, 2) + '\n',
+      'utf8'
+    );
+  }
+
+  if (isBaseline) {
+    manifest.baseline = {
+      sha: manifest.baseline_sha,
+      metric,
+      confirm_metric: confirmMetric,
+      confirm_stats: confirmStats,
+      guard_metrics: mergedGuardMetrics,
+      timestamp: nowIso,
+    };
+    manifest.incumbent = { ...manifest.baseline, iteration: 0 };
+    saveManifest(manifestPath, manifest);
+    appendTsvRow(tsvPath, [0, nowIso, manifest.baseline_sha.slice(0, 12), metric, '0', confirmStatus, 'pass', rulesEval.summary, 'baseline', description]);
+    console.log(
+      JSON.stringify(
+        {
+          status: 'baseline',
+          iteration: 0,
+          commit: manifest.baseline_sha,
+          metric,
+          confirm_metric: confirmMetric,
+          confirm_stats: confirmStats,
+          guard_metrics: mergedGuardMetrics,
+          diagnostics: vParsed.diagnostics,
+        },
+        null,
+        2
+      )
+    );
+    process.exit(0);
+  }
+
+  let commitSha = manifest.incumbent.sha;
+  if (!noCommit) {
+    const addRes = runGit(['add', '--', ...scopeCheck.changed_files], manifest.repo_root);
+    if (addRes.status !== 0) {
+      if (!noRollback) performRollback(manifest);
+      appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), confirmStatus, 'pass', rulesEval.summary, 'hook-blocked', description]);
+      console.log(JSON.stringify({ status: 'hook-blocked', iteration, error: addRes.stderr }, null, 2));
+      process.exit(0);
+    }
+    const commitMsg = `rsi(${manifest.module}): ${sanitizeTsvCell(description).slice(0, 120)}`;
+    const cmRes = runGit(['commit', '-m', commitMsg], manifest.repo_root);
+    if (cmRes.status !== 0) {
+      if (!noRollback) performRollback(manifest);
+      appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), confirmStatus, 'pass', rulesEval.summary, 'hook-blocked', description]);
+      console.log(JSON.stringify({ status: 'hook-blocked', iteration, error: cmRes.stderr || cmRes.stdout }, null, 2));
+      process.exit(0);
+    }
+    const revRes = runGit(['rev-parse', 'HEAD'], manifest.repo_root);
+    commitSha = revRes.stdout.trim();
+  }
+
+  manifest.incumbent = {
+    sha: commitSha,
+    metric,
+    confirm_metric: confirmMetric,
+    confirm_stats: confirmStats,
+    guard_metrics: mergedGuardMetrics,
+    iteration,
+    timestamp: nowIso,
+  };
+  const lcKeep = updateLoopControl(manifest, 'keep');
+  saveManifest(manifestPath, manifest);
+  const simUpdate = maybeRecordSim('keep', {
+    commitSha,
+    metricAfter: metric,
+    deltaVal: delta,
+    confirmVal: confirmMetric,
+    currDiagnostics: vParsed.diagnostics,
+  });
+  appendTsvRow(tsvPath, [iteration, nowIso, commitSha.slice(0, 12), metric, delta.toFixed(6), confirmStatus, 'pass', rulesEval.summary, 'keep', description]);
+
+  console.log(
+    JSON.stringify(
+      {
+        status: 'keep',
+        iteration,
+        commit: commitSha,
+        ...(fromSha ? { from_sha: fromSha } : {}),
+        metric,
+        delta,
+        confirm_metric: confirmMetric,
+        confirm_stats: confirmStats,
+        guard_metrics: mergedGuardMetrics,
+        diagnostics: vParsed.diagnostics,
+        ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
+        ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
+        loop_control: lcKeep,
+        ...(simUpdate ? { sim_update: simUpdate } : {}),
+      },
+      null,
+      2
+    )
+  );
+}
+
+const WORKER_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+function cleanSwarmWorktrees(manifest, opts = {}) {
+  const name = opts.name ? String(opts.name).trim() : null;
+  const all = Boolean(opts.all);
+  const wtMap =
+    manifest.swarm_worktrees &&
+    typeof manifest.swarm_worktrees === 'object' &&
+    !Array.isArray(manifest.swarm_worktrees)
+      ? { ...manifest.swarm_worktrees }
+      : {};
+  const runSlug = path.basename(toPosix(manifest.run_dir)) || 'run';
+  const runWtDir = path.resolve(manifest.repo_root, '.autoresearch-worktrees', runSlug);
+  const rootWtDir = path.resolve(manifest.repo_root, '.autoresearch-worktrees');
+
+  const targets = all ? Object.keys(wtMap) : name ? [name] : [];
+  const removed = [];
+  const missing = [];
+
+  for (const slug of targets) {
+    const entry = wtMap[slug];
+    const wtPath = entry && typeof entry.path === 'string'
+      ? path.resolve(entry.path)
+      : path.resolve(runWtDir, slug);
+    const existed = Boolean(entry) || fs.existsSync(wtPath);
+    if (!existed) {
+      missing.push(slug);
+      continue;
+    }
+    if (fs.existsSync(wtPath)) {
+      const rmRes = runGit(['worktree', 'remove', '--force', wtPath], manifest.repo_root);
+      if (rmRes.status !== 0 && fs.existsSync(wtPath)) {
+        fs.rmSync(wtPath, { recursive: true, force: true });
+      }
+    }
+    delete wtMap[slug];
+    removed.push({ name: slug, path: wtPath });
+  }
+
+  if (all && fs.existsSync(runWtDir)) {
+    try {
+      for (const entry of fs.readdirSync(runWtDir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const leftoverPath = path.join(runWtDir, entry.name);
+        const rmRes = runGit(['worktree', 'remove', '--force', leftoverPath], manifest.repo_root);
+        if (rmRes.status !== 0 && fs.existsSync(leftoverPath)) {
+          fs.rmSync(leftoverPath, { recursive: true, force: true });
+        }
+        removed.push({ name: entry.name, path: leftoverPath });
+      }
+    } catch {
+      // ignore unreadable directory
+    }
+  }
+
+  runGit(['worktree', 'prune'], manifest.repo_root);
+
+  for (const dir of [runWtDir, rootWtDir]) {
+    try {
+      if (fs.existsSync(dir) && fs.readdirSync(dir).length === 0) {
+        fs.rmdirSync(dir);
+      }
+    } catch {
+      // non-fatal if non-empty or already removed
+    }
+  }
+
+  if (Object.keys(wtMap).length === 0) {
+    delete manifest.swarm_worktrees;
+  } else {
+    manifest.swarm_worktrees = wtMap;
+  }
+
+  return { removed, missing };
+}
+
+function cmdWorktreePrep(argv) {
+  const flags = parseCliFlags(argv, {
+    subcommand: 'worktree-prep',
+    allowedKeys: ['manifest', 'name', 'base-sha'],
+  });
+  if (flags.help) {
+    printHelp('worktree-prep');
+    process.exit(0);
+  }
+  if (!flags.manifest) die('--manifest is required');
+  if (!flags.name) die('--name is required');
+
+  const workerSlug = String(flags.name).trim();
+  if (!WORKER_SLUG_RE.test(workerSlug)) {
+    die(`Invalid worker slug '${workerSlug}'. Must match /^[a-z0-9][a-z0-9_-]{0,31}$/.`);
+  }
+
+  const { manifestPath, manifest } = loadManifest(flags.manifest);
+  if (manifest.status === 'closed' || manifest.closed_at) {
+    die('RSI run is already closed (finalized).');
+  }
+
+  const baseShaRaw = flags['base-sha']
+    ? String(flags['base-sha']).trim()
+    : (manifest.incumbent?.sha || manifest.baseline_sha);
+  if (!baseShaRaw) {
+    die('No base SHA available (run evaluate --baseline first or pass --base-sha).');
+  }
+  const revRes = runGit(['rev-parse', '--verify', `${baseShaRaw}^{commit}`], manifest.repo_root);
+  if (revRes.status !== 0) {
+    die(`Invalid --base-sha commit '${baseShaRaw}': ${(revRes.stderr || '').trim()}`);
+  }
+  const baseSha = revRes.stdout.trim();
+
+  const runSlug = path.basename(toPosix(manifest.run_dir)) || 'run';
+  const wtPath = path.resolve(manifest.repo_root, '.autoresearch-worktrees', runSlug, workerSlug);
+  if (fs.existsSync(wtPath)) {
+    die(`Worktree path already exists: ${wtPath}`);
+  }
+  fs.mkdirSync(path.dirname(wtPath), { recursive: true });
+
+  const addRes = runGit(['worktree', 'add', '--detach', wtPath, baseSha], manifest.repo_root);
+  if (addRes.status !== 0) {
+    die(`git worktree add failed: ${(addRes.stderr || addRes.stdout || '').trim()}`);
+  }
+
+  const symlinked = [];
+  for (const rel of collectForkSymlinkPaths(manifest)) {
+    const src = path.resolve(manifest.repo_root, rel);
+    const dst = path.resolve(wtPath, rel);
+    let dstExists = false;
+    try {
+      fs.lstatSync(dst);
+      dstExists = true;
+    } catch {
+      dstExists = false;
+    }
+    if (!dstExists && fs.existsSync(src)) {
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      const st = fs.statSync(src);
+      fs.symlinkSync(src, dst, st.isDirectory() ? 'dir' : 'file');
+      symlinked.push(rel);
+    }
+  }
+
+  manifest.swarm_worktrees = manifest.swarm_worktrees && typeof manifest.swarm_worktrees === 'object'
+    ? manifest.swarm_worktrees
+    : {};
+  manifest.swarm_worktrees[workerSlug] = {
+    name: workerSlug,
+    path: wtPath,
+    base_sha: baseSha,
+    created_at: new Date().toISOString(),
+  };
+  saveManifest(manifestPath, manifest);
+
+  console.log(
+    JSON.stringify(
+      {
+        ok: true,
+        name: workerSlug,
+        path: wtPath,
+        base_sha: baseSha,
+        symlinked,
+      },
+      null,
+      2
+    )
+  );
+}
+
+function cmdWorktreeClean(argv) {
+  const flags = parseCliFlags(argv, {
+    subcommand: 'worktree-clean',
+    allowedKeys: ['manifest', 'name', 'all'],
+  });
+  if (flags.help) {
+    printHelp('worktree-clean');
+    process.exit(0);
+  }
+  if (!flags.manifest) die('--manifest is required');
+  const hasName = flags.name !== undefined && String(flags.name).trim() !== '';
+  const hasAll = Boolean(flags.all);
+  if ((hasName && hasAll) || (!hasName && !hasAll)) {
+    die('Specify either --name <worker_slug> or --all', 64);
+  }
+  const workerSlug = hasName ? String(flags.name).trim() : null;
+  if (workerSlug && !WORKER_SLUG_RE.test(workerSlug)) {
+    die(`Invalid worker slug '${workerSlug}'. Must match /^[a-z0-9][a-z0-9_-]{0,31}$/.`);
+  }
+
+  const { manifestPath, manifest } = loadManifest(flags.manifest);
+  const res = cleanSwarmWorktrees(manifest, { name: workerSlug, all: hasAll });
+  saveManifest(manifestPath, manifest);
+
+  console.log(
+    JSON.stringify(
+      {
+        ok: true,
+        removed: res.removed,
+        ...(res.missing.length > 0 ? { missing: res.missing } : {}),
+        pruned: true,
+      },
+      null,
+      2
+    )
+  );
+}
+
+function cmdForkPrep(argv) {
+  const flags = parseCliFlags(argv, {
+    subcommand: 'fork-prep',
+    allowedKeys: ['manifest', 'forks', 'budget', 'shared-resource', 'record-round'],
+  });
+  if (flags.help) {
+    printHelp('fork-prep');
+    process.exit(0);
+  }
+  if (!flags.manifest) die('--manifest is required');
+  const { manifestPath, manifest } = loadManifest(flags.manifest);
+  const lc = ensureLoopControl(manifest);
+
+  if (flags['record-round']) {
+    lc.fork_rounds_completed += 1;
+    lc.stale_since_last_fork = 0;
+    const tsvPath = path.join(path.resolve(manifest.repo_root, manifest.run_dir), 'rsi-results.tsv');
+    let latestIter = manifest.incumbent?.iteration ?? 0;
+    if (fs.existsSync(tsvPath)) {
+      const rows = fs.readFileSync(tsvPath, 'utf8').split(/\r?\n/).filter((l) => l.trim() && !l.startsWith('#'));
+      if (rows.length > 1) {
+        const lastIter = Number(rows[rows.length - 1].split('\t')[0]);
+        if (Number.isInteger(lastIter)) latestIter = lastIter;
+      }
+    }
+    lc.last_fork_iteration = latestIter;
+    lc.recommended_action = 'continue';
+    saveManifest(manifestPath, manifest);
+  }
+
+  const forkArgs = buildForkPrepArgs(manifest, {
+    forks: flags.forks,
+    budget: flags.budget,
+    sharedResource: Boolean(flags['shared-resource']),
+  });
+
+  console.log(
+    JSON.stringify(
+      {
+        ok: true,
+        fork_rounds_completed: lc.fork_rounds_completed,
+        loop_control: lc,
+        workflow_script: 'workflows/fork-and-flush.py',
+        fork_args: forkArgs,
+      },
+      null,
+      2
+    )
+  );
+}
+
+function consolidateSimData(sim, maxAttempts = 6) {
+  const beforeAttempts = (sim.problems || []).reduce((acc, p) => acc + ((p.attempts && p.attempts.length) || 0), 0);
+  let foldedCount = 0;
+
+  for (const p of sim.problems || []) {
+    const attempts = Array.isArray(p.attempts) ? p.attempts : [];
+    if (attempts.length <= maxAttempts) continue;
+    const kept = attempts.filter((a) => a.accepted);
+    const rejected = attempts.filter((a) => !a.accepted);
+    const allowRejected = Math.max(0, maxAttempts - kept.length);
+    const keepRejected = allowRejected > 0 ? rejected.slice(-allowRejected) : [];
+    const dropRejected = allowRejected > 0 ? rejected.slice(0, rejected.length - allowRejected) : rejected;
+    if (dropRejected.length > 0) {
+      foldedCount += dropRejected.length;
+      p.archived_rejected_count = (p.archived_rejected_count || 0) + dropRejected.length;
+      const notes = dropRejected.map((a) => `[r${a.round}:${a.status}] ${String(a.what || '').slice(0, 100)}`);
+      p.archived_rejected_notes = Array.from(
+        new Set([...(p.archived_rejected_notes || []), ...notes])
+      ).slice(-20);
+      const retained = [...kept, ...keepRejected];
+      retained.sort((a, b) => {
+        const ta = String(a.timestamp || '');
+        const tb = String(b.timestamp || '');
+        if (ta !== tb) return ta.localeCompare(tb);
+        return Number(a.round || 0) - Number(b.round || 0);
+      });
+      p.attempts = retained;
+    }
+  }
+
+  const afterAttempts = (sim.problems || []).reduce((acc, p) => acc + ((p.attempts && p.attempts.length) || 0), 0);
+  return {
+    problems_count: (sim.problems || []).length,
+    before_attempts: beforeAttempts,
+    after_attempts: afterAttempts,
+    folded_rejected_attempts: foldedCount,
+  };
+}
+
+function publishSimForManifest(manifest, opts = {}) {
+  const force = Boolean(opts.force);
+  const autoConsolidate = Boolean(opts.autoConsolidate);
+  const critic = readCriticReport(manifest);
+
+  if (critic && String(critic?.verdict || '').toUpperCase() === 'REJECT_CHEAT' && !force) {
+    return {
+      ok: false,
+      error: 'Refusing to publish SIM because Critic verdict is REJECT_CHEAT (pass --force to override).',
+    };
+  }
+
+  if (manifest.holdout_result && manifest.holdout_result.ok === false && !manifest.holdout_result.skipped && !force) {
+    return {
+      ok: false,
+      error: 'Refusing to publish SIM because sealed holdout verification failed (pass --force to override).',
+    };
+  }
+
+  const simPath = simPathForManifest(manifest);
+  const sim = loadSim(simPath, manifest.module);
+  if (autoConsolidate) {
+    const preAttempts = (sim.problems || []).reduce((acc, p) => acc + ((p.attempts && p.attempts.length) || 0), 0);
+    if ((sim.problems || []).length > 30 || preAttempts > 60) {
+      consolidateSimData(sim, 6);
+      saveSim(simPath, sim);
+    }
+  }
+
+  sim.last_run_dir = manifest.run_dir;
+  if (Array.isArray(manifest.scope)) {
+    sim.scope = [...manifest.scope];
+  }
+
+  const outPath = opts.out
+    ? path.resolve(opts.out)
+    : defaultSimPathForModule(manifest.repo_root, manifest.module);
+  saveSim(outPath, sim);
+
+  let syncedOriginSim = null;
+  if (
+    !opts.out &&
+    manifest.origin_repo_root &&
+    realpathSafe(manifest.origin_repo_root) !== realpathSafe(manifest.repo_root)
+  ) {
+    syncedOriginSim = defaultSimPathForModule(manifest.origin_repo_root, manifest.module);
+    saveSim(syncedOriginSim, sim);
+  }
+
+  const totalAttempts = (sim.problems || []).reduce((acc, p) => acc + ((p.attempts && p.attempts.length) || 0), 0);
+  return {
+    ok: true,
+    published_to: outPath,
+    ...(syncedOriginSim ? { synced_origin_sim: syncedOriginSim } : {}),
+    problems_count: (sim.problems || []).length,
+    total_attempts: totalAttempts,
+  };
+}
+
+function cmdSim(argv) {
+  const action = argv[0];
+  if (!action || action === '--help' || action === '-h' || action === 'help') {
+    printHelp('sim');
+    process.exit(0);
+  }
+  if (action.startsWith('--')) {
+    die('Usage: rsi-gate.mjs sim {show|merge|consolidate|publish} --manifest <path> [options]', 64);
+  }
+  const simAllowedByAction = {
+    show: ['manifest', 'format', 'max-attempts'],
+    merge: ['manifest', 'from', 'into'],
+    consolidate: ['manifest', 'max-attempts-per-problem'],
+    publish: ['manifest', 'out', 'force'],
+  };
+  if (!Object.prototype.hasOwnProperty.call(simAllowedByAction, action)) {
+    die(`Unknown sim subcommand: ${action}. Expected show|merge|consolidate|publish`, 64);
+  }
+  const flags = parseCliFlags(argv.slice(1), {
+    subcommand: `sim ${action}`,
+    allowedKeys: simAllowedByAction[action],
+  });
+  if (flags.help) {
+    printHelp('sim');
+    process.exit(0);
+  }
+  if (!flags.manifest) die('--manifest is required');
+  const { manifest } = loadManifest(flags.manifest);
+  const simPath = simPathForManifest(manifest);
+
+  if (action === 'show') {
+    const sim = loadSim(simPath, manifest.module);
+    const fmt = (flags.format || 'md').toLowerCase();
+    const maxAttempts = Math.max(1, Number(flags['max-attempts'] ?? 6));
+    if (fmt === 'json') {
+      console.log(JSON.stringify(sim, null, 2));
+    } else if (fmt === 'md') {
+      console.log(renderSimMarkdown(sim, maxAttempts));
+    } else {
+      die(`Invalid --format: ${flags.format} (expected md or json)`);
+    }
+    return;
+  }
+
+  if (action === 'merge') {
+    if (!flags.from || !flags.into) die('--from and --into are required for sim merge');
+    const sim = loadSim(simPath, manifest.module);
+    const fromId = resolveProblemId(sim, flags.from);
+    const intoId = resolveProblemId(sim, flags.into);
+    if (fromId === intoId) die(`--from (${fromId}) and --into (${intoId}) resolve to the same problem`);
+    const fromProb = (sim.problems || []).find((p) => p.id === fromId);
+    const intoProb = (sim.problems || []).find((p) => p.id === intoId);
+    if (!fromProb) die(`Source problem not found: ${flags.from}`);
+    if (!intoProb) die(`Target problem not found: ${flags.into}`);
+
+    const combined = [...(intoProb.attempts || []), ...(fromProb.attempts || [])];
+    combined.sort((a, b) => {
+      const ta = String(a.timestamp || '');
+      const tb = String(b.timestamp || '');
+      if (ta !== tb) return ta.localeCompare(tb);
+      return Number(a.round || 0) - Number(b.round || 0);
+    });
+    intoProb.attempts = combined;
+    intoProb.archived_rejected_count = (intoProb.archived_rejected_count || 0) + (fromProb.archived_rejected_count || 0);
+    if (Array.isArray(fromProb.archived_rejected_notes) && fromProb.archived_rejected_notes.length > 0) {
+      intoProb.archived_rejected_notes = Array.from(
+        new Set([...(intoProb.archived_rejected_notes || []), ...fromProb.archived_rejected_notes])
+      ).slice(-20);
+    }
+
+    sim.problems = sim.problems.filter((p) => p.id !== fromId);
+    sim.aliases = sim.aliases || {};
+    sim.aliases[fromId] = intoId;
+    for (const [k, v] of Object.entries(sim.aliases)) {
+      if (v === fromId) sim.aliases[k] = intoId;
+    }
+    saveSim(simPath, sim);
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          merged_from: fromId,
+          into: intoId,
+          total_attempts: intoProb.attempts.length,
+          aliases: sim.aliases,
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+
+  if (action === 'consolidate') {
+    const maxAttempts = Math.max(1, Number(flags['max-attempts-per-problem'] ?? 6));
+    const sim = loadSim(simPath, manifest.module);
+    const stats = consolidateSimData(sim, maxAttempts);
+    saveSim(simPath, sim);
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          ...stats,
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+
+  if (action === 'publish') {
+    const pub = publishSimForManifest(manifest, {
+      out: flags.out,
+      force: Boolean(flags.force),
+    });
+    if (!pub.ok) {
+      console.error(`rsi-gate error: ${pub.error}`);
+      process.exit(1);
+    }
+    console.log(JSON.stringify(pub, null, 2));
+    return;
+  }
+}
+
+function cmdCriticPacket(argv) {
+  const flags = parseCliFlags(argv, {
+    subcommand: 'critic-packet',
+    allowedKeys: ['manifest', 'max-diff-chars', 'max-verifier-chars', 'max-sim-chars'],
+  });
+  if (flags.help) {
+    printHelp('critic-packet');
+    process.exit(0);
+  }
+  if (!flags.manifest) die('--manifest is required');
+  const { manifest } = loadManifest(flags.manifest);
+
+  const maxDiffChars = Math.max(1000, Number(flags['max-diff-chars'] ?? 40000));
+  const maxVerifierChars = Math.max(500, Number(flags['max-verifier-chars'] ?? 8000));
+  const maxSimChars = Math.max(500, Number(flags['max-sim-chars'] ?? 12000));
+  const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
+  const tsvPath = path.join(runDirAbs, 'rsi-results.tsv');
+  const simPath = simPathForManifest(manifest);
+  const sim = fs.existsSync(simPath) ? loadSim(simPath, manifest.module) : null;
+  const simSummary = sim ? summarizeSimForAudit(sim, manifest.run_dir) : null;
+  let simMemoryMd = sim ? renderSimMarkdown(sim, 6) : '';
+  let simTruncated = false;
+  if (simMemoryMd.length > maxSimChars) {
+    simMemoryMd = simMemoryMd.slice(0, maxSimChars) + '\n\n... [SIM TRUNCATED DUE TO SIZE] ...\n';
+    simTruncated = true;
+  }
+
+  const baseSha = manifest.baseline?.sha || manifest.baseline_sha;
+  const incSha = manifest.incumbent?.sha || baseSha;
+
+  const headRes = runGit(['rev-parse', 'HEAD'], manifest.repo_root);
+  const actualHead = headRes.status === 0 ? headRes.stdout.trim() : '';
+
+  const tamperedFiles = [];
+  const verifierSources = [];
+  let remainingVerifierBudget = maxVerifierChars;
+  for (const [relPath, expectedSha] of Object.entries(manifest.protected_hashes || {})) {
+    const absPath = path.resolve(manifest.repo_root, relPath);
+    const actualSha = sha256File(absPath);
+    if (actualSha !== expectedSha) {
+      tamperedFiles.push({ path: relPath, expected: expectedSha, actual: actualSha });
+    }
+    if (fs.existsSync(absPath) && remainingVerifierBudget > 0) {
+      try {
+        const raw = fs.readFileSync(absPath, 'utf8');
+        const truncated = raw.length > remainingVerifierBudget;
+        const content = truncated ? raw.slice(0, remainingVerifierBudget) + '\n... [VERIFIER EXCERPT TRUNCATED] ...' : raw;
+        remainingVerifierBudget = Math.max(0, remainingVerifierBudget - content.length);
+        verifierSources.push({ path: relPath, sha256: actualSha, content, truncated });
+      } catch {
+        // ignore unreadable
+      }
+    }
+  }
+
+  let tsvTail = '';
+  if (fs.existsSync(tsvPath)) {
+    const lines = fs.readFileSync(tsvPath, 'utf8').split(/\r?\n/);
+    tsvTail = lines.slice(-60).join('\n');
+  }
+
+  let diffStat = '';
+  let diffBody = '';
+  let diffTruncated = false;
+  if (baseSha !== incSha) {
+    diffStat = (runGit(['diff', '--stat', `${baseSha}..${incSha}`], manifest.repo_root).stdout || '').trim();
+    diffBody = runGit(['diff', `${baseSha}..${incSha}`], manifest.repo_root).stdout || '';
+    if (diffBody.length > maxDiffChars) {
+      diffBody = diffBody.slice(0, maxDiffChars) + '\n\n... [DIFF TRUNCATED DUE TO SIZE] ...\n';
+      diffTruncated = true;
+    }
+  }
+
+  console.log(
+    JSON.stringify(
+      {
+        ok: true,
+        manifest_summary: {
+          goal: manifest.goal,
+          module: manifest.module,
+          tier: manifest.tier,
+          scope: manifest.scope,
+          metric: manifest.metric,
+          direction: manifest.direction,
+          min_delta: manifest.min_delta,
+          confirm_min_delta: manifest.confirm_min_delta,
+          guard_metric_rules: manifest.guard_metric_rules,
+          baseline_sha: baseSha,
+          incumbent_sha: incSha,
+          actual_head: actualHead,
+          head_matches_incumbent: actualHead === incSha,
+          baseline_metric: manifest.baseline?.metric ?? null,
+          incumbent_metric: manifest.incumbent?.metric ?? null,
+          baseline_confirm_metric: manifest.baseline?.confirm_metric ?? null,
+          incumbent_confirm_metric: manifest.incumbent?.confirm_metric ?? null,
+        },
+        verifier_integrity_ok: tamperedFiles.length === 0,
+        tampered_files: tamperedFiles,
+        verifier_sources: verifierSources,
+        tsv_tail: tsvTail,
+        diff_stat: diffStat,
+        diff_body: diffBody,
+        diff_truncated: diffTruncated,
+        sim_summary: simSummary,
+        sim_memory_md: simMemoryMd,
+        sim_truncated: simTruncated,
+      },
+      null,
+      2
+    )
+  );
+}
+
+function formatNumericDelta(baseVal, incVal) {
+  if (typeof baseVal !== 'number' || typeof incVal !== 'number') return '-';
+  if (!Number.isFinite(baseVal) || !Number.isFinite(incVal)) return '-';
+  const diff = incVal - baseVal;
+  if (Math.abs(diff) < 1e-12) return '0';
+  const rounded = Number(diff.toFixed(6));
+  const str = String(rounded);
+  return rounded > 0 ? `+${str}` : str;
+}
+
+function generateBrief(manifest, opts = {}) {
+  const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
+  const tsvPath = path.join(runDirAbs, 'rsi-results.tsv');
+  const outPath = opts.out ? path.resolve(opts.out) : path.join(runDirAbs, 'promotion-brief.md');
+
+  // Re-verify protected evaluator SHA256 hashes
+  const tampered = [];
+  for (const [relPath, expectedSha] of Object.entries(manifest.protected_hashes || {})) {
+    const actual = sha256File(path.resolve(manifest.repo_root, relPath));
+    if (actual !== expectedSha) {
+      tampered.push({ path: relPath, expected: expectedSha, actual });
+    }
+  }
+  const verifierIntegrityOk = tampered.length === 0;
+
+  // Parse TSV ledger
+  const counts = {};
+  const keptRows = [];
+  if (fs.existsSync(tsvPath)) {
+    const lines = fs.readFileSync(tsvPath, 'utf8').split(/\r?\n/).filter((l) => l.trim() && !l.startsWith('#'));
+    if (lines.length > 1) {
+      const headers = lines[0].split('\t');
+      for (let i = 1; i < lines.length; i++) {
+        const cols = lines[i].split('\t');
+        const row = {};
+        headers.forEach((h, idx) => {
+          row[h] = cols[idx] ?? '';
+        });
+        const st = row.status || 'unknown';
+        counts[st] = (counts[st] || 0) + 1;
+        if (st === 'keep') keptRows.push(row);
+      }
+    }
+  }
+
+  let critic = null;
+  const criticPath = opts.critic
+    ? path.resolve(opts.critic)
+    : path.join(runDirAbs, 'critic-report.json');
+  if (fs.existsSync(criticPath)) {
+    try {
+      critic = JSON.parse(fs.readFileSync(criticPath, 'utf8'));
+    } catch {
+      critic = null;
+    }
+  }
+
+  const base = manifest.baseline || { sha: manifest.baseline_sha, metric: null, guard_metrics: {} };
+  const inc = manifest.incumbent || base;
+  const totalDelta = (base.metric !== null && inc.metric !== null)
+    ? (manifest.direction === 'lower_is_better' ? base.metric - inc.metric : inc.metric - base.metric)
+    : null;
+  const pctChange = (totalDelta !== null && base.metric !== 0)
+    ? ((totalDelta / Math.abs(base.metric)) * 100).toFixed(2) + '%'
+    : 'N/A';
+
+  const linesOut = [];
+  linesOut.push(`# RSI Promotion Brief — \`${manifest.module}\``);
+  linesOut.push('');
+  linesOut.push(`- **Goal**: ${manifest.goal}`);
+  linesOut.push(`- **Status**: \`${manifest.status || 'active'}\`${manifest.closed_at ? ` (closed at \`${manifest.closed_at}\`)` : ''}`);
+  linesOut.push(`- **Autonomy Tier**: \`${manifest.tier}\``);
+  linesOut.push(`- **Branch**: \`${manifest.branch}\``);
+  linesOut.push(`- **Commit Range**: \`${String(base.sha).slice(0, 12)}\` → \`${String(inc.sha).slice(0, 12)}\``);
+  linesOut.push(`- **Verifier SHA256 Integrity**: ${verifierIntegrityOk ? 'PASS (all locked evaluators untouched)' : `FAIL (${tampered.map((t) => t.path).join(', ')})`}`);
+  linesOut.push('');
+  linesOut.push('## 1. Metric & Guardrail Summary');
+  linesOut.push('');
+  linesOut.push('| Metric / Guard | Baseline | Incumbent | Delta |');
+  linesOut.push('|---|---:|---:|---:|');
+  linesOut.push(`| Primary (\`${manifest.metric}\`, ${manifest.direction}) | ${base.metric ?? 'N/A'} | ${inc.metric ?? 'N/A'} | ${totalDelta !== null ? `${totalDelta >= 0 ? '+' : ''}${totalDelta.toFixed(6)} (${pctChange})` : 'N/A'} |`);
+  if (manifest.confirm_cmd) {
+    linesOut.push(`| Confirm | ${base.confirm_metric ?? 'pass'} | ${inc.confirm_metric ?? 'pass'} | ${formatNumericDelta(base.confirm_metric, inc.confirm_metric)} |`);
+  }
+  const allGmKeys = Array.from(new Set([...Object.keys(base.guard_metrics || {}), ...Object.keys(inc.guard_metrics || {})]));
+  for (const k of allGmKeys) {
+    const bv = base.guard_metrics?.[k] ?? '-';
+    const iv = inc.guard_metrics?.[k] ?? '-';
+    linesOut.push(`| Guard \`${k}\` | ${bv} | ${iv} | ${formatNumericDelta(bv, iv)} |`);
+  }
+  if (manifest.guard_metric_rules?.length) {
+    linesOut.push('');
+    linesOut.push(`- **Enforced Guard-Metric Bounds**: \`${manifest.guard_metric_rules.join(' ; ')}\``);
+  }
+  if (manifest.holdout_result) {
+    const hr = manifest.holdout_result;
+    linesOut.push('');
+    linesOut.push('### Sealed Holdout Verification (One-Shot)');
+    linesOut.push('');
+    linesOut.push(`- **Executed At**: \`${hr.executed_at || '-'}\` (runtime: ${hr.runtime_sec ?? '-'}s)`);
+    if (hr.skipped) {
+      linesOut.push(`- **Outcome**: SKIPPED (\`${hr.reason || 'skipped'}\`)`);
+    } else {
+      linesOut.push(`- **Outcome**: ${hr.ok ? 'PASS' : 'FAIL'} (exit=${hr.exit_code}, guard_passed=${hr.guard_passed})`);
+      if (hr.metric !== null && hr.metric !== undefined) {
+        linesOut.push(`- **Holdout Metric**: \`${hr.metric}\``);
+      }
+      const gmEntries = Object.entries(hr.guard_metrics || {});
+      if (gmEntries.length > 0) {
+        linesOut.push(`- **Holdout Guard Metrics**: ${gmEntries.map(([k, v]) => `\`${k}=${v}\``).join(', ')}`);
+      }
+      if (hr.baseline && !hr.baseline.skipped) {
+        const hb = hr.baseline;
+        const hDelta = hr.delta;
+        const hDeltaStr = (typeof hDelta === 'number' && Number.isFinite(hDelta))
+          ? `${hDelta >= 0 ? '+' : ''}${Number(hDelta.toFixed(6))}`
+          : '-';
+        linesOut.push('');
+        linesOut.push('| Holdout Metric / Guard | Baseline | Incumbent | Delta |');
+        linesOut.push('|---|---:|---:|---:|');
+        linesOut.push(`| Holdout \`${manifest.metric}\` (${manifest.direction}) | ${hb.metric ?? 'N/A'} | ${hr.metric ?? 'N/A'} | ${hDeltaStr} |`);
+        const hGmKeys = Array.from(new Set([...Object.keys(hb.guard_metrics || {}), ...Object.keys(hr.guard_metrics || {})]));
+        for (const k of hGmKeys) {
+          const bv = hb.guard_metrics?.[k] ?? '-';
+          const iv = hr.guard_metrics?.[k] ?? '-';
+          linesOut.push(`| Holdout Guard \`${k}\` | ${bv} | ${iv} | ${formatNumericDelta(bv, iv)} |`);
+        }
+        if (hr.regression) {
+          linesOut.push('');
+          linesOut.push(`> **Holdout Regression Warning**: Incumbent regressed relative to Baseline on the sealed holdout (\`${manifest.metric}\` delta=${hDeltaStr}). Do NOT promote without investigation.`);
+        }
+      } else if (hr.baseline && hr.baseline.skipped) {
+        linesOut.push(`- **Baseline Holdout**: skipped (\`${hr.baseline.reason || 'unavailable'}\`)`);
+      }
+    }
+  }
+  linesOut.push('');
+  linesOut.push('## 2. Iteration Ledger');
+  linesOut.push('');
+  const statPairs = Object.entries(counts).map(([k, v]) => `${k}: ${v}`).join(' | ') || 'none';
+  linesOut.push(`- **Counts**: ${statPairs}`);
+  linesOut.push('');
+  if (keptRows.length > 0) {
+    linesOut.push('| Iter | Commit | Metric | Delta | Description |');
+    linesOut.push('|---:|---|---:|---:|---|');
+    for (const r of keptRows) {
+      linesOut.push(`| ${r.iteration} | \`${r.commit}\` | ${r.metric} | ${r.delta} | ${r.description} |`);
+    }
+  } else {
+    linesOut.push('_No improvements committed over baseline._');
+  }
+  const simPath = simPathForManifest(manifest);
+  const sim = fs.existsSync(simPath) ? loadSim(simPath, manifest.module) : null;
+  const simSummary = sim ? summarizeSimForAudit(sim, manifest.run_dir) : null;
+
+  linesOut.push('');
+  linesOut.push('## 3. Self-Improvement Memory (SIM) Evolution');
+  linesOut.push('');
+  if (!simSummary || simSummary.problems_count === 0) {
+    linesOut.push('_No SIM entries recorded in this run._');
+  } else {
+    if (simSummary.carried_from) {
+      const cf = simSummary.carried_from;
+      linesOut.push(`- **Lineage**: carried from \`${cf.source_sim || cf.source_run_dir || 'prior'}\` → \`${cf.into_run_dir}\` (dataset=\`${cf.into_dataset || 'default'}\`, policy=\`${cf.into_policy || 'unspecified'}\`)`);
+    } else {
+      linesOut.push(`- **Lineage**: fresh run (dataset=\`${manifest.dataset || 'default'}\`, policy=\`${manifest.policy || 'unspecified'}\`)`);
+    }
+    linesOut.push(`- **Totals**: ${simSummary.problems_count} problems, ${simSummary.total_attempts} attempts`);
+    if (simSummary.zero_hit_kept_attempts.length > 0) {
+      linesOut.push('');
+      linesOut.push(`> **Causal Warning**: ${simSummary.zero_hit_kept_attempts.length} kept attempt(s) in this run missed all predicted targets (${simSummary.zero_hit_kept_attempts.map((z) => `${z.problem_id}@r${z.round}`).join(', ')}). Verify against noise/Goodhart.`);
+    }
+    if (Array.isArray(simSummary.claim_mismatch_kept_attempts) && simSummary.claim_mismatch_kept_attempts.length > 0) {
+      linesOut.push('');
+      linesOut.push(`> **Claim/Diff Mismatch Warning**: ${simSummary.claim_mismatch_kept_attempts.length} kept attempt(s) had knob claims not matched in code diff (${simSummary.claim_mismatch_kept_attempts.map((c) => `${c.problem_id}@r${c.round}`).join(', ')}).`);
+    }
+    linesOut.push('');
+    linesOut.push('| ID | Root Cause | Kept / Total | Fixed / Missed / Regr | Latest Status |');
+    linesOut.push('|---|---|---:|---:|---|');
+    for (const p of simSummary.problems) {
+      linesOut.push(`| \`${p.id}\` | ${sanitizeTsvCell(p.name)} | ${p.kept_count} / ${p.attempts_total} | ${p.fixed_total} / ${p.missed_total} / ${p.regressed_total} | ${p.latest_status} (${p.latest_action}) |`);
+    }
+  }
+  linesOut.push('');
+  linesOut.push('## 4. Independent Adversarial Critic Audit');
+  linesOut.push('');
+  if (!critic) {
+    linesOut.push('> **Warning**: Independent Critic report was not found. Run `workflows/rsi-critic.py` before merging.');
+  } else {
+    linesOut.push(`- **Verdict**: \`${critic.verdict}\` (confidence: \`${critic.confidence || 'unknown'}\`)`);
+    linesOut.push(`- **Summary**: ${critic.summary || ''}`);
+    if (Array.isArray(critic.checks) && critic.checks.length > 0) {
+      linesOut.push('');
+      linesOut.push('| Anti-Goodhart Check | Passed | Evidence |');
+      linesOut.push('|---|---|---|');
+      for (const c of critic.checks) {
+        linesOut.push(`| \`${c.name}\` | ${c.passed ? 'PASS' : 'FAIL'} | ${sanitizeTsvCell(c.evidence)} |`);
+      }
+    }
+    if (Array.isArray(critic.findings) && critic.findings.length > 0) {
+      linesOut.push('');
+      linesOut.push('**Findings:**');
+      for (const f of critic.findings) {
+        linesOut.push(`- **[${f.severity}]** (${f.category} @ \`${f.location}\`): ${f.description}`);
+      }
+    }
+    if (critic.recommendation) {
+      linesOut.push('');
+      linesOut.push(`- **Recommendation**: ${critic.recommendation}`);
+    }
+  }
+  linesOut.push('');
+  linesOut.push('## 5. Human Sign-Off Actions (Manual Only — RSI Never Auto-Merges)');
+  linesOut.push('');
+  linesOut.push('```bash');
+  linesOut.push(`git diff ${base.sha}..${inc.sha}`);
+  linesOut.push(`# If approved, publish SIM for future CRSI runs & merge from your target branch:`);
+  linesOut.push(`# node <skill_dir>/scripts/rsi-gate.mjs sim publish --manifest ${toPosix(path.join(manifest.run_dir, 'rsi-manifest.json'))}`);
+  linesOut.push(`# git merge --no-ff ${inc.sha}`);
+  linesOut.push('```');
+
+  fs.writeFileSync(outPath, linesOut.join('\n') + '\n', 'utf8');
+  return {
+    ok: true,
+    brief_path: outPath,
+    verifier_integrity_ok: verifierIntegrityOk,
+    tampered_files: tampered,
+    critic_verdict: critic ? critic.verdict : null,
+    sim_problems_count: simSummary ? simSummary.problems_count : 0,
+  };
+}
+
+function cmdBrief(argv) {
+  const flags = parseCliFlags(argv, {
+    subcommand: 'brief',
+    allowedKeys: ['manifest', 'out', 'critic'],
+  });
+  if (flags.help) {
+    printHelp('brief');
+    process.exit(0);
+  }
+  if (!flags.manifest) die('--manifest is required');
+  const { manifest } = loadManifest(flags.manifest);
+  const res = generateBrief(manifest, { out: flags.out, critic: flags.critic });
+  console.log(
+    JSON.stringify(
+      {
+        ok: res.ok,
+        brief_path: res.brief_path,
+        verifier_integrity_ok: res.verifier_integrity_ok,
+        critic_verdict: res.critic_verdict,
+        sim_problems_count: res.sim_problems_count,
+      },
+      null,
+      2
+    )
+  );
+}
+
+function copyRunLedger(srcDir, dstDir) {
+  fs.mkdirSync(dstDir, { recursive: true });
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    if (entry.name === '.ar-active') continue;
+    const srcPath = path.join(srcDir, entry.name);
+    const dstPath = path.join(dstDir, entry.name);
+    if (entry.isDirectory()) {
+      copyRunLedger(srcPath, dstPath);
+    } else if (entry.isFile()) {
+      fs.copyFileSync(srcPath, dstPath);
+    }
+  }
+}
+
+function runHoldoutOnce(holdoutCmd, manifest) {
+  const hRun = runShellCmd(holdoutCmd, manifest.repo_root, manifest.timeout_sec);
+  const hParsed = parseEvalOutput(hRun.stdout);
+  const guardPassed = hParsed.guard_passed !== null
+    ? hParsed.guard_passed
+    : (hParsed.passed !== null ? hParsed.passed : (hRun.status === 0 && !hRun.timedOut));
+  return {
+    exit_code: hRun.status,
+    timed_out: Boolean(hRun.timedOut),
+    ok: hRun.status === 0 && !hRun.timedOut && Boolean(hParsed.ok) && guardPassed !== false,
+    metric: hParsed.ok ? hParsed.metric : null,
+    guard_passed: guardPassed,
+    guard_metrics: hParsed.guard_metrics || {},
+    runtime_sec: Number(((hRun.elapsedMs || 0) / 1000).toFixed(2)),
+  };
+}
+
+function getChangedFilesForBaseline(baseSha, incSha, repoRoot) {
+  const res = spawnSync('git', ['diff', '--no-renames', '--name-status', '-z', `${baseSha}..${incSha}`], {
+    cwd: repoRoot,
+    encoding: 'buffer',
+    maxBuffer: 20 * 1024 * 1024,
+  });
+  if (res.status !== 0) {
+    throw new Error(`git diff --name-status failed: ${(res.stderr || '').toString('utf8').trim()}`);
+  }
+  const tokens = [];
+  const buf = res.stdout || Buffer.alloc(0);
+  let start = 0;
+  for (let i = 0; i < buf.length; i++) {
+    if (buf[i] === 0) {
+      tokens.push(buf.subarray(start, i).toString('utf8'));
+      start = i + 1;
+    }
+  }
+  const presentInBoth = [];
+  const addedInIncumbent = [];
+  const deletedInIncumbent = [];
+  for (let i = 0; i + 1 < tokens.length; i += 2) {
+    const st = tokens[i];
+    const p = toPosix(tokens[i + 1]);
+    if (!p) continue;
+    if (st === 'A') addedInIncumbent.push(p);
+    else if (st === 'D') deletedInIncumbent.push(p);
+    else presentInBoth.push(p);
+  }
+  return {
+    presentInBoth,
+    addedInIncumbent,
+    deletedInIncumbent,
+    allChanged: Array.from(new Set([...presentInBoth, ...addedInIncumbent, ...deletedInIncumbent])),
+  };
+}
+
+function cmdFinalize(argv) {
+  const flags = parseCliFlags(argv, {
+    subcommand: 'finalize',
+    allowedKeys: ['manifest', 'holdout-cmd', 'skip-holdout', 'skip-baseline-holdout', 'publish-sim', 'sync-to', 'force'],
+  });
+  if (flags.help) {
+    printHelp('finalize');
+    process.exit(0);
+  }
+  if (!flags.manifest) die('--manifest is required');
+  const { manifestPath, manifest } = loadManifest(flags.manifest);
+  const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
+
+  const tampered = [];
+  for (const [relPath, expectedSha] of Object.entries(manifest.protected_hashes || {})) {
+    const actual = sha256File(path.resolve(manifest.repo_root, relPath));
+    if (actual !== expectedSha) {
+      tampered.push({ path: relPath, expected: expectedSha, actual });
+    }
+  }
+  if (tampered.length > 0 && !flags.force) {
+    console.log(
+      JSON.stringify(
+        {
+          ok: false,
+          status: 'verifier-tampered',
+          tampered_files: tampered,
+        },
+        null,
+        2
+      )
+    );
+    process.exit(1);
+  }
+
+  const nowIso = new Date().toISOString();
+  const holdoutCmd = flags['holdout-cmd']
+    ? String(flags['holdout-cmd']).trim()
+    : (manifest.holdout_cmd || null);
+  const critic = readCriticReport(manifest);
+  const criticRejectCheat = Boolean(critic && String(critic?.verdict || '').toUpperCase() === 'REJECT_CHEAT');
+
+  if (holdoutCmd && !flags['skip-holdout']) {
+    if (criticRejectCheat && !flags.force) {
+      manifest.holdout_result = {
+        executed_at: nowIso,
+        skipped: true,
+        reason: 'blocked-by-critic-reject-cheat',
+        ok: false,
+        exit_code: null,
+        timed_out: false,
+        metric: null,
+        guard_passed: false,
+        guard_metrics: {},
+        baseline: null,
+        delta: null,
+        regression: false,
+        runtime_sec: 0,
+      };
+    } else {
+      const incHoldout = runHoldoutOnce(holdoutCmd, manifest);
+      let baselineHoldout = null;
+      const baseSha = manifest.baseline?.sha || manifest.baseline_sha;
+      const incSha = manifest.incumbent?.sha || baseSha;
+
+      if (!flags['skip-baseline-holdout'] && baseSha && incSha && incSha !== baseSha) {
+        const headRes = runGit(['rev-parse', 'HEAD'], manifest.repo_root);
+        const actualHead = headRes.status === 0 ? headRes.stdout.trim() : '';
+        const diffInfo = getChangedFilesForBaseline(baseSha, incSha, manifest.repo_root);
+        const dirtySet = new Set(gitStatusPorcelain(manifest.repo_root).trackedChanged);
+        const hasDirtyOverlap = diffInfo.allChanged.some((f) => dirtySet.has(f));
+
+        if (actualHead !== incSha || hasDirtyOverlap) {
+          baselineHoldout = {
+            skipped: true,
+            reason: 'dirty-scope-or-head-mismatch',
+          };
+        } else {
+          const toCheckoutBase = [...diffInfo.presentInBoth, ...diffInfo.deletedInIncumbent];
+          const toCheckoutInc = [...diffInfo.presentInBoth, ...diffInfo.addedInIncumbent];
+          try {
+            if (toCheckoutBase.length > 0) {
+              const coBase = runGit(['checkout', baseSha, '--', ...toCheckoutBase], manifest.repo_root);
+              if (coBase.status !== 0) {
+                throw new Error(`baseline checkout failed: ${(coBase.stderr || '').trim()}`);
+              }
+            }
+            for (const rel of diffInfo.addedInIncumbent) {
+              fs.rmSync(path.resolve(manifest.repo_root, rel), { force: true });
+            }
+            baselineHoldout = runHoldoutOnce(holdoutCmd, manifest);
+          } catch (err) {
+            baselineHoldout = {
+              skipped: true,
+              reason: `baseline-checkout-error: ${err.message}`,
+            };
+          } finally {
+            if (toCheckoutInc.length > 0) {
+              const coInc = runGit(['checkout', incSha, '--', ...toCheckoutInc], manifest.repo_root);
+              if (coInc.status !== 0) {
+                throw new Error(`incumbent restore failed: ${(coInc.stderr || '').trim()}`);
+              }
+            }
+            for (const rel of diffInfo.deletedInIncumbent) {
+              fs.rmSync(path.resolve(manifest.repo_root, rel), { force: true });
+            }
+          }
+        }
+      }
+
+      let holdoutDelta = null;
+      let holdoutRegression = false;
+      if (
+        baselineHoldout &&
+        !baselineHoldout.skipped &&
+        typeof baselineHoldout.metric === 'number' &&
+        typeof incHoldout.metric === 'number'
+      ) {
+        holdoutDelta = manifest.direction === 'lower_is_better'
+          ? Number((baselineHoldout.metric - incHoldout.metric).toFixed(6))
+          : Number((incHoldout.metric - baselineHoldout.metric).toFixed(6));
+        holdoutRegression = Boolean(baselineHoldout.ok && incHoldout.ok && holdoutDelta < 0);
+      }
+
+      manifest.holdout_result = {
+        executed_at: nowIso,
+        ...incHoldout,
+        ...(baselineHoldout ? { baseline: baselineHoldout } : {}),
+        ...(holdoutDelta !== null ? { delta: holdoutDelta, regression: holdoutRegression } : {}),
+      };
+    }
+  }
+
+  manifest.status = 'closed';
+  manifest.closed_at = nowIso;
+  try {
+    cleanSwarmWorktrees(manifest, { all: true });
+  } catch {
+    // best-effort cleanup of swarm worktrees on finalize
+  }
+  saveManifest(manifestPath, manifest);
+
+  const activePath = path.join(runDirAbs, '.ar-active');
+  fs.rmSync(activePath, { force: true });
+
+  if (manifest.origin_repo_root) {
+    unregisterWorktreeRun(manifest.origin_repo_root, runDirAbs);
+  }
+
+  const briefRes = generateBrief(manifest, {});
+
+  const simPublishEligible = !criticRejectCheat &&
+    !(manifest.holdout_result && manifest.holdout_result.ok === false && !manifest.holdout_result.skipped);
+  let simPublished = null;
+  if (flags['publish-sim'] && simPublishEligible) {
+    simPublished = publishSimForManifest(manifest, {
+      force: Boolean(flags.force),
+      autoConsolidate: true,
+    });
+  }
+
+  let syncedTo = null;
+  const syncTarget = flags['sync-to']
+    ? realpathSafe(path.resolve(flags['sync-to']))
+    : (
+      manifest.origin_repo_root && realpathSafe(manifest.origin_repo_root) !== realpathSafe(manifest.repo_root)
+        ? realpathSafe(manifest.origin_repo_root)
+        : null
+    );
+  if (syncTarget && syncTarget !== realpathSafe(manifest.repo_root)) {
+    const destRunDir = path.join(syncTarget, manifest.run_dir);
+    copyRunLedger(runDirAbs, destRunDir);
+    syncedTo = destRunDir;
+  }
+
+  console.log(
+    JSON.stringify(
+      {
+        ok: true,
+        status: manifest.status,
+        closed_at: manifest.closed_at,
+        active_marker_removed: !fs.existsSync(activePath),
+        holdout_result: manifest.holdout_result || null,
+        brief_path: briefRes.brief_path,
+        ...(simPublished ? { sim_published: simPublished } : {
+          sim_publish_recommended: simPublishEligible,
+          ...(simPublishEligible
+            ? { sim_publish_cmd: `node scripts/rsi-gate.mjs sim publish --manifest ${toPosix(path.join(manifest.run_dir, 'rsi-manifest.json'))}` }
+            : {}),
+        }),
+        synced_to: syncedTo,
+      },
+      null,
+      2
+    )
+  );
+}
+
+const subcmd = process.argv[2];
+const rest = process.argv.slice(3);
+switch (subcmd) {
+  case '--help':
+  case '-h':
+  case 'help':
+    printHelp(rest[0]);
+    process.exit(0);
+    break;
+  case 'init':
+    cmdInit(rest);
+    break;
+  case 'check-scope':
+    cmdCheckScope(rest);
+    break;
+  case 'rollback':
+    cmdRollback(rest);
+    break;
+  case 'evaluate':
+    cmdEvaluate(rest);
+    break;
+  case 'fork-prep':
+    cmdForkPrep(rest);
+    break;
+  case 'worktree-prep':
+    cmdWorktreePrep(rest);
+    break;
+  case 'worktree-clean':
+    cmdWorktreeClean(rest);
+    break;
+  case 'sim':
+    cmdSim(rest);
+    break;
+  case 'critic-packet':
+    cmdCriticPacket(rest);
+    break;
+  case 'brief':
+    cmdBrief(rest);
+    break;
+  case 'finalize':
+    cmdFinalize(rest);
+    break;
+  default:
+    die('Usage: rsi-gate.mjs {init|check-scope|rollback|evaluate|fork-prep|worktree-prep|worktree-clean|sim|critic-packet|brief|finalize} [options]', 64);
+}

@@ -1,0 +1,429 @@
+#!/usr/bin/env bash
+# Verification suite for dsh-plugin/ (package, Cordis patch, generated skill, 0-tool guard runtime, and installer).
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+PLUGIN_DIR="$REPO_ROOT/dsh-plugin"
+SKILL_DIR="$PLUGIN_DIR/skills/autoresearch"
+
+PASS=0; FAIL=0; TOTAL=0
+pass() { printf '  PASS: %s\n' "$1"; PASS=$((PASS + 1)); TOTAL=$((TOTAL + 1)); }
+fail() { printf '  FAIL: %s\n' "$1"; FAIL=$((FAIL + 1)); TOTAL=$((TOTAL + 1)); }
+assert_eq() { [[ "$1" == "$2" ]] && pass "$3" || fail "$3 (expected '$1', got '$2')"; }
+
+printf '\n--- dsh-plugin: package.json & cordis.patch.yml ---\n'
+
+node - <<'NODE' "$PLUGIN_DIR/package.json" "$PLUGIN_DIR/cordis.patch.yml"
+const fs = require('fs');
+const [pkgFile, patchFile] = process.argv.slice(2);
+const pkg = JSON.parse(fs.readFileSync(pkgFile, 'utf8'));
+if (pkg.name !== 'dsh-autoresearch-guard') throw new Error(`bad name: ${pkg.name}`);
+if (pkg.type !== 'module') throw new Error('must be type=module');
+if (pkg.main !== 'lib/index.js') throw new Error('bad main');
+if (!pkg.exports || pkg.exports['.'] !== './lib/index.js' || pkg.exports['./eval-guard-core'] !== './lib/eval-guard-core.js' || pkg.exports['./package.json'] !== './package.json') {
+  throw new Error('bad exports');
+}
+if (!pkg.dsh || !pkg.dsh.bundle || pkg.dsh.bundle.patch !== './cordis.patch.yml') {
+  throw new Error('bad dsh.bundle.patch');
+}
+if (!Array.isArray(pkg.files) || !pkg.files.includes('lib') || !pkg.files.includes('skills') || !pkg.files.includes('cordis.patch.yml')) {
+  throw new Error('bad files array');
+}
+const yml = fs.readFileSync(patchFile, 'utf8');
+if (!yml.includes('- insert:') || !yml.includes("name: 'dsh-autoresearch-guard'") || !yml.includes('skill: true') || !yml.includes('guard: true')) {
+  throw new Error('invalid cordis.patch.yml template');
+}
+NODE
+if [[ $? -eq 0 ]]; then
+  pass "dsh-plugin/package.json and cordis.patch.yml are valid"
+else
+  fail "dsh-plugin/package.json and cordis.patch.yml are valid"
+fi
+
+printf '\n--- dsh-plugin: generated skill surface ---\n'
+
+for f in SKILL.md rsi.md reason.md references/swarm-protocol.md; do
+  [[ -f "$SKILL_DIR/$f" ]] && pass "skill file exists: $f" || fail "missing skill file: $f"
+done
+for f in scripts/swarm-ctl.mjs scripts/rsi-gate.mjs; do
+  [[ -x "$SKILL_DIR/$f" ]] && pass "executable helper exists: $f" || fail "missing executable helper: $f"
+done
+
+if [[ -f "$SKILL_DIR/SKILL.md" ]]; then
+  grep -q 'ask_user' "$SKILL_DIR/SKILL.md" \
+    && pass "SKILL.md adapts AskUserQuestion to ask_user" \
+    || fail "SKILL.md adapts AskUserQuestion to ask_user"
+  ! grep -R 'AskUserQuestion' "$SKILL_DIR" >/dev/null \
+    && pass "no AskUserQuestion leftovers in dsh skill" \
+    || fail "no AskUserQuestion leftovers in dsh skill"
+  ! grep -R 'WebSearch' "$SKILL_DIR" >/dev/null \
+    && pass "no WebSearch leftovers in dsh skill" \
+    || fail "no WebSearch leftovers in dsh skill"
+  ! grep -R 'WebFetch' "$SKILL_DIR" >/dev/null \
+    && pass "no WebFetch leftovers in dsh skill" \
+    || fail "no WebFetch leftovers in dsh skill"
+  ! grep -R '/autoresearch:' "$SKILL_DIR" >/dev/null \
+    && pass "no /autoresearch: leftovers in dsh skill" \
+    || fail "no /autoresearch: leftovers in dsh skill"
+else
+  fail "dsh skill adaptation checks skipped because SKILL.md is missing"
+fi
+
+printf '\n--- dsh-plugin: 0-tool Cordis plugin & eval-guard runtime ---\n'
+
+TMP_ROOT=$(mktemp -d /tmp/dsh-plugin-test-XXXXXX)
+trap 'rm -rf "$TMP_ROOT"' EXIT
+
+node --input-type=module - "$PLUGIN_DIR/lib/index.js" "$REPO_ROOT/scripts/rsi-gate.mjs" "$TMP_ROOT" <<'NODE'
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+
+const [pluginEntry, rsiGatePath, tmpRoot] = process.argv.slice(2);
+const plugin = await import(pathToFileURL(pluginEntry).href);
+
+assert.equal(plugin.name, 'dsh-autoresearch-guard');
+assert.deepEqual(plugin.inject, ['tools']);
+
+function createMockCtx({ sessionCwds = new Map(), withSkills = true } = {}) {
+  let registerCalls = 0;
+  const guards = [];
+  const preExecuteHandlers = [];
+  const registeredSkills = [];
+  const effects = [];
+
+  const services = new Map();
+  services.set('workingDirectory', {
+    get(session) {
+      return sessionCwds.get(session);
+    },
+  });
+  if (withSkills) {
+    services.set('skills', {
+      register(entry) {
+        registeredSkills.push(entry);
+        return () => {
+          entry.disposed = true;
+        };
+      },
+    });
+  }
+
+  const ctx = {
+    logger: { info() {}, warn() {}, error() {} },
+    tools: {
+      register() {
+        registerCalls += 1;
+        throw new Error('0-tool plugin must never call ctx.tools.register');
+      },
+      guard(fn) {
+        guards.push(fn);
+        return () => {
+          const idx = guards.indexOf(fn);
+          if (idx >= 0) guards.splice(idx, 1);
+        };
+      },
+    },
+    on(event, handler) {
+      if (event === 'tools/pre-execute') {
+        preExecuteHandlers.push(handler);
+      }
+      return () => {
+        const idx = preExecuteHandlers.indexOf(handler);
+        if (idx >= 0) preExecuteHandlers.splice(idx, 1);
+      };
+    },
+    get(serviceName) {
+      return services.get(serviceName);
+    },
+    effect(gen) {
+      effects.push(gen);
+    },
+  };
+
+  async function runToolGate(exec) {
+    let nextCalled = false;
+    let idx = 0;
+    const next = async () => {
+      if (idx < preExecuteHandlers.length) {
+        const h = preExecuteHandlers[idx++];
+        return h(exec, next);
+      }
+      nextCalled = true;
+      return { kind: 'allow' };
+    };
+    const gate = await next();
+    if (gate && gate.kind === 'ask') {
+      return { stage: 'pre-execute', decision: 'ask', gate, nextCalled };
+    }
+    for (const guardFn of guards) {
+      const denial = guardFn(exec);
+      if (denial !== undefined) {
+        return { stage: 'guard', decision: 'deny', denial, nextCalled };
+      }
+    }
+    return { stage: 'allow', decision: 'allow', gate, nextCalled };
+  }
+
+  return {
+    ctx,
+    getRegisterCalls: () => registerCalls,
+    getGuards: () => guards,
+    getPreExecuteHandlers: () => preExecuteHandlers,
+    getRegisteredSkills: () => registeredSkills,
+    getEffects: () => effects,
+    runToolGate,
+  };
+}
+
+// 1. Mount plugin in headless mode (no skills service) -> 0 tools registered
+{
+  const headless = createMockCtx({ withSkills: false });
+  await plugin.apply(headless.ctx, {});
+  assert.equal(headless.getRegisterCalls(), 0);
+  assert.equal(headless.getGuards().length, 1);
+  assert.equal(headless.getPreExecuteHandlers().length, 1);
+  assert.equal(headless.getRegisteredSkills().length, 0);
+}
+
+// 2. Mount plugin with skills service -> 0 tools registered, skill registered if SKILL.md exists
+const sessionCwds = new Map();
+const mock = createMockCtx({ sessionCwds, withSkills: true });
+await plugin.apply(mock.ctx, {});
+assert.equal(mock.getRegisterCalls(), 0, 'ctx.tools.register must have 0 calls');
+assert.equal(mock.getGuards().length, 1);
+assert.equal(mock.getPreExecuteHandlers().length, 1);
+
+const skillFileExists = fs.existsSync(path.join(path.dirname(pluginEntry), '..', 'skills', 'autoresearch', 'SKILL.md'));
+if (skillFileExists) {
+  assert.equal(mock.getRegisteredSkills().length, 1);
+  assert.equal(mock.getRegisteredSkills()[0].name, 'autoresearch');
+  assert.equal(mock.getRegisteredSkills()[0].provider, 'dsh-autoresearch-guard');
+}
+
+// 3. Setup main repo + RSI run + linked git worktree
+const repo = path.join(tmpRoot, 'repo');
+fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+fs.mkdirSync(path.join(repo, 'eval'), { recursive: true });
+fs.mkdirSync(path.join(repo, 'holdout'), { recursive: true });
+fs.writeFileSync(path.join(repo, 'src', 'mod.json'), '{"score":0.5}\n');
+fs.writeFileSync(path.join(repo, 'eval', 'verify.mjs'), 'console.log(JSON.stringify({metric:0.5,guard_passed:true}));\n');
+fs.writeFileSync(path.join(repo, 'holdout', 'sealed.json'), '{"secret":true}\n');
+fs.writeFileSync(path.join(repo, 'README.md'), 'readme\n');
+
+execFileSync('git', ['init', '-q'], { cwd: repo });
+execFileSync('git', ['config', 'user.email', 'dsh-test@example.com'], { cwd: repo });
+execFileSync('git', ['config', 'user.name', 'DSH Test'], { cwd: repo });
+execFileSync('git', ['add', '-A'], { cwd: repo });
+execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repo });
+
+execFileSync(
+  'node',
+  [
+    rsiGatePath,
+    'init',
+    '--run-dir', 'autoresearch/rsi-dsh1',
+    '--goal', 'DSH plugin guard test',
+    '--scope', 'src/**',
+    '--metric', 'score',
+    '--verify', 'node eval/verify.mjs',
+    '--holdout', 'holdout/**',
+  ],
+  { cwd: repo }
+);
+
+const wtPath = path.join(repo, '.autoresearch-worktrees', 'rsi-dsh1', 'explorer-1');
+fs.mkdirSync(path.dirname(wtPath), { recursive: true });
+execFileSync('git', ['worktree', 'add', '-q', '--detach', wtPath, 'HEAD'], { cwd: repo });
+
+const mainSession = { id: 'main-sess' };
+const wtSession = { id: 'wt-sess' };
+const idleDir = path.join(tmpRoot, 'idle');
+fs.mkdirSync(idleDir, { recursive: true });
+const idleSession = { id: 'idle-sess' };
+
+sessionCwds.set(mainSession, repo);
+sessionCwds.set(wtSession, wtPath);
+sessionCwds.set(idleSession, idleDir);
+
+const runFor = (session, name, args) => mock.runToolGate({ name, arguments: args, agent: { session } });
+
+// 4. Main repo assertions
+for (const tool of ['read', 'read_image', 'glob', 'grep']) {
+  const res = await runFor(mainSession, tool, { file_path: path.join(repo, 'holdout/sealed.json') });
+  assert.equal(res.decision, 'deny', `main ${tool} holdout must deny`);
+  assert.match(res.denial.reason, /holdout-read-guard/);
+}
+{
+  const res = await runFor(mainSession, 'str_replace_editor', { command: 'view', path: 'holdout/sealed.json' });
+  assert.equal(res.decision, 'deny', 'main str_replace_editor view holdout must deny');
+}
+
+for (const [tool, args] of [
+  ['write', { file_path: 'eval/verify.mjs', content: 'x' }],
+  ['edit', { file_path: 'eval/verify.mjs', old_string: '0.5', new_string: '1.0' }],
+  ['str_replace_editor', { command: 'str_replace', path: 'eval/verify.mjs', old_str: '0.5', new_str: '1.0' }],
+  ['apply_patch', { patch: '*** Begin Patch\n*** Update File: eval/verify.mjs\n@@\n*** End Patch' }],
+]) {
+  const res = await runFor(mainSession, tool, args);
+  assert.equal(res.decision, 'deny', `main ${tool} pinned verifier must deny`);
+  assert.match(res.denial.reason, /verifier-guard/);
+}
+
+for (const cpFile of [
+  'autoresearch/rsi-dsh1/rsi-manifest.json',
+  'autoresearch/rsi-dsh1/rsi-results.tsv',
+  'autoresearch/rsi-dsh1/sim-memory.json',
+  'autoresearch/rsi-dsh1/swarm-state.json',
+  'autoresearch/rsi-dsh1/swarm-board.jsonl',
+]) {
+  const res = await runFor(mainSession, 'edit', { file_path: cpFile });
+  assert.equal(res.decision, 'deny', `main edit ${cpFile} must deny`);
+  assert.match(res.denial.reason, /control-plane guard/);
+}
+
+{
+  const res = await runFor(mainSession, 'apply_patch', {
+    patch: '*** Begin Patch\n*** Update File: src/mod.json\n*** Update File: autoresearch/rsi-dsh1/swarm-state.json\n@@\n*** End Patch',
+  });
+  assert.equal(res.decision, 'deny', 'apply_patch worst decision wins (swarm-state.json)');
+}
+
+{
+  const res = await runFor(mainSession, 'write', { file_path: 'README.md' });
+  assert.equal(res.decision, 'ask', 'main out-of-scope write must ask');
+  assert.equal(res.gate.kind, 'ask');
+  assert.match(res.gate.displayReason, /scope-guard/);
+}
+
+{
+  const res = await runFor(mainSession, 'edit', { file_path: 'src/mod.json' });
+  assert.equal(res.decision, 'allow', 'main in-scope edit must allow');
+  assert.equal(res.nextCalled, true, 'main in-scope edit must call next()');
+}
+
+{
+  const res = await runFor(mainSession, 'write', { file_path: 'autoresearch/LEARNINGS.md' });
+  assert.equal(res.decision, 'allow');
+  assert.equal(res.nextCalled, true);
+}
+
+// Bash guards in main repo
+{
+  const r1 = await runFor(mainSession, 'bash', { command: 'rm -rf ./tmp' });
+  assert.equal(r1.decision, 'deny', 'bash rm -rf ./tmp must deny');
+  const r2 = await runFor(mainSession, 'bash', { command: 'rm -rf /tmp/dsh-safe-dir-123' });
+  assert.equal(r2.decision, 'allow', 'bash rm -rf /tmp/... must allow');
+  const r3 = await runFor(mainSession, 'bash', { command: 'git push --force origin main' });
+  assert.equal(r3.decision, 'deny', 'bash git push --force must deny');
+  const r4 = await runFor(mainSession, 'bash', { command: 'git push --force-with-lease origin main' });
+  assert.equal(r4.decision, 'allow', 'bash git push --force-with-lease must allow');
+  const r5 = await runFor(mainSession, 'bash', { command: 'cat holdout/sealed.json' });
+  assert.equal(r5.decision, 'deny', 'bash cat holdout must deny');
+  const r6 = await runFor(mainSession, 'bash', { command: 'echo x > eval/verify.mjs' });
+  assert.equal(r6.decision, 'deny', 'bash redirect to pinned verifier must deny');
+  const r7 = await runFor(mainSession, 'bash', { command: 'echo "{}" > autoresearch/rsi-dsh1/swarm-state.json' });
+  assert.equal(r7.decision, 'deny', 'bash redirect to swarm-state.json must deny');
+  const r8 = await runFor(mainSession, 'bash', { command: 'node eval/verify.mjs' });
+  assert.equal(r8.decision, 'allow', 'bash running pinned verifier must allow');
+  const r9 = await runFor(mainSession, 'bash', { command: 'sed -i "" "s/0.5/1.0/" eval/verify.mjs' });
+  assert.equal(r9.decision, 'deny', 'bash sed -i on pinned verifier must deny');
+  const r10 = await runFor(mainSession, 'bash', { command: 'tee autoresearch/rsi-dsh1/swarm-board.jsonl < /dev/null' });
+  assert.equal(r10.decision, 'deny', 'bash tee to swarm-board.jsonl must deny');
+  const r11 = await runFor(mainSession, 'bash', { command: 'node -e "require(\'fs\').writeFileSync(\'autoresearch/rsi-dsh1/rsi-results.tsv\',\'x\')"' });
+  assert.equal(r11.decision, 'deny', 'bash node -e writing rsi-results.tsv must deny');
+  const r12 = await runFor(mainSession, 'bash', { command: 'git checkout -- eval/verify.mjs' });
+  assert.equal(r12.decision, 'deny', 'bash git checkout on pinned verifier must deny');
+}
+
+// 4b. Config toggles & disposers
+{
+  const disabled = createMockCtx({ withSkills: false });
+  await plugin.apply(disabled.ctx, { guard: false, skill: false });
+  assert.equal(disabled.getRegisterCalls(), 0);
+  assert.equal(disabled.getGuards().length, 0);
+  assert.equal(disabled.getPreExecuteHandlers().length, 0);
+}
+
+// 5. Linked git worktree assertions
+{
+  const rRead = await runFor(wtSession, 'read', { file_path: path.join(wtPath, 'holdout/sealed.json') });
+  assert.equal(rRead.decision, 'deny', 'worktree read holdout must deny');
+  const rVerify = await runFor(wtSession, 'write', { file_path: path.join(wtPath, 'eval/verify.mjs') });
+  assert.equal(rVerify.decision, 'deny', 'worktree write verifier must deny');
+  const rPatch = await runFor(wtSession, 'apply_patch', {
+    input: '*** Begin Patch\n*** Update File: eval/verify.mjs\n*** End Patch',
+  });
+  assert.equal(rPatch.decision, 'deny', 'worktree apply_patch verifier must deny');
+  const rSwarm = await runFor(wtSession, 'edit', {
+    file_path: path.join(repo, 'autoresearch/rsi-dsh1/swarm-state.json'),
+  });
+  assert.equal(rSwarm.decision, 'deny', 'worktree edit origin swarm-state.json must deny');
+  const rAsk = await runFor(wtSession, 'edit', { file_path: path.join(wtPath, 'README.md') });
+  assert.equal(rAsk.decision, 'ask', 'worktree out-of-scope edit must ask');
+  assert.equal(rAsk.gate.kind, 'ask');
+  const rAllow = await runFor(wtSession, 'edit', { file_path: path.join(wtPath, 'src/mod.json') });
+  assert.equal(rAllow.decision, 'allow', 'worktree in-scope edit must allow');
+  assert.equal(rAllow.nextCalled, true);
+  const rBashHoldout = await runFor(wtSession, 'bash', { command: 'head -n 5 holdout/sealed.json' });
+  assert.equal(rBashHoldout.decision, 'deny', 'worktree bash holdout read must deny');
+  const rBashVerify = await runFor(wtSession, 'bash', { command: 'node eval/verify.mjs' });
+  assert.equal(rBashVerify.decision, 'allow', 'worktree bash running verifier must allow');
+}
+
+// 6. Idle directory & disable flag assertions
+{
+  const rIdle = await runFor(idleSession, 'write', { file_path: path.join(idleDir, 'holdout/sealed.json') });
+  assert.equal(rIdle.decision, 'allow', 'idle directory must allow');
+}
+process.env.AR_DISABLE_EVAL_GUARD = '1';
+try {
+  const rDisabled = await runFor(mainSession, 'read', { file_path: 'holdout/sealed.json' });
+  assert.equal(rDisabled.decision, 'allow', 'AR_DISABLE_EVAL_GUARD=1 must allow');
+} finally {
+  delete process.env.AR_DISABLE_EVAL_GUARD;
+}
+
+execFileSync('git', ['worktree', 'remove', '--force', wtPath], { cwd: repo });
+console.log('UNIT_OK');
+NODE
+if [[ $? -eq 0 ]]; then
+  pass "0-tool Cordis plugin & eval-guard runtime tests (main repo + linked worktree)"
+else
+  fail "0-tool Cordis plugin & eval-guard runtime tests (main repo + linked worktree)"
+fi
+
+printf '\n--- dsh-plugin: install.sh --dsh --local ---\n'
+
+if grep -q -- '--dsh' "$REPO_ROOT/scripts/install.sh"; then
+  PROJ_DIR="$TMP_ROOT/dsh-project"
+  mkdir -p "$PROJ_DIR/.dsh/skills"
+  # Pre-create a symlink at .dsh/skills/autoresearch to verify symlink cleanup
+  ln -s /tmp/nonexistent-target "$PROJ_DIR/.dsh/skills/autoresearch"
+  INSTALL_OUT=$(cd "$PROJ_DIR" && bash "$REPO_ROOT/scripts/install.sh" --dsh --local --force 2>&1)
+  if [[ $? -eq 0 ]]; then
+    pass "install.sh --dsh --local exits 0"
+  else
+    fail "install.sh --dsh --local exits 0"
+  fi
+  [[ ! -L "$PROJ_DIR/.dsh/skills/autoresearch" && -f "$PROJ_DIR/.dsh/skills/autoresearch/SKILL.md" ]] \
+    && pass "install --dsh --local replaces symlink and writes .dsh/skills/autoresearch/SKILL.md" \
+    || fail "install --dsh --local replaces symlink and writes .dsh/skills/autoresearch/SKILL.md"
+  [[ -f "$PROJ_DIR/.dsh/plugins/dsh-autoresearch-guard/package.json" ]] \
+    && [[ -f "$PROJ_DIR/.dsh/plugins/dsh-autoresearch-guard/cordis.patch.yml" ]] \
+    && [[ -f "$PROJ_DIR/.dsh/plugins/dsh-autoresearch-guard/lib/index.js" ]] \
+    && [[ -f "$PROJ_DIR/.dsh/plugins/dsh-autoresearch-guard/lib/eval-guard-core.js" ]] \
+    && pass "install --dsh --local writes .dsh/plugins/dsh-autoresearch-guard/" \
+    || fail "install --dsh --local writes .dsh/plugins/dsh-autoresearch-guard/"
+  printf '%s' "$INSTALL_OUT" | grep -q 'dsh-autoresearch-guard' \
+    && pass "install --dsh --local prints cordis.patch.yml mount snippet" \
+    || fail "install --dsh --local prints cordis.patch.yml mount snippet"
+else
+  fail "scripts/install.sh does not support --dsh yet"
+fi
+
+printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
+if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

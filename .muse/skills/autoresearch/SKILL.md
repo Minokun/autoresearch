@@ -1,7 +1,7 @@
 ---
 name: autoresearch
 description: "Autonomous iteration & RSI (Recursive Self-Improvement) loop: 4-gate readiness audit, immutable verifier lock, Self-Improvement Memory (SIM), modify, verify, keep/discard, and adversarial critic review against any metric"
-version: 2.3.04
+version: 2.3.05
 ---
 
 # Autoresearch — Autonomous Goal-directed Iteration
@@ -70,6 +70,10 @@ The commands are user-typed only, so the model loads them from here instead of i
 | `--no-fork` | Metric loops | Disable fork-and-flush rounds |
 | `Forks: K` | Metric loops | Branches per fork-and-flush round (default 4; 2 when Verify is slow or uses a shared resource) |
 | `Guided: R` | Metric loops | Fraction of fork branches given an Advisor-assigned experiment (default 0.5; 0 = all random) |
+| `--swarm` | `rsi`, metric loops, `reason`, `predict`, `probe` (`--mode autonomous`), `security`, `debug`, `fix`, `improve` | Explicit alias for Tri-Mode Swarm v2 orchestration (already **ON by default** on Swarm-capable hosts; `references/swarm-protocol.md`) |
+| `--no-swarm`, `--serial` | `rsi`, metric loops, `reason`, `predict`, `probe`, `security`, `debug`, `fix`, `improve` | Opt out of Swarm Mode; force single-agent serial / `run_workflow` execution |
+| `Swarm-Workers: N` | Swarm runs | Override explorer / worker count (default 3 in Mode A-RSI, 2+wildcard in Mode A-Classic; preset/shard-based in Modes B & C) |
+| `--shared-resource` | `rsi`, metric loops, `fix`, Swarm runs | Serialize GPU / single-DB / shared-stack evaluations (`evaluator` queue or sequential fork) |
 
 ## Getting Unstuck: Fork-and-Flush
 
@@ -79,6 +83,19 @@ for a small budget, and keeps the winner. A fresh context means the files and re
 the leader's reasoning. Half the branches (by default) are random and pick their own ideas; the other half are
 guided, each given one distinct experiment by a stateless Advisor that reads the results log. Protocol:
 `references/fork-and-flush.md` (arXiv:2610.07447, arXiv:2610.07625).
+
+## Swarm Mode (Tri-Mode v2 Default-ON; opt-out `--no-swarm` / `--serial`)
+
+Swarm Mode (`references/swarm-protocol.md`) is **ON by default** on Swarm-capable hosts (Antigravity `swarm`, Claude Code Agent Teams, DSH `dsh-agent-team`) across **Mode A** (`rsi`, classic metric loops), **Mode B** (`reason`, `predict`, `probe --mode autonomous`, `improve` Pre-mortem), and **Mode C** (`security`, `debug`, `fix`, `improve` Research/PRD), unless `--no-swarm` or `--serial` is passed, `--dry-run` is set (print planned topology without spawning), the Auto-Scale Guard downgrades to serial, or the host lacks native swarm/team primitives. Passing `--swarm` is accepted as an explicit backward-compatible alias.
+
+- **Auto-Scale Guard (`[swarm] auto-serial: <reason>`):** Automatically downgrades to single-agent serial (without spawning workers) when `Iterations <= 5` or trivial single-parameter sweep (`rsi` / classic), single-file + single-line stack trace (`debug`), `< 3` errors or single-file / shared-symbol root (`fix`), `--depth shallow` or 1–2 small files (`predict` / `improve`), or `--mode interactive` (`probe`).
+- **Always serial vs lightweight fan-out:** `plan`, `ship`, `evals`, and `regression` (performance/resource sampling MUST NOT run concurrently with noisy workers; only Hunter/Fix handoff invokes Swarm) remain serial by design; `scenario` and `learn --mode wiki` use lightweight non-debate fan-out only.
+- **Silent graceful fallback:** When `--no-swarm` / `--serial` is passed, Auto-Scale Guard triggers, or the current host lacks native swarm/team tools, fall back silently to single-agent serial execution + `fork-and-flush` / `run_workflow`.
+- **Mode A-RSI (`rsi`):** `coordinator` (single-writer gatekeeper running `scripts/rsi-gate.mjs` + `scripts/swarm-ctl.mjs --mode experiment`) coordinates `diagnostician`, `explorer-1..M`, a `#debate`-excluded `wildcard`, `live-critic` (`critique_cap = 1`), and optional `evaluator` (`--shared-resource`) across isolated worktrees, while keeping Phase 3 `workflows/rsi-critic.py` and Phase 4 sealed holdout in `#blind`.
+- **Mode A-Classic (classic metric loops):** Lightweight topology (`coordinator` + `explorer-1..2` + `wildcard` + optional `live-critic`, **NO `rsi-gate.mjs`**, **NO `rsi-manifest.json`**, **NO `diagnostician`**) using `swarm-ctl.mjs init --mode experiment`, isolated `workspace:"share"` / `git worktree` workers, Coordinator serial `git merge --squash <sha>` -> `Verify`/`Confirm`/`Guard` -> commit/rollback -> `loop-results.tsv` + `STALE_BASE` cherry-pick stacking.
+- **Mode B (`reason`, `predict`, `probe --mode autonomous`, `improve` Pre-mortem):** Parallel cold-start pass -> `#debate` cross-examination (`file:line` evidence, max 2 rounds) -> anti-herd synthesis; `predict` stays pure read-only (`workspace:"inherit"`, skipping `verify-poc`/`fix`/`blind-judge`). For `reason`, **Blind Judges MUST NEVER be spawned as Swarm or Team members** — run `scripts/blind-judge.mjs` strictly via `run_workflow` (Antigravity), standalone non-team `Agent` (Claude Code), or `workflow` tool (DSH).
+- **Mode C (`security`, `debug`, `fix`, `improve` Research/PRD):** Initialized via `swarm-ctl.mjs init --mode pipeline --critique-cap 1`; workers claim disjoint shards via `--channel pipeline` (no forced 2-round debate) while enforcing `write_scopes` mutex: vector-sharded `security` scouts -> `verify-poc` -> `--fix`; `debug` Race-to-Repro (`[FOUND_REPRO]` + `close --reason found_repro` halts siblings immediately); `fix` disjoint error-shard `fixer-*` worktrees + Coordinator serial squash-merge; `improve` 5-category parallel research + hostile `pre-mortem` critic + parallel `prd-<slug>.md` generation.
+- **Antigravity default native `swarm` invocation:** On Antigravity, invoke the native `swarm` tool by default for Modes A, B, and C, using `workspace:"share"` for code-editing workers (`workspace:"inherit"` for read-only scouts/personas/critics), `swarm_monitor`, `swarm.model` failover, and `run_workflow` for `#blind` judging/critic runs.
 
 ## Orchestrator
 

@@ -7,7 +7,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 PLUGIN_DIR="$REPO_ROOT/antigravity-plugin"
 SKILL_DIR="$PLUGIN_DIR/skills/autoresearch"
-RSI_GATE="$SKILL_DIR/scripts/rsi-gate.mjs"
+RSI_GATE="${RSI_GATE:-$SKILL_DIR/scripts/rsi-gate.mjs}"
 
 PASS=0; FAIL=0; TOTAL=0
 pass() { printf '  PASS: %s\n' "$1"; PASS=$((PASS + 1)); TOTAL=$((TOTAL + 1)); }
@@ -812,6 +812,165 @@ assert_eq 1 "$PUB_FAIL_CODE" "sim publish refuses when sealed holdout failed"
 grep -q "Claim/Diff Mismatch Warning" "$R6/autoresearch/rsi-beta/promotion-brief.md" \
   && pass "promotion-brief.md renders Claim/Diff Mismatch Warning" \
   || fail "promotion-brief.md missing Claim/Diff Mismatch Warning"
+
+printf '\n--- Swarm Worktree Prep/Clean & evaluate --from-sha Verification ---\n'
+
+R7="$TMP_ROOT/repo7"
+init_test_repo "$R7"
+printf 'ignored_secret.json\n' > "$R7/.gitignore"
+printf '{"fixture":"readonly"}\n' > "$R7/ignored_secret.json"
+cat > "$R7/eval/verify_wt.mjs" <<'EOF'
+import fs from 'node:fs';
+const cfg = JSON.parse(fs.readFileSync('src/mod.json', 'utf8'));
+const sec = JSON.parse(fs.readFileSync('ignored_secret.json', 'utf8'));
+console.log(JSON.stringify({
+  metric: cfg.score,
+  guard_passed: cfg.guard_ok !== false && Boolean(sec.fixture),
+  guard_metrics: { latency_ms: cfg.latency_ms ?? 40 }
+}));
+EOF
+git -C "$R7" add .gitignore eval/verify_wt.mjs && git -C "$R7" commit -q -m "add gitignore and verify_wt"
+
+(cd "$R7" && node "$RSI_GATE" init \
+  --run-dir autoresearch/rsi-swarm \
+  --goal "Swarm worktree test" \
+  --module swarmmod \
+  --scope "src/**" \
+  --metric accuracy \
+  --protect "ignored_secret.json" \
+  --verify "node eval/verify_wt.mjs" >/dev/null)
+(cd "$R7" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-swarm/rsi-manifest.json --baseline >/dev/null)
+
+# Invalid worker slug rejected
+BAD_SLUG_CODE=0
+(cd "$R7" && node "$RSI_GATE" worktree-prep --manifest autoresearch/rsi-swarm/rsi-manifest.json --name "../bad" >/dev/null 2>&1) || BAD_SLUG_CODE=$?
+assert_eq 2 "$BAD_SLUG_CODE" "worktree-prep rejects invalid worker slug"
+
+# worktree-prep creates detached worktree and symlinks gitignored protected file without staging
+WP1=$(cd "$R7" && node "$RSI_GATE" worktree-prep --manifest autoresearch/rsi-swarm/rsi-manifest.json --name explorer-1)
+WP2=$(cd "$R7" && node "$RSI_GATE" worktree-prep --manifest autoresearch/rsi-swarm/rsi-manifest.json --name explorer-2)
+WP3=$(cd "$R7" && node "$RSI_GATE" worktree-prep --manifest autoresearch/rsi-swarm/rsi-manifest.json --name wildcard)
+
+node -e '
+const fs = require("fs");
+const d = JSON.parse(process.argv[1]);
+const m = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+if (!d.ok || d.name !== "explorer-1" || !d.path.endsWith("/.autoresearch-worktrees/rsi-swarm/explorer-1")) process.exit(1);
+if (!Array.isArray(d.symlinked) || !d.symlinked.includes("ignored_secret.json")) process.exit(1);
+if (!fs.lstatSync(d.path + "/ignored_secret.json").isSymbolicLink()) process.exit(1);
+if (!m.swarm_worktrees || !m.swarm_worktrees["explorer-1"] || !m.swarm_worktrees["explorer-2"]) process.exit(1);
+' "$WP1" "$R7/autoresearch/rsi-swarm/rsi-manifest.json" \
+  && pass "worktree-prep creates detached worktree, symlinks gitignored paths, and records swarm_worktrees" \
+  || fail "worktree-prep failed"
+
+# check-scope ignores .autoresearch-worktrees/
+CS_WT=$(cd "$R7" && node "$RSI_GATE" check-scope --manifest autoresearch/rsi-swarm/rsi-manifest.json)
+node -e 'const d = JSON.parse(process.argv[1]); if (!d.ok || d.changed_files.length !== 0) process.exit(1);' "$CS_WT" \
+  && pass "check-scope ignores .autoresearch-worktrees/" \
+  || fail "check-scope flagged .autoresearch-worktrees/"
+
+# Worker 1: good improvement + new file in scope
+WT1="$R7/.autoresearch-worktrees/rsi-swarm/explorer-1"
+printf '{"score":0.80,"guard_ok":true,"mode":"fix_a_regress_b"}\n' > "$WT1/src/mod.json"
+printf '{"helper":true}\n' > "$WT1/src/new_helper.json"
+git -C "$WT1" add src/mod.json src/new_helper.json && git -C "$WT1" commit -q -m "worker1 good"
+GOOD_SHA=$(git -C "$WT1" rev-parse HEAD)
+
+# Worker 2: bad regression + new file in scope (branched from same baseline)
+WT2="$R7/.autoresearch-worktrees/rsi-swarm/explorer-2"
+printf '{"score":0.40,"guard_ok":true,"mode":"discard_worse"}\n' > "$WT2/src/mod.json"
+printf '{"bad":true}\n' > "$WT2/src/bad_extra.json"
+git -C "$WT2" add src/mod.json src/bad_extra.json && git -C "$WT2" commit -q -m "worker2 bad"
+BAD_SHA=$(git -C "$WT2" rev-parse HEAD)
+
+# Worker 3: conflicting edit on src/mod.json (branched from baseline, will conflict after GOOD_SHA lands)
+WT3="$R7/.autoresearch-worktrees/rsi-swarm/wildcard"
+printf '{"score":0.95,"guard_ok":true,"mode":"conflict"}\n' > "$WT3/src/mod.json"
+git -C "$WT3" add src/mod.json && git -C "$WT3" commit -q -m "worker3 conflict"
+CONFLICT_SHA=$(git -C "$WT3" rev-parse HEAD)
+
+# Evaluate GOOD_SHA -> keep, promotes src/mod.json + src/new_helper.json
+EVAL_GOOD=$(cd "$R7" && node "$RSI_GATE" evaluate \
+  --manifest autoresearch/rsi-swarm/rsi-manifest.json \
+  --iteration 1 \
+  --from-sha "$GOOD_SHA" \
+  --problem-id new \
+  --problem-name "swarm fix" \
+  --description "Promote worker1 good commit")
+node -e '
+const fs = require("fs");
+const d = JSON.parse(process.argv[1]);
+if (d.status !== "keep" || d.from_sha !== process.argv[2]) process.exit(1);
+if (!fs.existsSync(process.argv[3] + "/src/new_helper.json")) process.exit(1);
+' "$EVAL_GOOD" "$GOOD_SHA" "$R7" \
+  && pass "evaluate --from-sha promotes good commit including new file in scope" \
+  || fail "evaluate --from-sha good commit failed"
+
+# Evaluate BAD_SHA (touches src/bad_extra.json; let's test discard + rollback from current incumbent)
+WT2B="$R7/.autoresearch-worktrees/rsi-swarm/explorer-2b"
+(cd "$R7" && node "$RSI_GATE" worktree-prep --manifest autoresearch/rsi-swarm/rsi-manifest.json --name explorer-2b >/dev/null)
+printf '{"score":0.50,"guard_ok":true,"mode":"discard_worse"}\n' > "$WT2B/src/mod.json"
+printf '{"bad":true}\n' > "$WT2B/src/bad_extra.json"
+git -C "$WT2B" add src/mod.json src/bad_extra.json && git -C "$WT2B" commit -q -m "worker2b bad"
+BAD2_SHA=$(git -C "$WT2B" rev-parse HEAD)
+
+EVAL_BAD=$(cd "$R7" && node "$RSI_GATE" evaluate \
+  --manifest autoresearch/rsi-swarm/rsi-manifest.json \
+  --iteration 2 \
+  --from-sha "$BAD2_SHA" \
+  --description "Reject worker2b bad commit")
+node -e '
+const fs = require("fs");
+const d = JSON.parse(process.argv[1]);
+if (d.status !== "discard") process.exit(1);
+if (fs.existsSync(process.argv[2] + "/src/bad_extra.json")) process.exit(1);
+const cfg = JSON.parse(fs.readFileSync(process.argv[2] + "/src/mod.json", "utf8"));
+if (cfg.score !== 0.80) process.exit(1);
+' "$EVAL_BAD" "$R7" \
+  && pass "evaluate --from-sha discards worse commit and cleanly rolls back modified + new files" \
+  || fail "evaluate --from-sha bad commit rollback failed"
+
+# Evaluate CONFLICT_SHA -> merge-conflict + clean rollback + TSV row
+EVAL_CONF=$(cd "$R7" && node "$RSI_GATE" evaluate \
+  --manifest autoresearch/rsi-swarm/rsi-manifest.json \
+  --iteration 3 \
+  --from-sha "$CONFLICT_SHA" \
+  --description "Conflicting worker3 commit")
+node -e '
+const fs = require("fs");
+const d = JSON.parse(process.argv[1]);
+if (d.ok !== false || d.status !== "merge-conflict" || d.from_sha !== process.argv[2]) process.exit(1);
+const cfg = JSON.parse(fs.readFileSync(process.argv[3] + "/src/mod.json", "utf8"));
+if (cfg.score !== 0.80) process.exit(1);
+' "$EVAL_CONF" "$CONFLICT_SHA" "$R7" \
+  && grep -q $'\tmerge-conflict\t' "$R7/autoresearch/rsi-swarm/rsi-results.tsv" \
+  && pass "evaluate --from-sha handles merge-conflict cleanly, rolls back, and logs TSV row" \
+  || fail "evaluate --from-sha merge-conflict handling failed"
+
+# Verify repo working tree is clean after conflict
+[[ -z "$(git -C "$R7" status --porcelain -- src/)" ]] \
+  && pass "repo working tree clean after merge-conflict rollback" \
+  || fail "repo working tree dirty after merge-conflict"
+
+# worktree-clean --all removes all worktrees and prunes
+WC_OUT=$(cd "$R7" && node "$RSI_GATE" worktree-clean --manifest autoresearch/rsi-swarm/rsi-manifest.json --all)
+node -e '
+const fs = require("fs");
+const d = JSON.parse(process.argv[1]);
+const m = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+if (!d.ok || !d.pruned || d.removed.length < 4) process.exit(1);
+if (m.swarm_worktrees && Object.keys(m.swarm_worktrees).length > 0) process.exit(1);
+if (fs.existsSync(process.argv[3])) process.exit(1);
+' "$WC_OUT" "$R7/autoresearch/rsi-swarm/rsi-manifest.json" "$R7/.autoresearch-worktrees" \
+  && pass "worktree-clean --all removes all worktrees, cleans manifest & empty dirs" \
+  || fail "worktree-clean --all failed"
+
+# Best-effort cleanup during finalize
+(cd "$R7" && node "$RSI_GATE" worktree-prep --manifest autoresearch/rsi-swarm/rsi-manifest.json --name late-worker >/dev/null)
+(cd "$R7" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-swarm/rsi-manifest.json --skip-holdout >/dev/null)
+[[ ! -d "$R7/.autoresearch-worktrees" ]] \
+  && pass "finalize best-effort cleans remaining swarm worktrees" \
+  || fail "finalize did not clean remaining swarm worktrees"
 
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

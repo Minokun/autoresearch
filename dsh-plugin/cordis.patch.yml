@@ -1,0 +1,12 @@
+# The dsh-autoresearch-guard bundle patch: mounts the 0-tool Cordis guard plugin
+# (ctx.tools.guard + tools/pre-execute) and registers the bundled `autoresearch`
+# skill on the host skills registry.
+#
+# Optional row config: `{ skill: false }` and/or `{ guard: false }`.
+
+- insert:
+    - id: autoresearch-guard
+      name: 'dsh-autoresearch-guard'
+      config:
+        skill: true
+        guard: true

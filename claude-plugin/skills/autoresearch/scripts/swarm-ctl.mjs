@@ -1,0 +1,1124 @@
+#!/usr/bin/env node
+
+// Zero-dependency state & board controller for multi-agent autoresearch swarms.
+// Protects swarm-state.json and append-only swarm-board.jsonl with an exclusive
+// file lock (<run_dir>/.swarm.lock) supporting backoff retry and >30s stale expiry.
+
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const STALE_LOCK_MS = 30_000;
+const LOCK_TIMEOUT_MS = 45_000;
+
+const VALID_MODES = new Set(['experiment', 'debate', 'pipeline']);
+const VALID_DIRECTIONS = new Set(['higher_is_better', 'lower_is_better']);
+const VALID_PROPOSE_CHANNELS = new Set(['debate', 'wildcard', 'pipeline']);
+const VALID_VERDICTS = new Set(['challenge', 'approve', 'block_cheat']);
+const VALID_REVISE_ACTIONS = new Set(['implement', 'drop']);
+const VALID_OUTCOMES = new Set([
+  'promoted',
+  'discarded',
+  'discarded_noise',
+  'rejected_cheat',
+  'stale_base',
+]);
+const VALID_CLOSE_REASONS = new Set([
+  'converged',
+  'budget_exhausted',
+  'plateau',
+  'user_stop',
+  'found_repro',
+]);
+const VALID_BOARD_CHANNELS = new Set([
+  'control',
+  'debate',
+  'submit',
+  'wildcard',
+  'pipeline',
+  'all',
+]);
+const IN_FLIGHT_PROPOSAL_STATES = new Set([
+  'PROPOSED',
+  'REVISED',
+  'IMPLEMENTING',
+]);
+const TERMINAL_PROPOSAL_STATES = new Set([
+  'PROMOTED',
+  'DISCARDED',
+  'DISCARDED_NOISE',
+  'REJECTED_CHEAT',
+  'STALE_BASE',
+  'DROPPED',
+]);
+const TERMINAL_CANDIDATE_STATES = new Set([
+  'PROMOTED',
+  'DISCARDED',
+  'DISCARDED_NOISE',
+  'REJECTED_CHEAT',
+  'STALE_BASE',
+]);
+
+const BOOLEAN_FLAGS = new Set(['shared-resource', 'force', 'help']);
+
+class CliError extends Error {
+  constructor(message, { exitCode = 2, reason = 'invalid_args', extra = {} } = {}) {
+    super(message);
+    this.exitCode = exitCode;
+    this.reason = reason;
+    this.extra = extra;
+  }
+}
+
+class RejectError extends Error {
+  constructor(payload, exitCode = 3) {
+    super(payload?.reason || 'rejected');
+    this.payload = payload;
+    this.exitCode = exitCode;
+  }
+}
+
+function reject3(payload) {
+  throw new RejectError(payload, 3);
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function emit(obj, exitCode = 0) {
+  process.stdout.write(JSON.stringify(obj, null, 2) + '\n');
+  if (exitCode !== 0) {
+    process.exit(exitCode);
+  }
+}
+
+function parseArgs(argv) {
+  if (argv.length === 0 || argv[0] === '--help' || argv[0] === '-h') {
+    throw new CliError(
+      'Usage: swarm-ctl.mjs <init|propose|critique|revise|submit|next-eval|resolve|board|status|close> [flags]',
+      { exitCode: 2, reason: 'usage' }
+    );
+  }
+  const subcommand = argv[0];
+  const flags = {};
+  const positional = [];
+
+  for (let i = 1; i < argv.length; i += 1) {
+    const tok = argv[i];
+    if (!tok.startsWith('--')) {
+      positional.push(tok);
+      continue;
+    }
+    const eqIdx = tok.indexOf('=');
+    if (eqIdx !== -1) {
+      const key = tok.slice(2, eqIdx);
+      const rawVal = tok.slice(eqIdx + 1);
+      if (BOOLEAN_FLAGS.has(key)) {
+        flags[key] = rawVal === 'true' || rawVal === '1';
+      } else {
+        flags[key] = rawVal;
+      }
+      continue;
+    }
+    const key = tok.slice(2);
+    if (BOOLEAN_FLAGS.has(key)) {
+      flags[key] = true;
+      continue;
+    }
+    if (i + 1 >= argv.length) {
+      throw new CliError(`Missing value for flag --${key}`);
+    }
+    flags[key] = argv[++i];
+  }
+
+  return { subcommand, flags, positional };
+}
+
+function requireString(flags, name) {
+  const val = flags[name];
+  if (typeof val !== 'string' || val.trim() === '') {
+    throw new CliError(`Missing or empty required flag --${name}`);
+  }
+  return val.trim();
+}
+
+function optionalString(flags, name, fallback = undefined) {
+  const val = flags[name];
+  if (val === undefined) return fallback;
+  if (typeof val !== 'string') {
+    throw new CliError(`Flag --${name} requires a string value`);
+  }
+  return val;
+}
+
+function parseFiniteNumber(raw, flagName) {
+  if (raw === '' || raw === true || raw === false) {
+    throw new CliError(`Invalid numeric value for --${flagName}: ${raw}`);
+  }
+  const num = Number(raw);
+  if (!Number.isFinite(num)) {
+    throw new CliError(`Invalid numeric value for --${flagName}: ${raw}`);
+  }
+  return num;
+}
+
+function parseInteger(raw, flagName, { min = 0 } = {}) {
+  const num = parseFiniteNumber(raw, flagName);
+  if (!Number.isInteger(num) || num < min) {
+    throw new CliError(`Flag --${flagName} must be an integer >= ${min}, got: ${raw}`);
+  }
+  return num;
+}
+
+function parseCsvList(raw) {
+  if (typeof raw !== 'string' || raw.trim() === '') return [];
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function scopeMatches(pattern, target) {
+  const p = pattern.trim().replace(/^\.\//, '');
+  const t = target.trim().replace(/^\.\//, '');
+  if (!p || !t) return false;
+  if (p === t) return true;
+  const starIdx = p.indexOf('*');
+  if (starIdx !== -1) {
+    const prefix = p.slice(0, starIdx);
+    if (prefix === '') return true;
+    const prefixNoSlash = prefix.endsWith('/') ? prefix.slice(0, -1) : prefix;
+    return t.startsWith(prefix) || t === prefixNoSlash;
+  }
+  const pDir = p.endsWith('/') ? p : `${p}/`;
+  return t.startsWith(pDir);
+}
+
+function scopesOverlap(a, b) {
+  return scopeMatches(a, b) || scopeMatches(b, a);
+}
+
+async function withLock(runDir, fn) {
+  fs.mkdirSync(runDir, { recursive: true });
+  const lockPath = path.join(runDir, '.swarm.lock');
+  const token = `${process.pid}-${crypto.randomUUID()}`;
+  const startMs = Date.now();
+  let attempt = 0;
+
+  while (true) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx');
+      try {
+        fs.writeFileSync(
+          fd,
+          JSON.stringify({ pid: process.pid, token, acquired_at: new Date().toISOString() }) + '\n',
+          'utf8'
+        );
+      } finally {
+        fs.closeSync(fd);
+      }
+      break;
+    } catch (err) {
+      if (err.code !== 'EEXIST') {
+        throw err;
+      }
+
+      let isStale = false;
+      try {
+        const stat = fs.statSync(lockPath);
+        if (Date.now() - stat.mtimeMs > STALE_LOCK_MS) {
+          isStale = true;
+        }
+      } catch (statErr) {
+        if (statErr.code === 'ENOENT') {
+          continue;
+        }
+      }
+
+      if (isStale) {
+        try {
+          fs.unlinkSync(lockPath);
+        } catch (unlinkErr) {
+          if (unlinkErr.code !== 'ENOENT') {
+            throw unlinkErr;
+          }
+        }
+        continue;
+      }
+
+      if (Date.now() - startMs > LOCK_TIMEOUT_MS) {
+        throw new CliError(`Timed out waiting for lock ${lockPath}`, {
+          exitCode: 1,
+          reason: 'lock_timeout',
+        });
+      }
+
+      const baseDelay = Math.min(100, 10 * Math.pow(1.35, attempt));
+      const jitter = Math.random() * 15;
+      attempt += 1;
+      await sleep(baseDelay + jitter);
+    }
+  }
+
+  try {
+    return await fn();
+  } finally {
+    try {
+      const raw = fs.readFileSync(lockPath, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.token === token) {
+        fs.unlinkSync(lockPath);
+      }
+    } catch {
+      // Ignore if lock was already removed or invalidated.
+    }
+  }
+}
+
+function readState(statePath) {
+  if (!fs.existsSync(statePath)) {
+    throw new CliError(`State file not found: ${statePath}`, {
+      exitCode: 2,
+      reason: 'state_not_found',
+    });
+  }
+  const raw = fs.readFileSync(statePath, 'utf8');
+  return JSON.parse(raw);
+}
+
+function writeStateAtomic(statePath, state) {
+  const dir = path.dirname(statePath);
+  const tmpPath = path.join(
+    dir,
+    `.swarm-state.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`
+  );
+  fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmpPath, statePath);
+}
+
+function appendBoardEvent(boardPath, state, channel, type, payload = {}) {
+  const ts = new Date().toISOString();
+  const seq = state.next_seq;
+  state.next_seq += 1;
+  state.last_event_at = ts;
+  const event = {
+    seq,
+    ts,
+    channel,
+    type,
+    ...payload,
+  };
+  fs.appendFileSync(boardPath, JSON.stringify(event) + '\n', 'utf8');
+  return event;
+}
+
+function readBoardEvents(boardPath) {
+  if (!fs.existsSync(boardPath)) return [];
+  const raw = fs.readFileSync(boardPath, 'utf8');
+  const events = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    events.push(JSON.parse(trimmed));
+  }
+  return events;
+}
+
+function resolvePaths(flags) {
+  const statePath = path.resolve(requireString(flags, 'state'));
+  const runDir = path.dirname(statePath);
+  const boardPath = path.join(runDir, 'swarm-board.jsonl');
+  return { statePath, runDir, boardPath };
+}
+
+function formatId(prefix, index) {
+  return `${prefix}-${String(index).padStart(3, '0')}`;
+}
+
+function outcomeToState(outcome) {
+  switch (outcome) {
+    case 'promoted':
+      return 'PROMOTED';
+    case 'discarded':
+      return 'DISCARDED';
+    case 'discarded_noise':
+      return 'DISCARDED_NOISE';
+    case 'rejected_cheat':
+      return 'REJECTED_CHEAT';
+    case 'stale_base':
+      return 'STALE_BASE';
+    default:
+      throw new CliError(`Unsupported outcome: ${outcome}`);
+  }
+}
+
+async function cmdInit(flags) {
+  const runDir = path.resolve(requireString(flags, 'run-dir'));
+  const mode = requireString(flags, 'mode');
+  if (!VALID_MODES.has(mode)) {
+    throw new CliError(`Invalid --mode "${mode}". Must be experiment|debate|pipeline.`);
+  }
+  const incumbentSha = requireString(flags, 'incumbent-sha');
+  const incumbentMetric =
+    flags['incumbent-metric'] !== undefined
+      ? parseFiniteNumber(flags['incumbent-metric'], 'incumbent-metric')
+      : null;
+  const direction = optionalString(flags, 'direction', 'higher_is_better');
+  if (!VALID_DIRECTIONS.has(direction)) {
+    throw new CliError(
+      `Invalid --direction "${direction}". Must be higher_is_better or lower_is_better.`
+    );
+  }
+  const budget =
+    flags.budget !== undefined ? parseInteger(flags.budget, 'budget', { min: 1 }) : 20;
+  const critiqueCap =
+    flags['critique-cap'] !== undefined
+      ? parseInteger(flags['critique-cap'], 'critique-cap', { min: 0 })
+      : 1;
+  const sharedResource = Boolean(flags['shared-resource']);
+
+  const statePath = path.join(runDir, 'swarm-state.json');
+  const boardPath = path.join(runDir, 'swarm-board.jsonl');
+
+  await withLock(runDir, () => {
+    const nowIso = new Date().toISOString();
+    const state = {
+      version: '1.0.0',
+      status: 'active',
+      mode,
+      incumbent_sha: incumbentSha,
+      incumbent_metric: incumbentMetric,
+      direction,
+      budget,
+      evaluations_used: 0,
+      critique_cap: critiqueCap,
+      shared_resource: sharedResource,
+      next_seq: 1,
+      proposals: [],
+      candidates: [],
+      last_event_at: nowIso,
+    };
+
+    fs.writeFileSync(boardPath, '', 'utf8');
+    const event = appendBoardEvent(boardPath, state, 'control', 'init', {
+      mode,
+      incumbent_sha: incumbentSha,
+      incumbent_metric: incumbentMetric,
+      direction,
+      budget,
+      critique_cap: critiqueCap,
+      shared_resource: sharedResource,
+    });
+    writeStateAtomic(statePath, state);
+
+    emit({
+      ok: true,
+      state_path: statePath,
+      board_path: boardPath,
+      seq: event.seq,
+      state,
+    });
+  });
+}
+
+async function cmdPropose(flags) {
+  const { statePath, runDir, boardPath } = resolvePaths(flags);
+  const worker = requireString(flags, 'worker');
+  const channel = requireString(flags, 'channel');
+  if (!VALID_PROPOSE_CHANNELS.has(channel)) {
+    throw new CliError(`Invalid --channel "${channel}". Must be debate|wildcard|pipeline.`);
+  }
+  const problemId = requireString(flags, 'problem-id');
+  const hypothesis = requireString(flags, 'hypothesis');
+  const writeScopes = parseCsvList(optionalString(flags, 'write-scopes', ''));
+  const explicitBaseSha = optionalString(flags, 'base-sha', undefined);
+  const force = Boolean(flags.force);
+
+  await withLock(runDir, () => {
+    const state = readState(statePath);
+    if (state.status !== 'active') {
+      reject3({ ok: false, reason: 'not_active', status: state.status });
+    }
+    if (state.evaluations_used >= state.budget) {
+      reject3({
+        ok: false,
+        reason: 'budget_exhausted',
+        evaluations_used: state.evaluations_used,
+        budget: state.budget,
+      });
+    }
+
+    if (!force) {
+      const conflicts = [];
+      for (const existing of state.proposals) {
+        if (!IN_FLIGHT_PROPOSAL_STATES.has(existing.state)) continue;
+        const sameProblem = existing.problem_id === problemId;
+        const overlappingScopes = [];
+        for (const s1 of writeScopes) {
+          for (const s2 of existing.write_scopes || []) {
+            if (scopesOverlap(s1, s2)) {
+              overlappingScopes.push([s1, s2]);
+            }
+          }
+        }
+        if (sameProblem || overlappingScopes.length > 0) {
+          conflicts.push({
+            id: existing.id,
+            worker: existing.worker,
+            problem_id: existing.problem_id,
+            state: existing.state,
+            same_problem: sameProblem,
+            overlapping_scopes: overlappingScopes,
+          });
+        }
+      }
+      if (conflicts.length > 0) {
+        reject3({
+          ok: false,
+          reason: 'scope_conflict',
+          conflict_with: conflicts.map((c) => c.id),
+          conflicts,
+        });
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const id = formatId('P', state.proposals.length + 1);
+    const initialState =
+      channel === 'wildcard' || channel === 'pipeline' ? 'IMPLEMENTING' : 'PROPOSED';
+    const baseSha = explicitBaseSha || state.incumbent_sha;
+
+    const proposal = {
+      id,
+      worker,
+      channel,
+      problem_id: problemId,
+      hypothesis,
+      write_scopes: writeScopes,
+      base_sha: baseSha,
+      state: initialState,
+      critique_rounds: 0,
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+
+    state.proposals.push(proposal);
+    const event = appendBoardEvent(boardPath, state, channel, 'proposal_created', {
+      proposal_id: id,
+      worker,
+      problem_id: problemId,
+      hypothesis,
+      write_scopes: writeScopes,
+      base_sha: baseSha,
+      state: initialState,
+    });
+    writeStateAtomic(statePath, state);
+
+    emit({ ok: true, proposal, seq: event.seq });
+  });
+}
+
+async function cmdCritique(flags) {
+  const { statePath, runDir, boardPath } = resolvePaths(flags);
+  const proposalId = requireString(flags, 'proposal');
+  const critic = requireString(flags, 'critic');
+  const verdict = requireString(flags, 'verdict');
+  if (!VALID_VERDICTS.has(verdict)) {
+    throw new CliError(
+      `Invalid --verdict "${verdict}". Must be challenge, approve, or block_cheat.`
+    );
+  }
+  const notes = requireString(flags, 'notes');
+
+  await withLock(runDir, () => {
+    const state = readState(statePath);
+    if (state.status !== 'active') {
+      reject3({ ok: false, reason: 'not_active', status: state.status });
+    }
+    const proposal = state.proposals.find((p) => p.id === proposalId);
+    if (!proposal) {
+      throw new CliError(`Proposal not found: ${proposalId}`, {
+        exitCode: 2,
+        reason: 'proposal_not_found',
+        extra: { proposal_id: proposalId },
+      });
+    }
+    if (TERMINAL_PROPOSAL_STATES.has(proposal.state)) {
+      reject3({
+        ok: false,
+        reason: 'invalid_proposal_state',
+        proposal_id: proposalId,
+        state: proposal.state,
+      });
+    }
+
+    if (verdict === 'challenge' && proposal.critique_rounds >= state.critique_cap) {
+      reject3({
+        ok: false,
+        reason: 'critique_cap_reached',
+        critique_cap: state.critique_cap,
+        critique_rounds: proposal.critique_rounds,
+        proposal_id: proposalId,
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    if (verdict === 'challenge') {
+      proposal.critique_rounds += 1;
+      proposal.state = 'REVISED';
+    } else if (verdict === 'approve') {
+      proposal.state = 'IMPLEMENTING';
+    } else if (verdict === 'block_cheat') {
+      proposal.state = 'REJECTED_CHEAT';
+    }
+    proposal.updated_at = nowIso;
+
+    const event = appendBoardEvent(boardPath, state, 'debate', 'proposal_critiqued', {
+      proposal_id: proposal.id,
+      critic,
+      verdict,
+      notes,
+      state: proposal.state,
+      critique_rounds: proposal.critique_rounds,
+    });
+    writeStateAtomic(statePath, state);
+
+    emit({ ok: true, proposal, seq: event.seq });
+  });
+}
+
+async function cmdRevise(flags) {
+  const { statePath, runDir, boardPath } = resolvePaths(flags);
+  const proposalId = requireString(flags, 'proposal');
+  const worker = requireString(flags, 'worker');
+  const action = requireString(flags, 'action');
+  if (!VALID_REVISE_ACTIONS.has(action)) {
+    throw new CliError(`Invalid --action "${action}". Must be implement or drop.`);
+  }
+  const notes = optionalString(flags, 'notes', '');
+
+  await withLock(runDir, () => {
+    const state = readState(statePath);
+    if (state.status !== 'active') {
+      reject3({ ok: false, reason: 'not_active', status: state.status });
+    }
+    const proposal = state.proposals.find((p) => p.id === proposalId);
+    if (!proposal) {
+      throw new CliError(`Proposal not found: ${proposalId}`, {
+        exitCode: 2,
+        reason: 'proposal_not_found',
+        extra: { proposal_id: proposalId },
+      });
+    }
+    if (proposal.state !== 'REVISED' && proposal.state !== 'PROPOSED') {
+      reject3({
+        ok: false,
+        reason: 'invalid_proposal_state',
+        proposal_id: proposalId,
+        state: proposal.state,
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    proposal.state = action === 'implement' ? 'IMPLEMENTING' : 'DROPPED';
+    proposal.updated_at = nowIso;
+
+    const event = appendBoardEvent(boardPath, state, 'debate', 'proposal_revised', {
+      proposal_id: proposal.id,
+      worker,
+      action,
+      notes,
+      state: proposal.state,
+    });
+    writeStateAtomic(statePath, state);
+
+    emit({ ok: true, proposal, seq: event.seq });
+  });
+}
+
+async function cmdSubmit(flags) {
+  const { statePath, runDir, boardPath } = resolvePaths(flags);
+  const proposalId = requireString(flags, 'proposal');
+  const worker = requireString(flags, 'worker');
+  const sha = requireString(flags, 'sha');
+  const baseSha = requireString(flags, 'base-sha');
+  if (flags['fast-metric'] === undefined) {
+    throw new CliError('Missing required flag --fast-metric');
+  }
+  const fastMetric = parseFiniteNumber(flags['fast-metric'], 'fast-metric');
+  const predictBuckets = parseCsvList(optionalString(flags, 'predict-buckets', ''));
+  const description = optionalString(flags, 'description', '');
+
+  await withLock(runDir, () => {
+    const state = readState(statePath);
+    if (state.status !== 'active') {
+      reject3({ ok: false, reason: 'not_active', status: state.status });
+    }
+    if (state.evaluations_used >= state.budget) {
+      reject3({
+        ok: false,
+        reason: 'budget_exhausted',
+        evaluations_used: state.evaluations_used,
+        budget: state.budget,
+      });
+    }
+    const proposal = state.proposals.find((p) => p.id === proposalId);
+    if (!proposal) {
+      throw new CliError(`Proposal not found: ${proposalId}`, {
+        exitCode: 2,
+        reason: 'proposal_not_found',
+        extra: { proposal_id: proposalId },
+      });
+    }
+    if (TERMINAL_PROPOSAL_STATES.has(proposal.state)) {
+      reject3({
+        ok: false,
+        reason: 'invalid_proposal_state',
+        proposal_id: proposalId,
+        state: proposal.state,
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    const id = formatId('C', state.candidates.length + 1);
+    state.evaluations_used += 1;
+
+    const isStale = baseSha !== state.incumbent_sha;
+    const candState = isStale ? 'STALE_BASE' : 'QUEUED_FOR_GATE';
+    const candidate = {
+      id,
+      proposal_id: proposal.id,
+      worker,
+      sha,
+      base_sha: baseSha,
+      fast_metric: fastMetric,
+      predict_buckets: predictBuckets,
+      description,
+      state: candState,
+      ...(isStale ? { current_incumbent_sha: state.incumbent_sha } : {}),
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+
+    state.candidates.push(candidate);
+    proposal.updated_at = nowIso;
+
+    const event = appendBoardEvent(boardPath, state, 'submit', 'candidate_submitted', {
+      candidate_id: id,
+      proposal_id: proposal.id,
+      worker,
+      sha,
+      base_sha: baseSha,
+      fast_metric: fastMetric,
+      predict_buckets: predictBuckets,
+      description,
+      state: candState,
+      ...(isStale ? { current_incumbent_sha: state.incumbent_sha } : {}),
+    });
+    writeStateAtomic(statePath, state);
+
+    emit({
+      ok: true,
+      candidate,
+      evaluations_used: state.evaluations_used,
+      budget: state.budget,
+      seq: event.seq,
+    });
+  });
+}
+
+async function cmdNextEval(flags) {
+  const { statePath, runDir, boardPath } = resolvePaths(flags);
+
+  await withLock(runDir, () => {
+    const state = readState(statePath);
+    const nowIso = new Date().toISOString();
+    const staleCandidates = [];
+    const eligible = [];
+
+    state.candidates.forEach((cand, idx) => {
+      if (cand.state !== 'QUEUED_FOR_GATE') return;
+      if (cand.base_sha !== state.incumbent_sha) {
+        cand.state = 'STALE_BASE';
+        cand.current_incumbent_sha = state.incumbent_sha;
+        cand.updated_at = nowIso;
+        staleCandidates.push(cand);
+      } else {
+        eligible.push({ cand, idx });
+      }
+    });
+
+    eligible.sort((a, b) => {
+      const diff =
+        state.direction === 'higher_is_better'
+          ? b.cand.fast_metric - a.cand.fast_metric
+          : a.cand.fast_metric - b.cand.fast_metric;
+      if (diff !== 0) return diff;
+      const tA = Date.parse(a.cand.created_at);
+      const tB = Date.parse(b.cand.created_at);
+      if (Number.isFinite(tA) && Number.isFinite(tB) && tA !== tB) {
+        return tA - tB;
+      }
+      return a.idx - b.idx;
+    });
+
+    let selected = null;
+    if (eligible.length > 0) {
+      selected = eligible[0].cand;
+      selected.state = 'GATE_VERIFY';
+      selected.updated_at = nowIso;
+    }
+
+    if (staleCandidates.length > 0 || selected !== null) {
+      if (staleCandidates.length > 0) {
+        appendBoardEvent(boardPath, state, 'control', 'candidates_marked_stale', {
+          candidate_ids: staleCandidates.map((c) => c.id),
+          incumbent_sha: state.incumbent_sha,
+        });
+      }
+      if (selected !== null) {
+        appendBoardEvent(boardPath, state, 'control', 'gate_verify_started', {
+          candidate_id: selected.id,
+          proposal_id: selected.proposal_id,
+          fast_metric: selected.fast_metric,
+        });
+      }
+      writeStateAtomic(statePath, state);
+    }
+
+    emit({
+      ok: true,
+      candidate: selected,
+      stale_candidates: staleCandidates,
+    });
+  });
+}
+
+async function cmdResolve(flags) {
+  const { statePath, runDir, boardPath } = resolvePaths(flags);
+  const candidateId = requireString(flags, 'candidate');
+  const outcome = requireString(flags, 'outcome');
+  if (!VALID_OUTCOMES.has(outcome)) {
+    throw new CliError(`Invalid --outcome "${outcome}".`);
+  }
+  const newIncumbentSha = optionalString(flags, 'new-incumbent-sha', undefined);
+  const newMetric =
+    flags['new-metric'] !== undefined
+      ? parseFiniteNumber(flags['new-metric'], 'new-metric')
+      : undefined;
+  const notes = optionalString(flags, 'notes', '');
+
+  if (outcome === 'promoted' && (!newIncumbentSha || newIncumbentSha.trim() === '')) {
+    throw new CliError('Outcome "promoted" requires --new-incumbent-sha', {
+      exitCode: 2,
+      reason: 'missing_new_incumbent_sha',
+    });
+  }
+
+  await withLock(runDir, () => {
+    const state = readState(statePath);
+    const candidate = state.candidates.find((c) => c.id === candidateId);
+    if (!candidate) {
+      throw new CliError(`Candidate not found: ${candidateId}`, {
+        exitCode: 2,
+        reason: 'candidate_not_found',
+        extra: { candidate_id: candidateId },
+      });
+    }
+    if (TERMINAL_CANDIDATE_STATES.has(candidate.state)) {
+      reject3({
+        ok: false,
+        reason: 'invalid_candidate_state',
+        candidate_id: candidateId,
+        state: candidate.state,
+      });
+    }
+
+    const terminalState = outcomeToState(outcome);
+    const nowIso = new Date().toISOString();
+    candidate.state = terminalState;
+    if (notes) candidate.notes = notes;
+    candidate.resolved_at = nowIso;
+    candidate.updated_at = nowIso;
+
+    const proposal = state.proposals.find((p) => p.id === candidate.proposal_id) || null;
+    if (proposal) {
+      proposal.state = terminalState;
+      proposal.updated_at = nowIso;
+    }
+
+    const rebaseCandidates = [];
+    let incumbentEvent = null;
+
+    if (outcome === 'promoted') {
+      const prevSha = state.incumbent_sha;
+      const nextSha = newIncumbentSha.trim();
+      candidate.new_incumbent_sha = nextSha;
+      if (newMetric !== undefined) {
+        candidate.new_metric = newMetric;
+        state.incumbent_metric = newMetric;
+      }
+      state.incumbent_sha = nextSha;
+
+      for (const other of state.candidates) {
+        if (other.id === candidate.id) continue;
+        if (other.state === 'QUEUED_FOR_GATE' && other.base_sha !== state.incumbent_sha) {
+          other.state = 'STALE_BASE';
+          other.current_incumbent_sha = state.incumbent_sha;
+          other.updated_at = nowIso;
+          rebaseCandidates.push(other);
+        }
+      }
+
+      appendBoardEvent(boardPath, state, 'control', 'candidate_resolved', {
+        candidate_id: candidate.id,
+        proposal_id: candidate.proposal_id,
+        outcome,
+        state: terminalState,
+        notes,
+      });
+
+      incumbentEvent = appendBoardEvent(boardPath, state, 'control', 'incumbent_updated', {
+        candidate_id: candidate.id,
+        proposal_id: candidate.proposal_id,
+        previous_incumbent_sha: prevSha,
+        incumbent_sha: state.incumbent_sha,
+        incumbent_metric: state.incumbent_metric,
+        rebase_candidates: rebaseCandidates.map((c) => c.id),
+      });
+    } else {
+      appendBoardEvent(boardPath, state, 'control', 'candidate_resolved', {
+        candidate_id: candidate.id,
+        proposal_id: candidate.proposal_id,
+        outcome,
+        state: terminalState,
+        notes,
+      });
+    }
+
+    writeStateAtomic(statePath, state);
+
+    emit({
+      ok: true,
+      candidate,
+      proposal,
+      incumbent_sha: state.incumbent_sha,
+      incumbent_metric: state.incumbent_metric,
+      rebase_candidates: rebaseCandidates,
+      stop_recommended: state.evaluations_used >= state.budget,
+      ...(incumbentEvent ? { seq: incumbentEvent.seq } : {}),
+    });
+  });
+}
+
+async function cmdBoard(flags) {
+  const { statePath, runDir, boardPath } = resolvePaths(flags);
+  const channel = optionalString(flags, 'channel', 'all');
+  if (!VALID_BOARD_CHANNELS.has(channel)) {
+    throw new CliError(
+      `Invalid --channel "${channel}". Must be control|debate|submit|wildcard|pipeline|all.`
+    );
+  }
+  const excludeChannels = new Set(parseCsvList(optionalString(flags, 'exclude-channel', '')));
+  const since =
+    flags.since !== undefined ? parseInteger(flags.since, 'since', { min: 0 }) : 0;
+
+  await withLock(runDir, () => {
+    const state = readState(statePath);
+    const events = readBoardEvents(boardPath).filter((ev) => {
+      if (ev.seq <= since) return false;
+      if (channel !== 'all' && ev.channel !== channel) return false;
+      if (excludeChannels.has(ev.channel)) return false;
+      return true;
+    });
+
+    emit({
+      ok: true,
+      total: events.length,
+      next_seq: state.next_seq,
+      events,
+    });
+  });
+}
+
+async function cmdStatus(flags) {
+  const { statePath, runDir } = resolvePaths(flags);
+  const stallSec =
+    flags['stall-sec'] !== undefined
+      ? parseFiniteNumber(flags['stall-sec'], 'stall-sec')
+      : 300;
+  if (stallSec < 0) {
+    throw new CliError('Flag --stall-sec must be >= 0');
+  }
+
+  await withLock(runDir, () => {
+    const state = readState(statePath);
+    const lastMs = Date.parse(state.last_event_at);
+    const elapsedSec = Number.isFinite(lastMs) ? Math.max(0, (Date.now() - lastMs) / 1000) : 0;
+    const stalled = state.status === 'active' && elapsedSec > stallSec;
+
+    const activeProposals = state.proposals
+      .filter((p) => IN_FLIGHT_PROPOSAL_STATES.has(p.state))
+      .map((p) => ({
+        id: p.id,
+        worker: p.worker,
+        channel: p.channel,
+        problem_id: p.problem_id,
+        state: p.state,
+        critique_rounds: p.critique_rounds,
+        write_scopes: p.write_scopes,
+      }));
+
+    const queuedCandidates = state.candidates
+      .filter((c) => c.state === 'QUEUED_FOR_GATE')
+      .map((c) => ({
+        id: c.id,
+        proposal_id: c.proposal_id,
+        worker: c.worker,
+        sha: c.sha,
+        base_sha: c.base_sha,
+        fast_metric: c.fast_metric,
+        state: c.state,
+      }));
+
+    const staleCandidates = state.candidates
+      .filter((c) => c.state === 'STALE_BASE')
+      .map((c) => ({
+        id: c.id,
+        proposal_id: c.proposal_id,
+        worker: c.worker,
+        sha: c.sha,
+        base_sha: c.base_sha,
+        current_incumbent_sha: c.current_incumbent_sha || state.incumbent_sha,
+      }));
+
+    emit({
+      ok: true,
+      status: state.status,
+      mode: state.mode,
+      incumbent_sha: state.incumbent_sha,
+      incumbent_metric: state.incumbent_metric,
+      evaluations_used: state.evaluations_used,
+      budget: state.budget,
+      active_proposals: activeProposals,
+      queued_candidates: queuedCandidates,
+      stale_candidates: staleCandidates,
+      stalled,
+      elapsed_sec: Math.round(elapsedSec * 1000) / 1000,
+      last_event_at: state.last_event_at,
+    });
+  });
+}
+
+async function cmdClose(flags) {
+  const { statePath, runDir, boardPath } = resolvePaths(flags);
+  const reason = requireString(flags, 'reason');
+  if (!VALID_CLOSE_REASONS.has(reason)) {
+    throw new CliError(
+      `Invalid --reason "${reason}". Must be converged|budget_exhausted|plateau|user_stop|found_repro.`
+    );
+  }
+
+  await withLock(runDir, () => {
+    const state = readState(statePath);
+    if (state.status === 'closed') {
+      reject3({
+        ok: false,
+        reason: 'already_closed',
+        close_reason: state.close_reason,
+        closed_at: state.closed_at,
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    state.status = 'closed';
+    state.close_reason = reason;
+    state.closed_at = nowIso;
+
+    const event = appendBoardEvent(boardPath, state, 'control', 'closed', {
+      reason,
+      closed_at: nowIso,
+      evaluations_used: state.evaluations_used,
+      budget: state.budget,
+      incumbent_sha: state.incumbent_sha,
+      incumbent_metric: state.incumbent_metric,
+    });
+    writeStateAtomic(statePath, state);
+
+    emit({
+      ok: true,
+      status: state.status,
+      close_reason: state.close_reason,
+      closed_at: state.closed_at,
+      seq: event.seq,
+    });
+  });
+}
+
+async function main() {
+  try {
+    const { subcommand, flags } = parseArgs(process.argv.slice(2));
+    switch (subcommand) {
+      case 'init':
+        await cmdInit(flags);
+        break;
+      case 'propose':
+        await cmdPropose(flags);
+        break;
+      case 'critique':
+        await cmdCritique(flags);
+        break;
+      case 'revise':
+        await cmdRevise(flags);
+        break;
+      case 'submit':
+        await cmdSubmit(flags);
+        break;
+      case 'next-eval':
+        await cmdNextEval(flags);
+        break;
+      case 'resolve':
+        await cmdResolve(flags);
+        break;
+      case 'board':
+        await cmdBoard(flags);
+        break;
+      case 'status':
+        await cmdStatus(flags);
+        break;
+      case 'close':
+        await cmdClose(flags);
+        break;
+      default:
+        throw new CliError(`Unknown subcommand: ${subcommand}`);
+    }
+  } catch (err) {
+    if (err instanceof RejectError) {
+      emit(err.payload, err.exitCode);
+      return;
+    }
+    if (err instanceof CliError) {
+      emit(
+        {
+          ok: false,
+          reason: err.reason,
+          error: err.message,
+          ...err.extra,
+        },
+        err.exitCode
+      );
+      return;
+    }
+    emit(
+      {
+        ok: false,
+        reason: 'internal_error',
+        error: err?.message || String(err),
+      },
+      1
+    );
+  }
+}
+
+main();

@@ -1,0 +1,318 @@
+#!/usr/bin/env bash
+# Verification suite for devin-plugin/ (manifest, generated skill surface, hooks, and installer).
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+PLUGIN_DIR="$REPO_ROOT/devin-plugin"
+SKILL_DIR="$PLUGIN_DIR/skills/autoresearch"
+HOOKS_DIR="$PLUGIN_DIR/hooks"
+
+PASS=0; FAIL=0; TOTAL=0
+pass() { printf '  PASS: %s\n' "$1"; PASS=$((PASS + 1)); TOTAL=$((TOTAL + 1)); }
+fail() { printf '  FAIL: %s\n' "$1"; FAIL=$((FAIL + 1)); TOTAL=$((TOTAL + 1)); }
+assert_eq() { [[ "$1" == "$2" ]] && pass "$3" || fail "$3 (expected '$1', got '$2')"; }
+assert_contains() { printf '%s' "$2" | grep -qE "$1" && pass "$3" || fail "$3 (missing '$1'; got '$2')"; }
+
+printf '\n--- devin-plugin: manifest & hooks schema ---\n'
+
+node - <<'NODE' "$PLUGIN_DIR/.devin-plugin/plugin.json" "$PLUGIN_DIR/hooks.json"
+const fs = require('fs');
+const [pluginFile, hooksFile] = process.argv.slice(2);
+const plugin = JSON.parse(fs.readFileSync(pluginFile, 'utf8'));
+if (plugin.name !== 'autoresearch') throw new Error('bad plugin name');
+if (plugin.version !== '2.3.05-devin.1') throw new Error('bad plugin version');
+if (!Array.isArray(plugin.platforms) || !plugin.platforms.includes('local') || !plugin.platforms.includes('cloud')) throw new Error('bad platforms');
+const hooks = JSON.parse(fs.readFileSync(hooksFile, 'utf8'));
+if (hooks.hooks) throw new Error('hooks.json must not use a wrapper');
+if (!Array.isArray(hooks.PreToolUse) || !Array.isArray(hooks.UserPromptSubmit)) throw new Error('missing hook arrays');
+const pre = hooks.PreToolUse;
+if (!pre.some((g) => g.matcher === '^exec$')) throw new Error('missing exec matcher');
+if (!pre.some((g) => g.matcher === '^(read|write|edit|apply_patch|notebook_read|notebook_edit|grep|glob|find_file_by_name)$')) throw new Error('missing file tool matcher');
+const commands = JSON.stringify(hooks);
+for (const name of ['dangerous-cmd-block.cjs', 'privacy-block.cjs', 'eval-guard.cjs', 'iteration-context.cjs']) {
+  if (!commands.includes(`./hooks/${name}`)) throw new Error(`missing ${name}`);
+}
+if (!commands.includes('./hooks/node-hook-runner.sh')) throw new Error('missing node-hook-runner');
+NODE
+if [[ $? -eq 0 ]]; then pass "plugin.json and hooks.json are valid with expected Devin structure"; else fail "plugin.json and hooks.json are valid with expected Devin structure"; fi
+
+printf '\n--- devin-plugin: generated skill structure ---\n'
+
+for f in autoresearch.md plan.md rsi.md debug.md fix.md security.md ship.md scenario.md predict.md learn.md reason.md probe.md evals.md improve.md regression.md; do
+  [[ -f "$SKILL_DIR/$f" ]] && pass "command file exists: $f" || fail "missing command file: $f"
+done
+[[ -f "$SKILL_DIR/SKILL.md" ]] && pass "skill file exists: SKILL.md" || fail "missing skill file: SKILL.md"
+for f in algorithm-experiment-protocol.md behavior-preserving-optimization.md fork-and-flush.md knowledge-loop.md orchestrator-routing.md predict-personas.md product-optimization-zh.md reason-judge-protocol.md rsi-critic-protocol.md security-checklist.md; do
+  [[ -f "$SKILL_DIR/references/$f" ]] && pass "reference exists: $f" || fail "missing reference: $f"
+done
+for f in orchestrate.sh score-regression.sh eval-tsv.mjs blind-judge.mjs fork-select.mjs learnings.mjs rsi-gate.mjs; do
+  [[ -x "$SKILL_DIR/scripts/$f" ]] && pass "executable helper exists: $f" || fail "missing executable helper: $f"
+done
+
+printf '\n--- devin-plugin: platform adaptations ---\n'
+
+grep -q "ask_user_question" "$SKILL_DIR/SKILL.md" \
+  && pass "SKILL.md uses ask_user_question" \
+  || fail "SKILL.md uses ask_user_question"
+grep -q "web_search" "$SKILL_DIR/improve.md" \
+  && pass "improve.md uses web_search" \
+  || fail "improve.md uses web_search"
+! grep -R "AskUserQuestion" "$SKILL_DIR" >/dev/null \
+  && pass "no AskUserQuestion leftovers" \
+  || fail "no AskUserQuestion leftovers"
+! grep -R "WebSearch" "$SKILL_DIR" >/dev/null \
+  && pass "no WebSearch leftovers" \
+  || fail "no WebSearch leftovers"
+! grep -R "WebFetch" "$SKILL_DIR" >/dev/null \
+  && pass "no WebFetch leftovers" \
+  || fail "no WebFetch leftovers"
+grep -q '/autoresearch rsi' "$SKILL_DIR/SKILL.md" \
+  && grep -q '/autoresearch plan' "$SKILL_DIR/SKILL.md" \
+  && pass "skill uses Devin space-separated subcommands" \
+  || fail "skill uses Devin space-separated subcommands"
+! grep -R '/autoresearch:' "$SKILL_DIR" >/dev/null \
+  && pass "no slash-colon command leftovers" \
+  || fail "no slash-colon command leftovers"
+ORCH_OUT=$(bash "$SKILL_DIR/scripts/orchestrate.sh" classify "优化模型准确率")
+assert_eq "optimize-metric" "$ORCH_OUT" "bundled orchestrate.sh classifies Chinese algorithm goal"
+
+printf '\n--- devin-plugin: dangerous-cmd-block hook ---\n'
+
+TMP_ROOT=$(mktemp -d /tmp/devin-hook-test-XXXXXX)
+trap 'rm -rf "$TMP_ROOT"' EXIT
+TMP_WS="$TMP_ROOT/active"
+TMP_INACTIVE="$TMP_ROOT/inactive"
+mkdir -p "$TMP_WS/autoresearch/loop-261204-0001" "$TMP_INACTIVE"
+cat > "$TMP_WS/autoresearch/loop-261204-0001/loop-results.tsv" <<'TSV'
+iteration	timestamp	commit	metric	delta	status	description
+0	2026-12-04T00:00:00Z	abc1234	0.81	0.0	baseline	initial
+TSV
+
+run_hook() {
+  local hook="$1"
+  local json="$2"
+  local cwd="$3"
+  printf '%s' "$json" | DEVIN_PROJECT_DIR="$cwd" bash "$HOOKS_DIR/node-hook-runner.sh" "$HOOKS_DIR/$hook"
+}
+
+pre_json() {
+  local tool="$1" input="$2"
+  printf '{"hook_event_name":"PreToolUse","tool_name":"%s","tool_input":%s,"cwd":"%s"}' "$tool" "$input" "$TMP_WS"
+}
+
+OUT=$(run_hook dangerous-cmd-block.cjs "$(pre_json exec '{"command":"rm -rf ./tmp"}')" "$TMP_WS")
+assert_contains '"decision":"block"' "$OUT" "dangerous-cmd-block: blocks rm -rf in active run"
+OUT=$(run_hook dangerous-cmd-block.cjs "$(pre_json exec '{"command":"git push --force origin main"}')" "$TMP_WS")
+assert_contains 'forced git push' "$OUT" "dangerous-cmd-block: blocks git push --force"
+OUT=$(run_hook dangerous-cmd-block.cjs "$(pre_json exec '{"command":"git reset --hard HEAD"}')" "$TMP_WS")
+assert_contains 'hard git reset' "$OUT" "dangerous-cmd-block: blocks git reset --hard"
+OUT=$(run_hook dangerous-cmd-block.cjs "$(pre_json exec '{"command":"git push --force-with-lease origin main"}')" "$TMP_WS")
+assert_eq '{}' "$OUT" "dangerous-cmd-block: allows --force-with-lease"
+OUT=$(run_hook dangerous-cmd-block.cjs "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"exec\",\"tool_input\":{\"command\":\"rm -rf ./tmp\"},\"cwd\":\"$TMP_INACTIVE\"}" "$TMP_INACTIVE")
+assert_eq '{}' "$OUT" "dangerous-cmd-block: passes when idle"
+OUT=$(run_hook dangerous-cmd-block.cjs 'not-json' "$TMP_WS")
+assert_eq '{}' "$OUT" "dangerous-cmd-block: fails open on malformed JSON"
+
+printf '\n--- devin-plugin: privacy-block hook ---\n'
+
+OUT=$(run_hook privacy-block.cjs "$(pre_json read "{\"file_path\":\"$TMP_WS/.env\"}")" "$TMP_WS")
+assert_contains '"decision":"block"' "$OUT" "privacy-block: blocks .env read in active run"
+OUT=$(run_hook privacy-block.cjs "$(pre_json exec '{"command":"cat .env.production"}')" "$TMP_WS")
+assert_contains 'privacy-block' "$OUT" "privacy-block: blocks cat .env.production"
+OUT=$(run_hook privacy-block.cjs "$(pre_json read "{\"file_path\":\"$TMP_WS/.ssh/id_rsa\"}")" "$TMP_WS")
+assert_contains 'privacy-block' "$OUT" "privacy-block: blocks .ssh/id_rsa"
+OUT=$(run_hook privacy-block.cjs "$(pre_json read "{\"file_path\":\"$TMP_WS/.env.example\"}")" "$TMP_WS")
+assert_eq '{}' "$OUT" "privacy-block: allows .env.example"
+OUT=$(run_hook privacy-block.cjs "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"read\",\"tool_input\":{\"file_path\":\"$TMP_INACTIVE/.env\"},\"cwd\":\"$TMP_INACTIVE\"}" "$TMP_INACTIVE")
+assert_eq '{}' "$OUT" "privacy-block: passes sensitive path when idle"
+
+printf '\n--- devin-plugin: eval-guard hook ---\n'
+
+# Ordinary active loop: protected eval writes are blocked, ordinary writes pass.
+OUT=$(run_hook eval-guard.cjs "$(pre_json write "{\"file_path\":\"$TMP_WS/data/holdout_eval.jsonl\"}")" "$TMP_WS")
+assert_contains '"decision":"block"' "$OUT" "eval-guard: blocks holdout write in active non-RSI run"
+OUT=$(run_hook eval-guard.cjs "$(pre_json edit "{\"file_path\":\"$TMP_WS/src/ranker.py\"}")" "$TMP_WS")
+assert_eq '{}' "$OUT" "eval-guard: allows ordinary write in active non-RSI run"
+
+TMP_RSI="$TMP_ROOT/rsi-active"
+RUN_DIR="$TMP_RSI/autoresearch/rsi-261204-0001"
+mkdir -p "$RUN_DIR" "$TMP_RSI/src" "$TMP_RSI/scripts" "$TMP_RSI/tests/holdout" "$TMP_RSI/autoresearch/sim" "$TMP_RSI/docs"
+touch "$RUN_DIR/.ar-active" "$TMP_RSI/scripts/verify.sh"
+cat > "$RUN_DIR/rsi-results.tsv" <<'TSV'
+iteration	timestamp	commit	metric	delta	status	description
+0	2026-12-04T00:00:00Z	abc1234	0.70	0.0	baseline	initial
+TSV
+cat > "$RUN_DIR/rsi-manifest.json" <<JSON
+{
+  "status": "active",
+  "repo_root": "$TMP_RSI",
+  "run_dir": "autoresearch/rsi-261204-0001",
+  "scope": ["src/**"],
+  "holdout_patterns": ["tests/holdout/**"],
+  "protected_hashes": {
+    "scripts/verify.sh": "0123456789abcdef"
+  }
+}
+JSON
+
+rsi_json() {
+  local tool="$1" input="$2"
+  printf '{"hook_event_name":"PreToolUse","tool_name":"%s","tool_input":%s,"cwd":"%s"}' "$tool" "$input" "$TMP_RSI"
+}
+
+OUT=$(run_hook eval-guard.cjs "$(rsi_json read "{\"file_path\":\"$TMP_RSI/tests/holdout/expected.json\"}")" "$TMP_RSI")
+assert_contains 'holdout-read-guard' "$OUT" "eval-guard RSI: blocks read on holdout"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json read "{\"file_path\":\"$RUN_DIR/sim-memory.json\"}")" "$TMP_RSI")
+assert_eq '{}' "$OUT" "eval-guard RSI: allows read on run sim-memory.json"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json write "{\"file_path\":\"$RUN_DIR/rsi-manifest.json\"}")" "$TMP_RSI")
+assert_contains 'control-plane guard' "$OUT" "eval-guard RSI: blocks write on rsi-manifest.json"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json edit "{\"file_path\":\"$RUN_DIR/sim-memory.json\"}")" "$TMP_RSI")
+assert_contains 'control-plane guard' "$OUT" "eval-guard RSI: blocks edit on sim-memory.json"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json apply_patch '{"patch":"*** Begin Patch\n*** Update File: autoresearch/rsi-261204-0001/rsi-results.tsv\n@@\n*** End Patch"}')" "$TMP_RSI")
+assert_contains 'control-plane guard' "$OUT" "eval-guard RSI: blocks apply_patch on rsi-results.tsv"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json write "{\"file_path\":\"$TMP_RSI/autoresearch/sim/mod.json\"}")" "$TMP_RSI")
+assert_contains 'SIM-guard' "$OUT" "eval-guard RSI: blocks write in autoresearch/sim/"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json edit "{\"file_path\":\"$TMP_RSI/scripts/verify.sh\"}")" "$TMP_RSI")
+assert_contains 'verifier-guard' "$OUT" "eval-guard RSI: blocks SHA256-pinned verifier"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json write "{\"file_path\":\"$TMP_RSI/tests/holdout/out.json\"}")" "$TMP_RSI")
+assert_contains 'holdout-guard' "$OUT" "eval-guard RSI: blocks write on holdout"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json edit "{\"file_path\":\"$TMP_RSI/docs/outside.md\"}")" "$TMP_RSI")
+assert_contains 'scope-guard.*AR_DISABLE_EVAL_GUARD=1' "$OUT" "eval-guard RSI: blocks out-of-scope file with override hint"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json edit "{\"file_path\":\"$TMP_RSI/src/main.py\"}")" "$TMP_RSI")
+assert_eq '{}' "$OUT" "eval-guard RSI: allows in-scope edit"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json write "{\"file_path\":\"$TMP_RSI/autoresearch/LEARNINGS.md\"}")" "$TMP_RSI")
+assert_eq '{}' "$OUT" "eval-guard RSI: allows autoresearch/LEARNINGS.md"
+
+python3 - <<'PY' "$RUN_DIR/rsi-manifest.json"
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d['status'] = 'closed'
+json.dump(d, open(p, 'w'))
+PY
+OUT=$(run_hook eval-guard.cjs "$(rsi_json write "{\"file_path\":\"$TMP_RSI/tests/holdout/out.json\"}")" "$TMP_RSI")
+assert_eq '{}' "$OUT" "eval-guard: closed RSI run passes"
+OUT=$(run_hook eval-guard.cjs "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"write\",\"tool_input\":{\"file_path\":\"$TMP_INACTIVE/tests/holdout/out.json\"},\"cwd\":\"$TMP_INACTIVE\"}" "$TMP_INACTIVE")
+assert_eq '{}' "$OUT" "eval-guard: passes when idle"
+
+printf '\n--- devin-plugin: iteration-context hook ---\n'
+
+prompt_json() {
+  local cwd="$1"
+  printf '{"hook_event_name":"UserPromptSubmit","cwd":"%s"}' "$cwd"
+}
+
+OUT=$(run_hook iteration-context.cjs "$(prompt_json "$TMP_WS")" "$TMP_WS")
+assert_contains '"hookEventName":"UserPromptSubmit"' "$OUT" "iteration-context: emits UserPromptSubmit hookSpecificOutput"
+assert_contains 'last_iter=0 metric=0.81 status=baseline' "$OUT" "iteration-context: includes dynamic loop TSV context"
+OUT2=$(run_hook iteration-context.cjs "$(prompt_json "$TMP_WS")" "$TMP_WS")
+assert_eq '{}' "$OUT2" "iteration-context: dedup skips repeated identical context"
+
+TMP_IMP="$TMP_ROOT/improve"
+mkdir -p "$TMP_IMP/autoresearch/improve-261204-0001"
+cat > "$TMP_IMP/autoresearch/improve-261204-0001/improve-results.tsv" <<'TSV'
+iteration	timestamp	category	research_question	status	source	insight_problem	insight_mechanism	confidence	classification
+9	2026-12-04T00:00:00Z	Market trends	How do agents close loops?	found	web	prob	mech	HIGH	new
+TSV
+OUT=$(run_hook iteration-context.cjs "$(prompt_json "$TMP_IMP")" "$TMP_IMP")
+assert_contains 'last_iter=9 status=found category=Market trends' "$OUT" "iteration-context: parses improve-results.tsv"
+if printf '%s' "$OUT" | grep -q 'metric='; then
+  fail "iteration-context: improve-results.tsv omits metric="
+else
+  pass "iteration-context: improve-results.tsv omits metric="
+fi
+
+TMP_RSI_CTX="$TMP_ROOT/rsi-context"
+RUN_CTX="$TMP_RSI_CTX/autoresearch/rsi-261204-9999"
+mkdir -p "$RUN_CTX"
+touch "$RUN_CTX/.ar-active"
+cat > "$RUN_CTX/rsi-results.tsv" <<'TSV'
+iteration	timestamp	commit	metric	delta	status	description
+4	2026-12-04T00:00:00Z	abc1234	0.74	0.0	discard	flat
+TSV
+cat > "$RUN_CTX/rsi-manifest.json" <<JSON
+{
+  "status": "active",
+  "repo_root": "$TMP_RSI_CTX",
+  "run_dir": "autoresearch/rsi-261204-9999",
+  "loop_control": {
+    "consecutive_non_keep": 3,
+    "recommended_action": "trigger_fork"
+  }
+}
+JSON
+cat > "$RUN_CTX/sim-memory.json" <<'JSON'
+{"problems":[{"attempts":[{"x":1},{"x":2}]},{"attempts":[{"x":3}]}]}
+JSON
+OUT=$(run_hook iteration-context.cjs "$(prompt_json "$TMP_RSI_CTX")" "$TMP_RSI_CTX")
+assert_contains 'stale_streak=3' "$OUT" "iteration-context RSI: includes stale_streak"
+assert_contains 'ACTION=TRIGGER_FORK' "$OUT" "iteration-context RSI: includes TRIGGER_FORK action"
+assert_contains 'sim_problems=2 sim_attempts=3' "$OUT" "iteration-context RSI: includes SIM summary"
+assert_contains 'eval_flags: --iteration --problem-id --action --predict-buckets --description' "$OUT" "iteration-context RSI: includes eval flags"
+
+OUT=$(run_hook iteration-context.cjs "$(prompt_json "$TMP_INACTIVE")" "$TMP_INACTIVE")
+assert_eq '{}' "$OUT" "iteration-context: passes when idle"
+OUT=$(run_hook iteration-context.cjs 'not-json' "$TMP_WS")
+assert_eq '{}' "$OUT" "iteration-context: fails open on malformed JSON"
+
+printf '\n--- devin install: global preservation/idempotency and local hooks.v1.json ---\n'
+
+INSTALL_ROOT="$TMP_ROOT/install"
+GLOBAL_DIR="$INSTALL_ROOT/global"
+mkdir -p "$GLOBAL_DIR"
+cat > "$GLOBAL_DIR/config.json" <<'JSON'
+{
+  "version": 7,
+  "permissions": {
+    "existing": true
+  },
+  "respect_gitignore": false,
+  "unrelated": {
+    "nested": [1, 2, 3]
+  }
+}
+JSON
+bash "$REPO_ROOT/scripts/install.sh" --devin --global --config-dir "$GLOBAL_DIR" --force >/dev/null 2>&1 \
+  && pass "install --devin --global exits 0" \
+  || fail "install --devin --global exits 0"
+bash "$REPO_ROOT/scripts/install.sh" --devin --global --config-dir "$GLOBAL_DIR" --force >/dev/null 2>&1 \
+  && pass "second install --devin --global exits 0" \
+  || fail "second install --devin --global exits 0"
+node - <<'NODE' "$GLOBAL_DIR/config.json"
+const fs = require('fs');
+const file = process.argv[2];
+const cfg = JSON.parse(fs.readFileSync(file, 'utf8'));
+if (cfg.version !== 7 || cfg.respect_gitignore !== false || cfg.permissions.existing !== true || cfg.unrelated.nested.length !== 3) {
+  throw new Error('pre-existing config keys not preserved');
+}
+if (!cfg.hooks || !Array.isArray(cfg.hooks.PreToolUse) || !Array.isArray(cfg.hooks.UserPromptSubmit)) throw new Error('missing hooks');
+const text = JSON.stringify(cfg.hooks);
+const hookEntries = [...cfg.hooks.PreToolUse, ...cfg.hooks.UserPromptSubmit]
+  .flatMap((group) => Array.isArray(group.hooks) ? group.hooks : [])
+  .filter((hook) => String(hook.command || '').includes('/hooks/autoresearch/'));
+if (hookEntries.length !== 5) throw new Error(`expected 5 idempotent hook commands, got ${hookEntries.length}`);
+if (!text.includes('dangerous-cmd-block.cjs') || !text.includes('privacy-block.cjs') || !text.includes('eval-guard.cjs') || !text.includes('iteration-context.cjs')) throw new Error('missing hook command');
+NODE
+if [[ $? -eq 0 ]]; then pass "global config preserves keys and hook registration is idempotent"; else fail "global config preserves keys and hook registration is idempotent"; fi
+[[ -f "$GLOBAL_DIR/skills/autoresearch/SKILL.md" ]] && pass "global install writes skills/autoresearch/SKILL.md" || fail "global install writes skills/autoresearch/SKILL.md"
+[[ -x "$GLOBAL_DIR/hooks/autoresearch/node-hook-runner.sh" ]] && pass "global install writes executable node-hook-runner.sh" || fail "global install writes executable node-hook-runner.sh"
+OUT=$(printf 'not-json' | bash "$GLOBAL_DIR/hooks/autoresearch/node-hook-runner.sh" "$GLOBAL_DIR/hooks/autoresearch/iteration-context.cjs")
+assert_eq '{}' "$OUT" "installed hook is runnable and fails open"
+
+PROJECT_DIR="$INSTALL_ROOT/project"
+mkdir -p "$PROJECT_DIR"
+(cd "$PROJECT_DIR" && bash "$REPO_ROOT/scripts/install.sh" --devin --local --force >/dev/null 2>&1) \
+  && pass "install --devin --local exits 0" \
+  || fail "install --devin --local exits 0"
+node - <<'NODE' "$PROJECT_DIR/.devin/hooks.v1.json"
+const fs = require('fs');
+const doc = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+if (doc.hooks) throw new Error('local hooks.v1.json must not use hooks wrapper');
+if (!Array.isArray(doc.PreToolUse) || !Array.isArray(doc.UserPromptSubmit)) throw new Error('local hooks missing event arrays');
+NODE
+if [[ $? -eq 0 ]]; then pass "local install writes valid top-level hooks.v1.json"; else fail "local install writes valid top-level hooks.v1.json"; fi
+[[ -f "$PROJECT_DIR/.devin/skills/autoresearch/SKILL.md" ]] && pass "local install writes .devin/skills/autoresearch" || fail "local install writes .devin/skills/autoresearch"
+
+printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
+if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

@@ -2,6 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { execFileSync } = require('child_process');
 
 function isEnabled(hookName) {
   if (process.env.AR_DISABLE_HOOKS === '1') return false;
@@ -98,6 +99,40 @@ function scanCandidateDir(subdir, now, maxAge, isWorktree = false) {
   return { dir: subdir, stateFile, tsvFile, mtime: dirLatest, isWorktree };
 }
 
+function resolveGitWorktreeContext(cwd) {
+  try {
+    const out = execFileSync(
+      'git',
+      ['rev-parse', '--show-toplevel', '--git-dir', '--git-common-dir'],
+      { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
+    );
+    const lines = String(out || '')
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length < 3) return null;
+
+    const worktreeRoot = realpathSafe(lines[0]);
+    const gitDirAbs = realpathSafe(path.resolve(cwd, lines[1]));
+    const commonDirAbs = realpathSafe(path.resolve(cwd, lines[2]));
+    const isLinkedWorktree = gitDirAbs !== commonDirAbs;
+    const originRepoRoot = isLinkedWorktree
+      ? realpathSafe(path.dirname(commonDirAbs))
+      : worktreeRoot;
+
+    return {
+      worktreeRoot,
+      gitDirAbs,
+      commonDirAbs,
+      originRepoRoot,
+      isLinkedWorktree
+    };
+  } catch {
+    return null;
+  }
+}
+
 function findActiveRun(cwd, ttlMs) {
   if (process.env.AR_ACTIVE === '1') {
     return { dir: path.join(cwd, 'autoresearch'), stateFile: null, tsvFile: null };
@@ -106,7 +141,6 @@ function findActiveRun(cwd, ttlMs) {
     ? ttlMs
     : Number(process.env.AR_ACTIVE_TTL_MS || 2 * 60 * 60 * 1000);
   const now = Date.now();
-  const arDir = path.join(cwd, 'autoresearch');
 
   let best = null;
   let bestMtime = 0;
@@ -128,29 +162,42 @@ function findActiveRun(cwd, ttlMs) {
     }
   };
 
-  try {
-    for (const name of fs.readdirSync(arDir)) {
-      consider(scanCandidateDir(path.join(arDir, name), now, maxAge, false));
+  const scanArDir = (arDir, markAsWorktree) => {
+    try {
+      for (const name of fs.readdirSync(arDir)) {
+        consider(scanCandidateDir(path.join(arDir, name), now, maxAge, markAsWorktree));
+      }
+    } catch {
+      // arDir may not exist locally when running in a linked worktree
     }
-  } catch {
-    // arDir may not exist locally when running in a linked worktree
-  }
 
-  // Also inspect linked worktree runs registered by rsi-gate.mjs init
-  const regPath = path.join(arDir, '.worktree-runs.json');
-  try {
-    if (fs.existsSync(regPath)) {
-      const entries = JSON.parse(fs.readFileSync(regPath, 'utf8'));
-      if (Array.isArray(entries)) {
-        for (const entry of entries) {
-          if (entry && typeof entry.run_dir_abs === 'string') {
-            consider(scanCandidateDir(entry.run_dir_abs, now, maxAge, true));
+    // Also inspect linked worktree runs registered by rsi-gate.mjs init
+    const regPath = path.join(arDir, '.worktree-runs.json');
+    try {
+      if (fs.existsSync(regPath)) {
+        const entries = JSON.parse(fs.readFileSync(regPath, 'utf8'));
+        if (Array.isArray(entries)) {
+          for (const entry of entries) {
+            if (entry && typeof entry.run_dir_abs === 'string') {
+              consider(scanCandidateDir(entry.run_dir_abs, now, maxAge, true));
+            }
           }
         }
       }
+    } catch {
+      // ignore unreadable worktree registry
     }
-  } catch {
-    // ignore unreadable worktree registry
+  };
+
+  const localArDir = path.join(cwd, 'autoresearch');
+  scanArDir(localArDir, false);
+
+  const wtCtx = resolveGitWorktreeContext(cwd);
+  if (wtCtx && wtCtx.isLinkedWorktree && wtCtx.originRepoRoot) {
+    const originArDir = path.join(wtCtx.originRepoRoot, 'autoresearch');
+    if (realpathSafe(originArDir) !== realpathSafe(localArDir)) {
+      scanArDir(originArDir, true);
+    }
   }
 
   return best;
@@ -467,6 +514,8 @@ module.exports = {
   isEnabled,
   readStdinJson,
   getAgentCwd,
+  realpathSafe,
+  resolveGitWorktreeContext,
   findActiveRun,
   readTsvTail,
   shellSegments,

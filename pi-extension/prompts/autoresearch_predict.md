@@ -1,7 +1,7 @@
 ---
 name: autoresearch_predict
 description: "5 expert personas debate proposed changes before implementation"
-argument-hint: "[Scope: <glob>] [Goal: <text>] [--depth shallow|standard|deep] [--adversarial] [--chain <targets>]"
+argument-hint: "[Scope: <glob>] [Goal: <text>] [--depth shallow|standard|deep] [--adversarial] [--chain <targets>] [--no-swarm] [--swarm]"
 disable-model-invocation: true
 ---
 
@@ -20,6 +20,8 @@ Extract from $ARGUMENTS:
 - `--fail-on <severity>` — CI gate: exit non-zero if findings at/above threshold
 - `--incremental` — reuse existing knowledge files, update only changed files
 - `--chain`, `--<subcommand>`
+- `--no-swarm` / `--serial` — opt out of Swarm Mode and run the sequential persona & debate phases below
+- `--swarm` — explicit backward-compatible alias for pure read-only Mode B Swarm parallel persona analysis and `#debate` cross-examination (`file:line` evidence, max 2 rounds; `references/swarm-protocol.md`; already **ON by default** on Swarm-capable hosts)
 
 Remaining text not matching flags = goal description.
 
@@ -66,6 +68,8 @@ For each debate round:
 2. Each persona can: challenge findings, raise new issues, change confidence
 3. Cross-examination: personas must respond to challenges with evidence
 4. No persona can dismiss without counter-evidence
+
+> **Swarm Mode (Mode B Read-Only Default-ON; opt-out `--no-swarm` / `--serial`):** By default on Swarm-capable hosts (Antigravity `swarm`, Claude Code Agent Teams, DSH `dsh-agent-team`), unless `--no-swarm`/`--serial` or `--dry-run` is passed (`--swarm` accepted as explicit alias; `--dry-run` prints planned topology without spawning), check the **Auto-Scale Guard** first: if `--depth shallow` or the target scope is 1–2 small files, print `[swarm] auto-serial: <reason>` and run the sequential Phases 3–5 protocol below. Otherwise follow **Mode B (pure read-only)** in `references/swarm-protocol.md` (`swarm-ctl.mjs init --mode debate`): run Phase 3 personas in parallel cold-start read-only workers (`workspace:"inherit"`), cross-examine in `#debate` (max 2 rounds, `file:line` evidence required, retaining anti-herd isolation), and synthesize consensus directly (**skip `verify-poc`, `fix`, and `blind-judge`**). If `--no-swarm`/`--serial` is passed or the host lacks native swarm/team tools, fall back silently to the sequential Phases 3–5 protocol above.
 
 ## Phase 5: Consensus
 

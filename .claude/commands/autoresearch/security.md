@@ -1,7 +1,7 @@
 ---
 name: autoresearch:security
 description: "STRIDE + OWASP security audit with red-team adversarial personas"
-argument-hint: "[Scope: <glob>] [Focus: <area>] [Iterations: N] [--diff] [--fix] [--fail-on <severity>] [--evals]"
+argument-hint: "[Scope: <glob>] [Focus: <area>] [Iterations: N] [--diff] [--fix] [--fail-on <severity>] [--evals] [--no-swarm] [--swarm]"
 disable-model-invocation: true
 ---
 
@@ -18,6 +18,8 @@ Extract from $ARGUMENTS:
 - `--fix` — after audit, auto-fix Critical/High findings (chains to fix)
 - `--fail-on <severity>` — exit non-zero if findings at/above threshold (CI gate)
 - `--evals`, `--evals-interval N`, `--chain`, `--<subcommand>`
+- `--no-swarm` / `--serial` — opt out of Swarm Mode and run the sequential red-team loop below
+- `--swarm` — explicit backward-compatible alias for Mode C Sharded Pipeline Swarm (`references/swarm-protocol.md`; already **ON by default** on Swarm-capable hosts)
 
 ## Setup (if required context missing)
 
@@ -43,6 +45,8 @@ Write: overview.md, threat-model.md, attack-surface-map.md
 TSV header: `# metric_direction: higher_is_better\niteration\ttimestamp\tfinding\tseverity\towasp\tstride\tevidence\tfile_line`
 
 ## Iteration Loop
+
+> **Swarm Mode (Mode C Default-ON; opt-out `--no-swarm` / `--serial`):** By default on Swarm-capable hosts (Antigravity `swarm`, Claude Code Agent Teams, DSH `dsh-agent-team`), unless `--no-swarm`/`--serial` or `--dry-run` is passed (`--swarm` accepted as explicit alias; `--dry-run` prints planned topology without spawning), follow **Mode C (Sharded Pipeline)** in `references/swarm-protocol.md`: initialize `node <skill_dir>/scripts/swarm-ctl.mjs init --run-dir <run_dir> --mode pipeline --incumbent-sha <head_sha> --budget <N> --critique-cap 1`, shard red-team attack vectors (`Auth/Boundary`, `Injection/Data`, `Supply-Chain/Infra`) via `propose --channel pipeline` (read-only `workspace:"inherit"`, `file:line` proof required, **no mandatory 2-round `#debate`**), dynamically hand off High/Critical leads to a `verify-poc` worker (with optional 1-round `critique_cap = 1` challenge only on disputed exploitability/severity), and dispatch an isolated `fix` worktree worker when `--fix` is set. If `--no-swarm`/`--serial` is passed or the host lacks native swarm/team tools, fall back silently to the sequential Iteration Loop below.
 
 ### Phase 1: Review
 - Read results TSV + coverage tracking

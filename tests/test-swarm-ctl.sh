@@ -1,0 +1,326 @@
+#!/bin/bash
+# Contract tests for scripts/swarm-ctl.mjs covering all 10 subcommands,
+# conflict/cap/budget/stale-base guards, board filtering, stall detection,
+# and concurrent/stale file locking.
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+CTL="$REPO_ROOT/scripts/swarm-ctl.mjs"
+
+PASS=0; FAIL=0; TOTAL=0
+pass() { printf '  PASS: %s\n' "$1"; PASS=$((PASS + 1)); TOTAL=$((TOTAL + 1)); }
+fail() { printf '  FAIL: %s\n' "$1"; FAIL=$((FAIL + 1)); TOTAL=$((TOTAL + 1)); }
+
+TMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/autoresearch-swarm-ctl-XXXXXX")
+trap 'rm -rf "$TMP_ROOT"' EXIT
+
+assert_js() {
+  local json="$1"
+  local expr="$2"
+  local desc="$3"
+  if printf '%s' "$json" | node -e "
+    const fs = require('fs');
+    const data = JSON.parse(fs.readFileSync(0, 'utf8'));
+    if (!($expr)) process.exit(1);
+  " >/dev/null 2>&1; then
+    pass "$desc"
+  else
+    fail "$desc (expr: $expr | json: $json)"
+  fi
+}
+
+run_expect_exit() {
+  local expected_rc="$1"
+  shift
+  local out rc=0
+  out=$("$@" 2>&1) || rc=$?
+  printf '%s' "$out"
+  return $(( rc == expected_rc ? 0 : 1 ))
+}
+
+printf '\n=== 1. init (defaults & schema) ===\n'
+RUN1="$TMP_ROOT/run1"
+STATE1="$RUN1/swarm-state.json"
+BOARD1="$RUN1/swarm-board.jsonl"
+
+OUT=$(node "$CTL" init --run-dir "$RUN1" --mode debate --incumbent-sha sha000 --incumbent-metric 0.72)
+RC=$?
+[[ "$RC" -eq 0 ]] && pass "init exits 0" || fail "init exits 0 (rc=$RC)"
+assert_js "$OUT" 'data.ok === true && data.state.version === "1.0.0" && data.state.status === "active" && data.state.mode === "debate" && data.state.direction === "higher_is_better" && data.state.budget === 20 && data.state.evaluations_used === 0 && data.state.critique_cap === 1 && data.state.shared_resource === false && data.state.next_seq === 2 && data.state.incumbent_sha === "sha000" && data.state.incumbent_metric === 0.72' "init sets defaults and state fields"
+[[ -f "$STATE1" && -f "$BOARD1" ]] && pass "init creates state and board files" || fail "init creates state and board files"
+
+BOARD1_LINE1=$(head -n 1 "$BOARD1")
+assert_js "$BOARD1_LINE1" 'data.seq === 1 && data.channel === "control" && data.type === "init"' "init logs seq=1 init event on control channel"
+
+printf '\n=== 2. propose & scope_conflict ===\n'
+OUT=$(node "$CTL" propose --state "$STATE1" --worker w1 --channel debate --problem-id prob-a --hypothesis "improve parser" --write-scopes "src/parser.js,src/utils/*")
+assert_js "$OUT" 'data.ok === true && data.proposal.id === "P-001" && data.proposal.state === "PROPOSED" && data.proposal.critique_rounds === 0 && data.proposal.base_sha === "sha000" && data.seq === 2' "propose on debate creates PROPOSED P-001"
+
+OUT=$(node "$CTL" propose --state "$STATE1" --worker w2 --channel wildcard --problem-id prob-b --hypothesis "wildcard experiment" --write-scopes "src/other/file.js")
+assert_js "$OUT" 'data.ok === true && data.proposal.id === "P-002" && data.proposal.state === "IMPLEMENTING" && data.seq === 3' "propose on wildcard immediately sets IMPLEMENTING P-002"
+
+# Conflict: same problem-id
+RC=0
+OUT=$(node "$CTL" propose --state "$STATE1" --worker w3 --channel debate --problem-id prob-a --hypothesis "dup problem" --write-scopes "docs/readme.md") || RC=$?
+[[ "$RC" -eq 3 ]] && pass "same problem_id exits 3" || fail "same problem_id exits 3 (rc=$RC)"
+assert_js "$OUT" 'data.ok === false && data.reason === "scope_conflict" && data.conflict_with.includes("P-001")' "same problem_id returns scope_conflict"
+
+# Conflict: exact write_scope match
+RC=0
+OUT=$(node "$CTL" propose --state "$STATE1" --worker w3 --channel debate --problem-id prob-c --hypothesis "exact scope" --write-scopes "src/parser.js") || RC=$?
+[[ "$RC" -eq 3 ]] && pass "exact write_scope exits 3" || fail "exact write_scope exits 3 (rc=$RC)"
+assert_js "$OUT" 'data.ok === false && data.reason === "scope_conflict" && data.conflict_with.includes("P-001")' "exact write_scope returns scope_conflict"
+
+# Conflict: prefix/glob match (src/utils/* vs src/utils/sub/a.js)
+RC=0
+OUT=$(node "$CTL" propose --state "$STATE1" --worker w3 --channel debate --problem-id prob-c --hypothesis "prefix scope" --write-scopes "src/utils/sub/a.js") || RC=$?
+[[ "$RC" -eq 3 ]] && pass "glob prefix write_scope exits 3" || fail "glob prefix write_scope exits 3 (rc=$RC)"
+assert_js "$OUT" 'data.ok === false && data.reason === "scope_conflict" && data.conflict_with.includes("P-001")' "glob prefix write_scope returns scope_conflict"
+
+# Non-conflict: src/other_dir/file.js vs src/other/file.js
+OUT=$(node "$CTL" propose --state "$STATE1" --worker w3 --channel debate --problem-id prob-c --hypothesis "non-overlapping dir" --write-scopes "src/other_dir/file.js")
+assert_js "$OUT" 'data.ok === true && data.proposal.id === "P-003"' "non-overlapping directory prefix does not conflict"
+
+# --force bypasses conflict
+OUT=$(node "$CTL" propose --state "$STATE1" --worker w4 --channel debate --problem-id prob-a --hypothesis "forced proposal" --write-scopes "src/parser.js" --force)
+assert_js "$OUT" 'data.ok === true && data.proposal.id === "P-004"' "--force bypasses scope_conflict"
+
+printf '\n=== 3. critique & critique_cap_reached ===\n'
+# Challenge P-001 -> REVISED, critique_rounds=1
+OUT=$(node "$CTL" critique --state "$STATE1" --proposal P-001 --critic critic1 --verdict challenge --notes "handle empty input")
+assert_js "$OUT" 'data.ok === true && data.proposal.state === "REVISED" && data.proposal.critique_rounds === 1' "critique challenge moves P-001 to REVISED and increments rounds"
+
+# Second challenge on P-001 hits critique_cap=1 -> exit 3 without mutating
+RC=0
+OUT=$(node "$CTL" critique --state "$STATE1" --proposal P-001 --critic critic1 --verdict challenge --notes "second challenge") || RC=$?
+[[ "$RC" -eq 3 ]] && pass "critique_cap_reached exits 3" || fail "critique_cap_reached exits 3 (rc=$RC)"
+assert_js "$OUT" 'data.ok === false && data.reason === "critique_cap_reached" && data.critique_cap === 1' "critique_cap_reached emits expected JSON"
+
+# Approve P-003 -> IMPLEMENTING
+OUT=$(node "$CTL" critique --state "$STATE1" --proposal P-003 --critic critic1 --verdict approve --notes "looks clean")
+assert_js "$OUT" 'data.ok === true && data.proposal.state === "IMPLEMENTING"' "critique approve moves P-003 to IMPLEMENTING"
+
+# block_cheat on P-004 -> REJECTED_CHEAT
+OUT=$(node "$CTL" critique --state "$STATE1" --proposal P-004 --critic critic1 --verdict block_cheat --notes "touches test fixture")
+assert_js "$OUT" 'data.ok === true && data.proposal.state === "REJECTED_CHEAT"' "critique block_cheat moves P-004 to REJECTED_CHEAT"
+
+printf '\n=== 4. revise ===\n'
+# Revise P-001 (REVISED) -> implement -> IMPLEMENTING
+OUT=$(node "$CTL" revise --state "$STATE1" --proposal P-001 --worker w1 --action implement --notes "added empty check")
+assert_js "$OUT" 'data.ok === true && data.proposal.state === "IMPLEMENTING"' "revise implement moves REVISED P-001 to IMPLEMENTING"
+
+# Propose P-005 and drop it via revise
+OUT=$(node "$CTL" propose --state "$STATE1" --worker w5 --channel debate --problem-id prob-drop --hypothesis "bad idea" --write-scopes "src/drop.js")
+assert_js "$OUT" 'data.ok === true && data.proposal.id === "P-005"' "propose P-005 succeeds"
+OUT=$(node "$CTL" revise --state "$STATE1" --proposal P-005 --worker w5 --action drop --notes "not needed")
+assert_js "$OUT" 'data.ok === true && data.proposal.state === "DROPPED"' "revise drop moves PROPOSED P-005 to DROPPED"
+
+# Now prob-drop / src/drop.js is no longer in-flight and can be proposed cleanly
+OUT=$(node "$CTL" propose --state "$STATE1" --worker w5 --channel wildcard --problem-id prob-drop --hypothesis "retry idea" --write-scopes "src/drop.js")
+assert_js "$OUT" 'data.ok === true && data.proposal.id === "P-006" && data.proposal.state === "IMPLEMENTING"' "dropped proposal frees problem_id and write_scopes"
+
+printf '\n=== 5. submit, next-eval & dual-winner STALE_BASE ===\n'
+# Submit three candidates on base sha000:
+# C-001 (P-001) fast-metric 0.85
+# C-002 (P-002) fast-metric 0.80
+# C-003 (P-003) fast-metric 0.85 (tie-break should pick C-001 earlier)
+OUT=$(node "$CTL" submit --state "$STATE1" --proposal P-001 --worker w1 --sha sha101 --base-sha sha000 --fast-metric 0.85 --predict-buckets "b1,b2" --description "parser fix")
+assert_js "$OUT" 'data.ok === true && data.candidate.id === "C-001" && data.candidate.state === "QUEUED_FOR_GATE" && data.evaluations_used === 1 && data.candidate.predict_buckets.length === 2' "submit C-001 queues for gate and increments evaluations_used"
+
+OUT=$(node "$CTL" submit --state "$STATE1" --proposal P-002 --worker w2 --sha sha102 --base-sha sha000 --fast-metric 0.80 --description "wildcard fix")
+assert_js "$OUT" 'data.ok === true && data.candidate.id === "C-002" && data.evaluations_used === 2' "submit C-002 queues for gate"
+
+OUT=$(node "$CTL" submit --state "$STATE1" --proposal P-003 --worker w3 --sha sha103 --base-sha sha000 --fast-metric 0.85 --description "tied fast metric")
+assert_js "$OUT" 'data.ok === true && data.candidate.id === "C-003" && data.evaluations_used === 3' "submit C-003 queues for gate"
+
+# Submit with wrong base-sha -> immediately STALE_BASE
+OUT=$(node "$CTL" submit --state "$STATE1" --proposal P-006 --worker w5 --sha sha104 --base-sha shaOLD --fast-metric 0.99)
+assert_js "$OUT" 'data.ok === true && data.candidate.id === "C-004" && data.candidate.state === "STALE_BASE" && data.candidate.current_incumbent_sha === "sha000" && data.evaluations_used === 4' "submit with stale base-sha immediately flags STALE_BASE"
+
+# next-eval picks C-001 (0.85, earliest created over tied C-003)
+OUT=$(node "$CTL" next-eval --state "$STATE1")
+assert_js "$OUT" 'data.ok === true && data.candidate.id === "C-001" && data.candidate.state === "GATE_VERIFY" && data.stale_candidates.length === 0' "next-eval picks best fast_metric with earliest tie-break -> GATE_VERIFY"
+
+# resolve C-001 as promoted -> updates incumbent_sha to sha101, marks C-002 and C-003 as STALE_BASE in rebase_candidates!
+OUT=$(node "$CTL" resolve --state "$STATE1" --candidate C-001 --outcome promoted --new-incumbent-sha sha101 --new-metric 0.86 --notes "full gate pass")
+assert_js "$OUT" 'data.ok === true && data.candidate.state === "PROMOTED" && data.proposal.state === "PROMOTED" && data.incumbent_sha === "sha101" && data.incumbent_metric === 0.86 && data.stop_recommended === false && data.rebase_candidates.length === 2 && data.rebase_candidates.map(c => c.id).join(",") === "C-002,C-003"' "resolve promoted updates incumbent and flags dual-winner QUEUED_FOR_GATE as STALE_BASE"
+
+# next-eval now has no eligible candidates left
+OUT=$(node "$CTL" next-eval --state "$STATE1")
+assert_js "$OUT" 'data.ok === true && data.candidate === null && data.stale_candidates.length === 0' "next-eval returns candidate null when queue empty"
+
+printf '\n=== 6. next-eval lower_is_better & stale detection ===\n'
+RUN2="$TMP_ROOT/run2"
+STATE2="$RUN2/swarm-state.json"
+node "$CTL" init --run-dir "$RUN2" --mode experiment --incumbent-sha base0 --incumbent-metric 10.0 --direction lower_is_better --budget 2 >/dev/null
+node "$CTL" propose --state "$STATE2" --worker w1 --channel wildcard --problem-id p1 --hypothesis "h1" >/dev/null
+node "$CTL" propose --state "$STATE2" --worker w2 --channel wildcard --problem-id p2 --hypothesis "h2" >/dev/null
+node "$CTL" submit --state "$STATE2" --proposal P-001 --worker w1 --sha s1 --base-sha base0 --fast-metric 8.5 >/dev/null
+node "$CTL" submit --state "$STATE2" --proposal P-002 --worker w2 --sha s2 --base-sha base0 --fast-metric 6.2 >/dev/null
+
+# Budget=2 is now exhausted: both submit and propose must fail with budget_exhausted (exit 3)
+RC=0
+OUT=$(node "$CTL" submit --state "$STATE2" --proposal P-001 --worker w1 --sha s3 --base-sha base0 --fast-metric 5.0) || RC=$?
+[[ "$RC" -eq 3 ]] && pass "submit budget_exhausted exits 3" || fail "submit budget_exhausted exits 3 (rc=$RC)"
+assert_js "$OUT" 'data.ok === false && data.reason === "budget_exhausted"' "submit returns budget_exhausted"
+
+RC=0
+OUT=$(node "$CTL" propose --state "$STATE2" --worker w3 --channel wildcard --problem-id p3 --hypothesis "h3") || RC=$?
+[[ "$RC" -eq 3 ]] && pass "propose budget_exhausted exits 3" || fail "propose budget_exhausted exits 3 (rc=$RC)"
+assert_js "$OUT" 'data.ok === false && data.reason === "budget_exhausted"' "propose returns budget_exhausted"
+
+# next-eval with lower_is_better picks C-002 (6.2 < 8.5)
+OUT=$(node "$CTL" next-eval --state "$STATE2")
+assert_js "$OUT" 'data.ok === true && data.candidate.id === "C-002"' "next-eval lower_is_better picks lowest fast_metric"
+
+# resolve C-002 discarded_noise -> stop_recommended should be true since evaluations_used == budget (2/2)
+OUT=$(node "$CTL" resolve --state "$STATE2" --candidate C-002 --outcome discarded_noise --notes "within noise")
+assert_js "$OUT" 'data.ok === true && data.candidate.state === "DISCARDED_NOISE" && data.proposal.state === "DISCARDED_NOISE" && data.stop_recommended === true' "resolve discarded_noise sets terminal states and stop_recommended=true at budget"
+
+# Manually simulate an incumbent advance + queued candidate with stale base to verify next-eval re-check
+node -e "
+  const fs = require('fs');
+  const s = JSON.parse(fs.readFileSync('$STATE2', 'utf8'));
+  s.incumbent_sha = 'base1';
+  fs.writeFileSync('$STATE2', JSON.stringify(s, null, 2));
+"
+OUT=$(node "$CTL" next-eval --state "$STATE2")
+assert_js "$OUT" 'data.ok === true && data.candidate === null && data.stale_candidates.length === 1 && data.stale_candidates[0].id === "C-001" && data.stale_candidates[0].state === "STALE_BASE"' "next-eval re-checks QUEUED_FOR_GATE against incumbent_sha and marks stale_candidates"
+
+printf '\n=== 7. board filtering & exclude-channel ===\n'
+OUT=$(node "$CTL" board --state "$STATE1")
+assert_js "$OUT" 'data.ok === true && data.total > 5 && data.events.some(e => e.channel === "debate")' "board all includes debate events"
+
+OUT=$(node "$CTL" board --state "$STATE1" --exclude-channel debate)
+assert_js "$OUT" 'data.ok === true && data.total > 0 && data.events.every(e => e.channel !== "debate") && data.events.some(e => e.channel === "wildcard") && data.events.some(e => e.channel === "submit") && data.events.some(e => e.channel === "control")' "board --exclude-channel debate filters out debate events"
+
+OUT=$(node "$CTL" board --state "$STATE1" --channel control --since 1)
+assert_js "$OUT" 'data.ok === true && data.events.every(e => e.channel === "control" && e.seq > 1) && data.events.some(e => e.type === "incumbent_updated")' "board --channel control --since 1 filters by channel and seq"
+
+printf '\n=== 8. status & stall detection ===\n'
+OUT=$(node "$CTL" status --state "$STATE1")
+assert_js "$OUT" 'data.ok === true && data.status === "active" && data.mode === "debate" && data.incumbent_sha === "sha101" && data.evaluations_used === 4 && data.budget === 20 && Array.isArray(data.active_proposals) && Array.isArray(data.queued_candidates) && data.stale_candidates.length === 3 && data.stalled === false' "status outputs compact summary with stalled=false when active & fresh"
+
+# Backdate last_event_at by 10 seconds and test --stall-sec 5
+node -e "
+  const fs = require('fs');
+  const s = JSON.parse(fs.readFileSync('$STATE1', 'utf8'));
+  s.last_event_at = new Date(Date.now() - 10000).toISOString();
+  fs.writeFileSync('$STATE1', JSON.stringify(s, null, 2));
+"
+OUT=$(node "$CTL" status --state "$STATE1" --stall-sec 5)
+assert_js "$OUT" 'data.ok === true && data.stalled === true' "status --stall-sec 5 detects stall when last_event_at > 5s old"
+
+printf '\n=== 9. close ===\n'
+OUT=$(node "$CTL" close --state "$STATE1" --reason converged)
+assert_js "$OUT" 'data.ok === true && data.status === "closed" && data.close_reason === "converged" && typeof data.closed_at === "string"' "close sets status=closed and logs event"
+
+RC=0
+OUT=$(node "$CTL" propose --state "$STATE1" --worker w9 --channel wildcard --problem-id after-close --hypothesis "should fail") || RC=$?
+[[ "$RC" -eq 3 ]] && pass "propose after close exits 3" || fail "propose after close exits 3 (rc=$RC)"
+assert_js "$OUT" 'data.ok === false && data.reason === "not_active"' "propose after close returns not_active"
+
+OUT=$(node "$CTL" status --state "$STATE1" --stall-sec 0)
+assert_js "$OUT" 'data.ok === true && data.status === "closed" && data.stalled === false' "closed run reports stalled=false"
+
+printf '\n=== 10. concurrent lock safety & stale lock expiry ===\n'
+RUN3="$TMP_ROOT/run3"
+STATE3="$RUN3/swarm-state.json"
+BOARD3="$RUN3/swarm-board.jsonl"
+node "$CTL" init --run-dir "$RUN3" --mode experiment --incumbent-sha sha0 --budget 50 >/dev/null
+
+# Launch 10 concurrent propose processes in parallel
+PIDS=()
+for i in $(seq 1 10); do
+  node "$CTL" propose --state "$STATE3" --worker "w$i" --channel wildcard --problem-id "conc-$i" --hypothesis "parallel $i" --write-scopes "mod$i/file.js" > "$TMP_ROOT/conc_$i.json" &
+  PIDS+=($!)
+done
+CONC_FAIL=0
+for pid in "${PIDS[@]}"; do
+  wait "$pid" || CONC_FAIL=$((CONC_FAIL + 1))
+done
+[[ "$CONC_FAIL" -eq 0 ]] && pass "10 concurrent propose calls all exited 0" || fail "10 concurrent propose calls had $CONC_FAIL failures"
+
+node -e "
+  const fs = require('fs');
+  const state = JSON.parse(fs.readFileSync('$STATE3', 'utf8'));
+  const lines = fs.readFileSync('$BOARD3', 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  if (state.proposals.length !== 10) process.exit(1);
+  if (state.next_seq !== 12) process.exit(2);
+  if (lines.length !== 11) process.exit(3);
+  const ids = new Set(state.proposals.map(p => p.id));
+  if (ids.size !== 10) process.exit(4);
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].seq !== i + 1) process.exit(5);
+  }
+" && pass "concurrent proposes produced 10 unique proposals and 11 sequential board events" \
+  || fail "concurrent proposes state/board integrity check failed"
+
+# Stale lock expiry (>30s): create .swarm.lock and backdate mtime by 35s
+LOCK3="$RUN3/.swarm.lock"
+node -e "
+  const fs = require('fs');
+  fs.writeFileSync('$LOCK3', JSON.stringify({ pid: 999999, token: 'dead-lock' }));
+  const old = new Date(Date.now() - 35000);
+  fs.utimesSync('$LOCK3', old, old);
+"
+START_S=$(date +%s)
+OUT=$(node "$CTL" propose --state "$STATE3" --worker w11 --channel wildcard --problem-id after-stale --hypothesis "breaks stale lock" --write-scopes "mod11/file.js")
+END_S=$(date +%s)
+ELAPSED=$((END_S - START_S))
+assert_js "$OUT" 'data.ok === true && data.proposal.id === "P-011"' "stale lock (>30s) is broken automatically"
+[[ "$ELAPSED" -lt 5 ]] && pass "stale lock recovery completed immediately (${ELAPSED}s)" || fail "stale lock recovery took too long (${ELAPSED}s)"
+[[ ! -e "$LOCK3" ]] && pass "lock file cleaned up after command" || fail "lock file cleaned up after command"
+
+printf '\n=== 11. pipeline mode & found_repro close ===\n'
+RUN4="$TMP_ROOT/run4"
+STATE4="$RUN4/swarm-state.json"
+
+OUT=$(node "$CTL" init --run-dir "$RUN4" --mode pipeline --incumbent-sha pipe000 --critique-cap 1)
+RC=$?
+[[ "$RC" -eq 0 ]] && pass "init --mode pipeline exits 0" || fail "init --mode pipeline exits 0 (rc=$RC)"
+assert_js "$OUT" 'data.ok === true && data.state.mode === "pipeline" && data.state.status === "active" && data.state.critique_cap === 1' "init --mode pipeline sets mode=pipeline"
+
+OUT=$(node "$CTL" propose --state "$STATE4" --worker scout-auth --channel pipeline --problem-id pipe-auth --hypothesis "check auth boundary" --write-scopes "src/auth/*")
+assert_js "$OUT" 'data.ok === true && data.proposal.id === "P-001" && data.proposal.channel === "pipeline" && data.proposal.state === "IMPLEMENTING"' "propose --channel pipeline starts directly in IMPLEMENTING"
+
+RC=0
+OUT=$(node "$CTL" propose --state "$STATE4" --worker scout-inj --channel pipeline --problem-id pipe-inj --hypothesis "overlapping auth write scope" --write-scopes "src/auth/login.js") || RC=$?
+[[ "$RC" -eq 3 ]] && pass "pipeline overlapping write_scopes exits 3" || fail "pipeline overlapping write_scopes exits 3 (rc=$RC)"
+assert_js "$OUT" 'data.ok === false && data.reason === "scope_conflict" && data.conflict_with.includes("P-001")' "pipeline overlapping write_scopes returns scope_conflict"
+
+RC=0
+OUT=$(node "$CTL" propose --state "$STATE4" --worker scout-dup --channel pipeline --problem-id pipe-auth --hypothesis "duplicate problem_id in pipeline" --write-scopes "src/db/conn.js") || RC=$?
+[[ "$RC" -eq 3 ]] && pass "pipeline duplicate problem_id exits 3" || fail "pipeline duplicate problem_id exits 3 (rc=$RC)"
+assert_js "$OUT" 'data.ok === false && data.reason === "scope_conflict" && data.conflict_with.includes("P-001")' "pipeline duplicate problem_id returns scope_conflict"
+
+OUT=$(node "$CTL" propose --state "$STATE4" --worker scout-db --channel pipeline --problem-id pipe-db --hypothesis "check db shard" --write-scopes "src/db/*")
+assert_js "$OUT" 'data.ok === true && data.proposal.id === "P-002" && data.proposal.state === "IMPLEMENTING"' "pipeline disjoint shard succeeds in IMPLEMENTING"
+
+OUT=$(node "$CTL" board --state "$STATE4" --channel pipeline)
+assert_js "$OUT" 'data.ok === true && data.total === 2 && data.events.every(e => e.channel === "pipeline")' "board --channel pipeline filters pipeline events"
+
+OUT=$(node "$CTL" close --state "$STATE4" --reason found_repro)
+RC=$?
+[[ "$RC" -eq 0 ]] && pass "close --reason found_repro exits 0" || fail "close --reason found_repro exits 0 (rc=$RC)"
+assert_js "$OUT" 'data.ok === true && data.status === "closed" && data.close_reason === "found_repro"' "close --reason found_repro closes run with found_repro"
+
+# Verify updated CLI error strings list pipeline and found_repro
+RC=0
+OUT=$(node "$CTL" init --run-dir "$TMP_ROOT/badmode" --mode nope --incumbent-sha abc) || RC=$?
+[[ "$RC" -eq 2 ]] && pass "invalid --mode exits 2" || fail "invalid --mode exits 2 (rc=$RC)"
+assert_js "$OUT" 'data.ok === false && data.error.includes("experiment|debate|pipeline")' "invalid --mode error lists experiment|debate|pipeline"
+
+RC=0
+OUT=$(node "$CTL" propose --state "$STATE4" --worker w --channel nope --problem-id x --hypothesis y) || RC=$?
+[[ "$RC" -eq 2 ]] && pass "invalid --channel exits 2" || fail "invalid --channel exits 2 (rc=$RC)"
+assert_js "$OUT" 'data.ok === false && data.error.includes("debate|wildcard|pipeline")' "invalid --channel error lists debate|wildcard|pipeline"
+
+RC=0
+OUT=$(node "$CTL" close --state "$STATE4" --reason nope) || RC=$?
+[[ "$RC" -eq 2 ]] && pass "invalid --reason exits 2" || fail "invalid --reason exits 2 (rc=$RC)"
+assert_js "$OUT" 'data.ok === false && data.error.includes("found_repro")' "invalid --reason error lists found_repro"
+
+printf '\n=== Summary: %d/%d passed ===\n' "$PASS" "$TOTAL"
+[[ "$FAIL" -eq 0 ]]

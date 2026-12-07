@@ -1,0 +1,46 @@
+{
+  "PreToolUse": [
+    {
+      "matcher": "^exec$",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "bash \"./hooks/node-hook-runner.sh\" \"./hooks/dangerous-cmd-block.cjs\"",
+          "timeout": 10
+        },
+        {
+          "type": "command",
+          "command": "bash \"./hooks/node-hook-runner.sh\" \"./hooks/privacy-block.cjs\"",
+          "timeout": 10
+        }
+      ]
+    },
+    {
+      "matcher": "^(read|write|edit|apply_patch|notebook_read|notebook_edit|grep|glob|find_file_by_name)$",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "bash \"./hooks/node-hook-runner.sh\" \"./hooks/privacy-block.cjs\"",
+          "timeout": 10
+        },
+        {
+          "type": "command",
+          "command": "bash \"./hooks/node-hook-runner.sh\" \"./hooks/eval-guard.cjs\"",
+          "timeout": 10
+        }
+      ]
+    }
+  ],
+  "UserPromptSubmit": [
+    {
+      "matcher": "",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "bash \"./hooks/node-hook-runner.sh\" \"./hooks/iteration-context.cjs\"",
+          "timeout": 10
+        }
+      ]
+    }
+  ]
+}

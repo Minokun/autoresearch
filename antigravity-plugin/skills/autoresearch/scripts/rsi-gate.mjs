@@ -9,8 +9,10 @@
 //   rsi-gate.mjs init --run-dir <dir> --goal <text> --scope <glob> --metric <name> --verify <cmd> [options]
 //   rsi-gate.mjs check-scope --manifest <path>
 //   rsi-gate.mjs rollback --manifest <path>
-//   rsi-gate.mjs evaluate --manifest <path> [--baseline | --iteration <N>] [--description <text>] [SIM options]
+//   rsi-gate.mjs evaluate --manifest <path> [--baseline | --iteration <N>] [--from-sha <sha>] [--description <text>] [SIM options]
 //   rsi-gate.mjs fork-prep --manifest <path> [--forks <K>] [--budget <N>] [--shared-resource] [--record-round]
+//   rsi-gate.mjs worktree-prep --manifest <path> --name <worker_slug> [--base-sha <sha>]
+//   rsi-gate.mjs worktree-clean --manifest <path> [--name <worker_slug> | --all]
 //   rsi-gate.mjs sim <show|merge|consolidate|publish> --manifest <path> [options]
 //   rsi-gate.mjs critic-packet --manifest <path> [--max-diff-chars 40000] [--max-verifier-chars 8000] [--max-sim-chars 12000]
 //   rsi-gate.mjs brief --manifest <path> [--critic <path>] [--out <path>]
@@ -61,6 +63,7 @@ function isIgnoredMetaPath(relPath, runDirRel) {
   if (runDirRel && (norm === runDirRel || norm.startsWith(runDirRel + '/'))) return true;
   if (norm === 'autoresearch/LEARNINGS.md') return true;
   if (norm === 'autoresearch/sim' || norm.startsWith('autoresearch/sim/')) return true;
+  if (norm === '.autoresearch-worktrees' || norm.startsWith('.autoresearch-worktrees/')) return true;
   if (isTransientCachePath(norm)) return true;
   return false;
 }
@@ -420,6 +423,7 @@ const DEFAULT_BOOLEAN_FLAGS = new Set([
   'publish-sim',
   'record-round',
   'shared-resource',
+  'all',
   'help',
 ]);
 
@@ -473,6 +477,7 @@ const SUBCOMMAND_HELP = {
     '  --iteration <N>              Iteration number (>= 1)',
     '',
     'Optional:',
+    '  --from-sha <sha>             Squash-merge candidate commit onto incumbent before gating',
     '  --description <text>         Hypothesis + knob description (NOT --hypothesis / --notes)',
     '  --problem-id <P_k|new>       Existing SIM problem ID (or "new")',
     '  --problem-name <text>        Concise root-cause hypothesis when opening a problem',
@@ -494,6 +499,27 @@ const SUBCOMMAND_HELP = {
     '  --budget <N>                 Iterations per branch (default: 2)',
     '  --shared-resource            Run branches sequentially and default forks to 2',
     '  --record-round               Increment fork_rounds_completed and reset stale_since_last_fork',
+  ],
+  'worktree-prep': [
+    'Usage: rsi-gate.mjs worktree-prep --manifest <path> --name <worker_slug> [--base-sha <sha>]',
+    '',
+    'Creates a detached linked git worktree under .autoresearch-worktrees/<run_slug>/<worker_slug>',
+    'and symlinks read-only gitignored paths without staging them.',
+    '',
+    'Options:',
+    '  --manifest <path>            Path to rsi-manifest.json (required)',
+    '  --name <worker_slug>         Worker slug matching ^[a-z0-9][a-z0-9_-]{0,31}$ (required)',
+    '  --base-sha <sha>             Base commit SHA (default: incumbent.sha or baseline_sha)',
+  ],
+  'worktree-clean': [
+    'Usage: rsi-gate.mjs worktree-clean --manifest <path> (--name <worker_slug> | --all)',
+    '',
+    'Removes swarm worker worktrees and prunes git worktree metadata.',
+    '',
+    'Options:',
+    '  --manifest <path>            Path to rsi-manifest.json (required)',
+    '  --name <worker_slug>         Remove a single named worker worktree',
+    '  --all                        Remove all recorded swarm worker worktrees',
   ],
   sim: [
     'Usage: rsi-gate.mjs sim <show|merge|consolidate|publish> --manifest <path> [options]',
@@ -543,6 +569,8 @@ function printHelp(subcmd) {
     '  rollback        Revert modified tracked files & newly created untracked files',
     '  evaluate        Run Verify -> Confirm -> Guard gates, SIM attribution, and atomic commit/rollback',
     '  fork-prep       Generate workflows/fork-and-flush.py payload and record fork rounds',
+    '  worktree-prep   Create detached linked worktree for a swarm worker',
+    '  worktree-clean  Remove swarm worker worktrees and prune git worktree metadata',
     '  sim             Manage Self-Improvement Memory: show | merge | consolidate | publish',
     '  critic-packet   Generate deterministic audit bundle for Independent Critic',
     '  brief           Generate 1-page promotion-brief.md',
@@ -1908,7 +1936,7 @@ function cmdEvaluate(argv) {
     subcommand: 'evaluate',
     repeatableKeys: ['predict-buckets', 'predict-cases'],
     allowedKeys: [
-      'manifest', 'baseline', 'iteration', 'description', 'no-commit',
+      'manifest', 'baseline', 'iteration', 'from-sha', 'description', 'no-commit',
       'no-rollback', 'no-sim', 'problem-id', 'problem-name', 'action',
       'predict-buckets', 'predict-cases',
     ],
@@ -1927,6 +1955,10 @@ function cmdEvaluate(argv) {
   const noCommit = Boolean(flags['no-commit']);
   const noRollback = Boolean(flags['no-rollback']);
   const noSim = Boolean(flags['no-sim']);
+  const fromShaRaw = flags['from-sha'] !== undefined ? String(flags['from-sha']).trim() : '';
+  if (isBaseline && fromShaRaw) {
+    die('--from-sha cannot be used with --baseline', 64);
+  }
   const iteration = isBaseline ? 0 : Number(flags.iteration);
   if (!isBaseline && (!Number.isInteger(iteration) || iteration < 1)) {
     die('--iteration <N>=1.. is required for non-baseline evaluation');
@@ -1964,6 +1996,96 @@ function cmdEvaluate(argv) {
     } catch {
       prevDiagnostics = null;
     }
+  }
+
+  let fromSha = null;
+  if (!isBaseline && fromShaRaw) {
+    if (!manifest.incumbent) die('No baseline recorded yet. Run evaluate --baseline first.');
+    const revFrom = runGit(['rev-parse', '--verify', `${fromShaRaw}^{commit}`], manifest.repo_root);
+    if (revFrom.status !== 0) {
+      die(`Invalid --from-sha commit '${fromShaRaw}': ${(revFrom.stderr || '').trim()}`);
+    }
+    fromSha = revFrom.stdout.trim();
+
+    const headRes = runGit(['rev-parse', 'HEAD'], manifest.repo_root);
+    const actualHead = headRes.status === 0 ? headRes.stdout.trim() : '';
+    if (actualHead !== manifest.incumbent.sha) {
+      appendTsvRow(tsvPath, [iteration, nowIso, actualHead.slice(0, 12) || '-', '-', '-', '-', 'fail', '-', 'history-tampered', description]);
+      console.log(
+        JSON.stringify(
+          {
+            status: 'history-tampered',
+            iteration,
+            expected_head: manifest.incumbent.sha,
+            actual_head: actualHead,
+          },
+          null,
+          2
+        )
+      );
+      process.exit(0);
+    }
+
+    const runDirRel = toPosix(manifest.run_dir);
+    const initialDirty = manifest.initial_tracked_dirty || {};
+    const preSt = gitStatusPorcelain(manifest.repo_root);
+    const preDirtyTracked = preSt.trackedChanged.filter((f) => {
+      if (isIgnoredMetaPath(f, runDirRel)) return false;
+      if (Object.prototype.hasOwnProperty.call(initialDirty, f)) {
+        const currentSha = sha256File(path.resolve(manifest.repo_root, f));
+        if (currentSha === initialDirty[f]) return false;
+      }
+      return true;
+    });
+    if (preDirtyTracked.length > 0) {
+      die(`Working tree has unrelated tracked edits (${preDirtyTracked.join(', ')}); commit or rollback before --from-sha.`);
+    }
+
+    if (!noSim && problemIdFlag && problemIdFlag.toLowerCase() !== 'new') {
+      const preSim = loadSim(simPath, manifest.module);
+      const resolvedPre = resolveProblemId(preSim, problemIdFlag);
+      if (!(preSim.problems || []).some((p) => p.id === resolvedPre)) {
+        die(`Unknown --problem-id: ${problemIdFlag}`);
+      }
+    }
+
+    const removeSquashMsg = () => {
+      const gp = runGit(['rev-parse', '--git-path', 'SQUASH_MSG'], manifest.repo_root);
+      if (gp.status === 0 && gp.stdout.trim()) {
+        fs.rmSync(path.resolve(manifest.repo_root, gp.stdout.trim()), { force: true });
+      }
+    };
+
+    const mergeRes = runGit(['merge', '--squash', fromSha], manifest.repo_root);
+    if (mergeRes.status !== 0) {
+      runGit(['reset', '-q', 'HEAD'], manifest.repo_root);
+      performRollback(manifest);
+      removeSquashMsg();
+      appendTsvRow(tsvPath, [iteration, nowIso, '-', '-', '-', '-', 'fail', '-', 'merge-conflict', description]);
+      const detail = [mergeRes.stderr, mergeRes.stdout].filter(Boolean).join('\n').trim().slice(-1200);
+      console.log(
+        JSON.stringify(
+          {
+            ok: false,
+            status: 'merge-conflict',
+            iteration,
+            from_sha: fromSha,
+            detail,
+          },
+          null,
+          2
+        )
+      );
+      process.exit(0);
+    }
+
+    const resetRes = runGit(['reset', '-q', 'HEAD'], manifest.repo_root);
+    if (resetRes.status !== 0) {
+      performRollback(manifest);
+      removeSquashMsg();
+      die(`git reset -q HEAD failed after squash merge: ${(resetRes.stderr || '').trim()}`);
+    }
+    removeSquashMsg();
   }
 
   const scopeCheck = computeScopeCheck(manifest);
@@ -2490,6 +2612,7 @@ function cmdEvaluate(argv) {
         status: 'keep',
         iteration,
         commit: commitSha,
+        ...(fromSha ? { from_sha: fromSha } : {}),
         metric,
         delta,
         confirm_metric: confirmMetric,
@@ -2500,6 +2623,211 @@ function cmdEvaluate(argv) {
         ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
         loop_control: lcKeep,
         ...(simUpdate ? { sim_update: simUpdate } : {}),
+      },
+      null,
+      2
+    )
+  );
+}
+
+const WORKER_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+function cleanSwarmWorktrees(manifest, opts = {}) {
+  const name = opts.name ? String(opts.name).trim() : null;
+  const all = Boolean(opts.all);
+  const wtMap =
+    manifest.swarm_worktrees &&
+    typeof manifest.swarm_worktrees === 'object' &&
+    !Array.isArray(manifest.swarm_worktrees)
+      ? { ...manifest.swarm_worktrees }
+      : {};
+  const runSlug = path.basename(toPosix(manifest.run_dir)) || 'run';
+  const runWtDir = path.resolve(manifest.repo_root, '.autoresearch-worktrees', runSlug);
+  const rootWtDir = path.resolve(manifest.repo_root, '.autoresearch-worktrees');
+
+  const targets = all ? Object.keys(wtMap) : name ? [name] : [];
+  const removed = [];
+  const missing = [];
+
+  for (const slug of targets) {
+    const entry = wtMap[slug];
+    const wtPath = entry && typeof entry.path === 'string'
+      ? path.resolve(entry.path)
+      : path.resolve(runWtDir, slug);
+    const existed = Boolean(entry) || fs.existsSync(wtPath);
+    if (!existed) {
+      missing.push(slug);
+      continue;
+    }
+    if (fs.existsSync(wtPath)) {
+      const rmRes = runGit(['worktree', 'remove', '--force', wtPath], manifest.repo_root);
+      if (rmRes.status !== 0 && fs.existsSync(wtPath)) {
+        fs.rmSync(wtPath, { recursive: true, force: true });
+      }
+    }
+    delete wtMap[slug];
+    removed.push({ name: slug, path: wtPath });
+  }
+
+  if (all && fs.existsSync(runWtDir)) {
+    try {
+      for (const entry of fs.readdirSync(runWtDir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const leftoverPath = path.join(runWtDir, entry.name);
+        const rmRes = runGit(['worktree', 'remove', '--force', leftoverPath], manifest.repo_root);
+        if (rmRes.status !== 0 && fs.existsSync(leftoverPath)) {
+          fs.rmSync(leftoverPath, { recursive: true, force: true });
+        }
+        removed.push({ name: entry.name, path: leftoverPath });
+      }
+    } catch {
+      // ignore unreadable directory
+    }
+  }
+
+  runGit(['worktree', 'prune'], manifest.repo_root);
+
+  for (const dir of [runWtDir, rootWtDir]) {
+    try {
+      if (fs.existsSync(dir) && fs.readdirSync(dir).length === 0) {
+        fs.rmdirSync(dir);
+      }
+    } catch {
+      // non-fatal if non-empty or already removed
+    }
+  }
+
+  if (Object.keys(wtMap).length === 0) {
+    delete manifest.swarm_worktrees;
+  } else {
+    manifest.swarm_worktrees = wtMap;
+  }
+
+  return { removed, missing };
+}
+
+function cmdWorktreePrep(argv) {
+  const flags = parseCliFlags(argv, {
+    subcommand: 'worktree-prep',
+    allowedKeys: ['manifest', 'name', 'base-sha'],
+  });
+  if (flags.help) {
+    printHelp('worktree-prep');
+    process.exit(0);
+  }
+  if (!flags.manifest) die('--manifest is required');
+  if (!flags.name) die('--name is required');
+
+  const workerSlug = String(flags.name).trim();
+  if (!WORKER_SLUG_RE.test(workerSlug)) {
+    die(`Invalid worker slug '${workerSlug}'. Must match /^[a-z0-9][a-z0-9_-]{0,31}$/.`);
+  }
+
+  const { manifestPath, manifest } = loadManifest(flags.manifest);
+  if (manifest.status === 'closed' || manifest.closed_at) {
+    die('RSI run is already closed (finalized).');
+  }
+
+  const baseShaRaw = flags['base-sha']
+    ? String(flags['base-sha']).trim()
+    : (manifest.incumbent?.sha || manifest.baseline_sha);
+  if (!baseShaRaw) {
+    die('No base SHA available (run evaluate --baseline first or pass --base-sha).');
+  }
+  const revRes = runGit(['rev-parse', '--verify', `${baseShaRaw}^{commit}`], manifest.repo_root);
+  if (revRes.status !== 0) {
+    die(`Invalid --base-sha commit '${baseShaRaw}': ${(revRes.stderr || '').trim()}`);
+  }
+  const baseSha = revRes.stdout.trim();
+
+  const runSlug = path.basename(toPosix(manifest.run_dir)) || 'run';
+  const wtPath = path.resolve(manifest.repo_root, '.autoresearch-worktrees', runSlug, workerSlug);
+  if (fs.existsSync(wtPath)) {
+    die(`Worktree path already exists: ${wtPath}`);
+  }
+  fs.mkdirSync(path.dirname(wtPath), { recursive: true });
+
+  const addRes = runGit(['worktree', 'add', '--detach', wtPath, baseSha], manifest.repo_root);
+  if (addRes.status !== 0) {
+    die(`git worktree add failed: ${(addRes.stderr || addRes.stdout || '').trim()}`);
+  }
+
+  const symlinked = [];
+  for (const rel of collectForkSymlinkPaths(manifest)) {
+    const src = path.resolve(manifest.repo_root, rel);
+    const dst = path.resolve(wtPath, rel);
+    let dstExists = false;
+    try {
+      fs.lstatSync(dst);
+      dstExists = true;
+    } catch {
+      dstExists = false;
+    }
+    if (!dstExists && fs.existsSync(src)) {
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      const st = fs.statSync(src);
+      fs.symlinkSync(src, dst, st.isDirectory() ? 'dir' : 'file');
+      symlinked.push(rel);
+    }
+  }
+
+  manifest.swarm_worktrees = manifest.swarm_worktrees && typeof manifest.swarm_worktrees === 'object'
+    ? manifest.swarm_worktrees
+    : {};
+  manifest.swarm_worktrees[workerSlug] = {
+    name: workerSlug,
+    path: wtPath,
+    base_sha: baseSha,
+    created_at: new Date().toISOString(),
+  };
+  saveManifest(manifestPath, manifest);
+
+  console.log(
+    JSON.stringify(
+      {
+        ok: true,
+        name: workerSlug,
+        path: wtPath,
+        base_sha: baseSha,
+        symlinked,
+      },
+      null,
+      2
+    )
+  );
+}
+
+function cmdWorktreeClean(argv) {
+  const flags = parseCliFlags(argv, {
+    subcommand: 'worktree-clean',
+    allowedKeys: ['manifest', 'name', 'all'],
+  });
+  if (flags.help) {
+    printHelp('worktree-clean');
+    process.exit(0);
+  }
+  if (!flags.manifest) die('--manifest is required');
+  const hasName = flags.name !== undefined && String(flags.name).trim() !== '';
+  const hasAll = Boolean(flags.all);
+  if ((hasName && hasAll) || (!hasName && !hasAll)) {
+    die('Specify either --name <worker_slug> or --all', 64);
+  }
+  const workerSlug = hasName ? String(flags.name).trim() : null;
+  if (workerSlug && !WORKER_SLUG_RE.test(workerSlug)) {
+    die(`Invalid worker slug '${workerSlug}'. Must match /^[a-z0-9][a-z0-9_-]{0,31}$/.`);
+  }
+
+  const { manifestPath, manifest } = loadManifest(flags.manifest);
+  const res = cleanSwarmWorktrees(manifest, { name: workerSlug, all: hasAll });
+  saveManifest(manifestPath, manifest);
+
+  console.log(
+    JSON.stringify(
+      {
+        ok: true,
+        removed: res.removed,
+        ...(res.missing.length > 0 ? { missing: res.missing } : {}),
+        pruned: true,
       },
       null,
       2
@@ -3356,6 +3684,11 @@ function cmdFinalize(argv) {
 
   manifest.status = 'closed';
   manifest.closed_at = nowIso;
+  try {
+    cleanSwarmWorktrees(manifest, { all: true });
+  } catch {
+    // best-effort cleanup of swarm worktrees on finalize
+  }
   saveManifest(manifestPath, manifest);
 
   const activePath = path.join(runDirAbs, '.ar-active');
@@ -3438,6 +3771,12 @@ switch (subcmd) {
   case 'fork-prep':
     cmdForkPrep(rest);
     break;
+  case 'worktree-prep':
+    cmdWorktreePrep(rest);
+    break;
+  case 'worktree-clean':
+    cmdWorktreeClean(rest);
+    break;
   case 'sim':
     cmdSim(rest);
     break;
@@ -3451,5 +3790,5 @@ switch (subcmd) {
     cmdFinalize(rest);
     break;
   default:
-    die('Usage: rsi-gate.mjs {init|check-scope|rollback|evaluate|fork-prep|sim|critic-packet|brief|finalize} [options]', 64);
+    die('Usage: rsi-gate.mjs {init|check-scope|rollback|evaluate|fork-prep|worktree-prep|worktree-clean|sim|critic-packet|brief|finalize} [options]', 64);
 }
