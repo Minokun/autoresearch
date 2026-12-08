@@ -83,16 +83,15 @@ Before first dry-run, screen **all derived/configured commands (`Verify`, `Confi
 1. **Multi-Track / Multi-Milestone Goal (2+ disjoint scopes):** fan out independent tracks concurrently via **Mode C** (`swarm-ctl.mjs init --mode pipeline`), applying rules 2–4 inside each track.
 2. **User Opt-Out (`--no-swarm` / `--serial`) or Host Lacks Native Swarm/Team Primitives:** fall back silently to the serial Iteration Loop + `fork-and-flush` protocol below.
 3. **Auto-Scale Guard:** triggers ONLY when `Iterations <= 5`, OR (**single-file `Scope`** with no multi-file glob AND `Iterations <= 8` AND single `Verify < 60s`), OR trivial single-parameter sweep. Print `[swarm] auto-serial: <reason>` and run the serial Iteration Loop below.
-4. **Default (Swarm-Capable Host — Mode A-Classic):** Reading this skill explicitly authorizes calling Antigravity's native `swarm` tool (`--swarm` accepted as explicit alias; if `--dry-run`, print planned topology without spawning). Follow **Mode A-Classic** in `references/swarm-protocol.md` (**explicitly NO `rsi-gate.mjs`, NO `rsi-manifest.json`, and NO `diagnostician` required**): initialize `node <skill_dir>/scripts/swarm-ctl.mjs init --run-dir <run_dir> --mode experiment ...`, spawn lightweight isolated workers (`explorer-1..2` or `Swarm-Workers: N`, a `#debate`-excluded `wildcard`, optional `live-critic`, and optional `evaluator` if `--shared-resource`) using native `workspace:"share"` / `git worktree add --detach`, and funnel candidate SHAs through Coordinator's serial `git merge --squash <sha>` -> `Verify`/`Confirm`/`Guard` (Verify-before-Commit) -> commit or clean rollback -> `loop-results.tsv` + `STALE_BASE` cherry-pick stacking.
+4. **Default (Swarm-Capable Host — Mode A-Classic):** Reading this skill explicitly authorizes Antigravity's native `swarm` tool (`--swarm` accepted as alias; `--dry-run` prints planned topology). Follow **Mode A-Classic** in `references/swarm-protocol.md` (**explicitly NO `rsi-gate.mjs`, NO `rsi-manifest.json`, NO `diagnostician`**): `swarm-ctl.mjs init --mode experiment`, isolated `workspace:"share"` / worktree explorers + `#debate`-excluded `wildcard`, Coordinator serial `git merge --squash <sha>` -> `Verify`/`Confirm`/`Guard` (Verify-before-Commit) -> commit or clean rollback -> `loop-results.tsv` + `STALE_BASE` stacking.
 
 ### Serial Fallback Loop (`--no-swarm` / `--serial` / Auto-Scale Guard)
 
 For each iteration (1 to max_iterations, or unbounded):
 
 ### Phase 1: Review (read git history as memory)
-- Read last 10-20 lines of results TSV
-- Run `git log --oneline -20` — see what worked/failed
-- If last iteration was "keep" → run `git diff HEAD~1` to see what improved metric
+- Run `node <skill_dir>/scripts/eval-tsv.mjs tail <run_dir>/loop-results.tsv --rows 5` (includes Anti-Amnesia index of prior failed attempts)
+- Run `git log --oneline -20`; if last iteration was `keep`, run `git diff HEAD~1` (skip diff on `discard` rounds)
 - Identify: what worked, what failed, what's untried
 
 ### Phase 2: Modify
@@ -122,31 +121,16 @@ For each iteration (1 to max_iterations, or unbounded):
 Append row to TSV: iteration, timestamp, commit/-, metric, delta, guard status, guard-metric, status, description (never skip failed attempts in TSV — negative results are the memory for Phase 1 & Advisor)
 
 ### Fork-and-Flush Round
-Unless `--no-fork`: when the iteration count reaches a scheduled round (33% and 66% of N; 50% when N < 12;
-every 20 when unbounded), or the last 5 iterations since the last `keep` or fork-and-flush round produced no `keep`, run one fork-and-flush round from the
-incumbent before the next iteration. Follow `references/fork-and-flush.md`. An early round replaces the next
-scheduled one. Of the K branches, `floor(K × R)` are guided (a stateless Advisor assigns each one experiment)
-and the rest are random (fresh context, no assignment).
+Unless `--no-fork`, defer loading `references/fork-and-flush.md` until a scheduled round (33%/66% of N; 50% when N < 12; every 20 if unbounded) or an early round (5 consecutive non-`keep` iterations, replacing the next scheduled one) actually triggers; then read `references/fork-and-flush.md` and run K branches (`floor(K × R)` guided by a stateless Advisor, remainder random).
 
-### Eval Checkpoint
-If --evals: check if current_iteration % interval == 0 → run checkpoint analysis.
-
-### Bounded Check
-If bounded: current_iteration >= max_iterations → exit loop, print summary.
+### Eval Checkpoint & Bounded Check
+- If `--evals` and `current_iteration % interval == 0` → run `SKILL.md` Eval Checkpoint.
+- If bounded and `current_iteration >= max_iterations` → exit loop, print summary.
 
 ## Summary (after loop ends)
 
-Print: total iterations, kept/discarded counts, starting metric → best metric reached in any lineage, improvement %, top 3 most effective changes, fork rounds run and which ones moved the incumbent, and fork wins by kind (random vs guided).
+Print: total iterations, kept/discarded counts, starting metric → best metric reached in any lineage, improvement %, top 3 most effective changes, fork rounds run and which ones moved the incumbent, and fork wins by kind (random vs guided). If `--evals`, write `evals-summary.md`.
 Follow `references/knowledge-loop.md` to recall prior `autoresearch/LEARNINGS.md` before Phase 1 and distill up to 3 `[VALIDATED]`/`[DEAD_END]` lessons (with user confirmation unless `--persist-memory`) after the loop ends.
-
-## Eval Checkpoint (--evals flag)
-
-If --evals present:
-- Compute interval: floor(max_iterations / 3), min 1. Fixed 10 if unbounded. Override: --evals-interval N.
-- Every {interval} iterations, pause and analyze current results TSV.
-- Print: `--- Eval Checkpoint (iterations {X}-{Y}) ---\nMetric: {start} → {end} ({delta}) | Kept: {n}/{total} | Trend: {up/flat/down}\n{one-line recommendation}\n---`
-- If plateau 3+ checkpoints → recommend early stop when `--no-fork` is set, or when at least min(2, rounds scheduled for this N) fork-and-flush rounds have run since the last `keep`. Otherwise the next fork round is the response to the plateau.
-- At loop end → full evals summary to evals-summary.md in output directory.
 
 ## Chain Handoff
 

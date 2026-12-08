@@ -5,7 +5,7 @@ argument-hint: "[Goal: <text>] [Scope: <glob>] [Metric: <text>] [Verify: <cmd>] 
 disable-model-invocation: true
 ---
 
-EXECUTE IMMEDIATELY — do not deliberate before reading this protocol, `references/rsi-critic-protocol.md`, and (unless `--no-swarm`/`--serial` is passed) `references/swarm-protocol.md`.
+EXECUTE IMMEDIATELY — do not deliberate before reading this protocol and (unless `--no-swarm`/`--serial` is passed) `references/swarm-protocol.md`.
 
 All `scripts/...`, `references/...`, and `workflows/...` paths below resolve relative to the `autoresearch` skill directory (`<skill_dir>`), never the caller's working directory.
 
@@ -40,7 +40,7 @@ Extract from `$ARGUMENTS` (any missing required items are derived in Phases 0–
 
 ## Phase 0: 4-Gate RSI Readiness Audit
 
-1. Read `references/rsi-critic-protocol.md`. Also read:
+1. Load domain reference only if applicable:
    - `references/algorithm-experiment-protocol.md` if the goal targets ML, clustering, ranking, retrieval, prompts, or heuristics;
    - `references/behavior-preserving-optimization.md` if the goal targets latency, throughput, memory, or runtime.
 2. Inspect the target codebase and existing tests/evals to evaluate **Gate 0 (Upstream Input Sanity)** + **Gates 1–4**:
@@ -55,7 +55,7 @@ Extract from `$ARGUMENTS` (any missing required items are derived in Phases 0–
 
 ## Phase 1: Verifier Scaffolding, Safety Screen & Immutable Lock
 
-1. Derive or scaffold clean, read-only verifier scripts (preferring the Diagnostics JSON contract in `references/rsi-critic-protocol.md`: `{metric, guard_passed, guard_metrics, diagnostics}`) if the user only provided a natural-language goal. When wrapping regex, JSONPath, or numeric assertions, prefer `<skill_dir>/scripts/assert-eval.mjs` (`stdin`-only via pipe, `--config <rules.json>`, emits exit-0 Diagnostics JSON unless `--strict-exit` is passed for `Guard`). Never place evaluators inside `Scope`.
+1. Derive or scaffold clean, read-only verifier scripts (preferring Diagnostics JSON: `{metric, guard_passed, guard_metrics, diagnostics}`) if the user only provided a natural-language goal. When wrapping regex, JSONPath, or numeric assertions, prefer `<skill_dir>/scripts/assert-eval.mjs` (`stdin`-only via pipe, `--config <rules.json>`, emits exit-0 Diagnostics JSON unless `--strict-exit` is passed for `Guard`). Never place evaluators inside `Scope`.
 2. **Safety Screen**: run `bash <skill_dir>/scripts/orchestrate.sh screen-cmd "<cmd>"` on every derived `Verify`, `Confirm`, and `Guard` command. Refuse on `refuse`.
 3. **Single Upfront Confirmation (`ctx.ui`)**: check whether `autoresearch/sim/<module>.json` (or an overlapping-`Scope` persistent SIM) exists (or explicit `Carry-SIM:`), then present the proposed RSI config in one concise batch for confirmation:
    - Autonomy Tier (`L1_AUTO` / `L2_GATED`)
@@ -115,22 +115,19 @@ Before Iteration 1, recall prior lessons (`references/knowledge-loop.md`):
 
 ### Phase 2A: Mode A-RSI Swarm (Default on Swarm-Capable Hosts)
 
-Follow **Mode A-RSI** in `references/swarm-protocol.md` (Phases 0, 1, 3, and 4 remain identical):
-- After `rsi-gate.mjs init` and baseline evaluation, initialize `node <skill_dir>/scripts/swarm-ctl.mjs init --run-dir <run_dir> --mode experiment ...` and prepare per-worker worktrees via `node <skill_dir>/scripts/rsi-gate.mjs worktree-prep --manifest <run_dir>/rsi-manifest.json --name <worker_slug>`.
-- Spawn `diagnostician`, `explorer-1..M` (`Swarm-Workers: N`), a `#debate`-excluded `wildcard` (`board --exclude-channel debate`), `live-critic` (`critique_cap = 1`), and optional `evaluator` (when `--shared-resource` is set). On Antigravity, use the native `swarm` tool (`workspace:"share"`, `swarm_monitor`, `swarm.model` failover).
-- Before submitting candidate work, compute deterministic scope hash via `node <skill_dir>/scripts/swarm-ctl.mjs hash-files --root <worktree_root> --globs "<scope>"` and pass `--scope-hash <sha256>` to `swarm-ctl.mjs submit` to deduplicate identical `(base_sha, scope_hash)` submissions before consuming evaluation budget.
-- Only `coordinator` calls `swarm-ctl.mjs next-eval`, `node <skill_dir>/scripts/rsi-gate.mjs evaluate --manifest <run_dir>/rsi-manifest.json --iteration <iter> --from-sha <candidate_sha> ...`, and `swarm-ctl.mjs resolve`; handle `STALE_BASE` runner-ups via `git cherry-pick` stacking and run periodic Wildcard Flush.
-- On completion, run `swarm-ctl.mjs close` and `node <skill_dir>/scripts/rsi-gate.mjs worktree-clean --manifest <run_dir>/rsi-manifest.json --all`, then proceed directly to mandatory Phase 3 (`workflows/rsi-critic.py` in isolated `#blind` context) and Phase 4 (`rsi-gate.mjs finalize` + `promotion-brief.md`).
+Execute **Mode A-RSI** in `references/swarm-protocol.md` (Phases 0, 1, 3, and 4 stay identical):
+- Initialize `swarm-ctl.mjs init --mode experiment` + `rsi-gate.mjs worktree-prep`; spawn `diagnostician` (emitting `<=400 tok` `<run_dir>/diag-digest.md`), `explorer-1..M`, `#debate`-excluded `wildcard`, `live-critic` (`critique_cap = 1`), and optional `evaluator` (`--shared-resource`), using native `swarm` (`workspace:"share"`, `swarm{action:"models"}` dynamic routing, `swarm_monitor`) on Antigravity.
+- Workers deduplicate `(base_sha, scope_hash)` via `swarm-ctl.mjs hash-files --root <worktree_root> --globs "<scope>"` before `submit --slim`, use `--slim` on write commands (`propose`/`submit`/`next-eval`/`resolve`), and read incremental deltas via `board --since <last_seq> --limit 20`.
+- Only `coordinator` calls `rsi-gate.mjs evaluate --from-sha` + `resolve --slim`, stacks `STALE_BASE` runner-ups, runs Wildcard Flush, then closes (`swarm-ctl.mjs close`, `worktree-clean --all`) before mandatory Phase 3 (`workflows/rsi-critic.py` in `#blind`) and Phase 4 (`rsi-gate.mjs finalize`).
 
 ### Phase 2B: Sequential RSI Loop (Fallback / Auto-Serial / `--no-swarm`)
 
 For `iteration = 1 .. max_iterations`:
 1. **Fresh-Context Review**: inspect:
-   - `node <skill_dir>/scripts/rsi-gate.mjs sim show --manifest <run_dir>/rsi-manifest.json --format md` (root-cause-grouped SIM history, provenance, and predicted-vs-observed outcomes)
-   - last 15–20 rows of `<run_dir>/rsi-results.tsv` (including negative `discard`/`guard-fail` rows)
-   - `<run_dir>/last_diagnostics.json` (error-bucket breakdown of current incumbent)
-   - `git diff <baseline_sha>..<incumbent_sha>` (or `git show <incumbent_sha>`)
-   - recalled `LEARNINGS.md` `[DEAD_END]` constraints
+   - `node <skill_dir>/scripts/rsi-gate.mjs sim show --manifest <run_dir>/rsi-manifest.json --since-round <R> --summary --format md`
+   - `node <skill_dir>/scripts/eval-tsv.mjs tail <run_dir>/rsi-results.tsv --rows 5` (includes Anti-Amnesia index of prior dead-ends)
+   - Only when the prior round was `keep`: inspect `<run_dir>/last_diagnostics.json` (or `diag-digest.md`) and `git diff <prev_incumbent_sha>..<incumbent_sha>` — skip unchanged `last_diagnostics.json` and `git diff` on `discard` rounds
+   - Recalled `LEARNINGS.md` `[DEAD_END]` constraints
 
    **SIM Reasoning Guidelines** (adapted from arXiv:2611.18856 Appendix D.2 & F.6):
    - Check `provenance` (`dataset`, `policy`, `metric`) before trusting any prior entry.
@@ -154,17 +151,14 @@ For `iteration = 1 .. max_iterations`:
    ```
    `rsi-gate.mjs` automatically enforces strict CLI flags (`--description` required; unknown flags like `--hypothesis` fail fast), scope check, SHA256 verifier integrity, Verify → Confirm → Guard/Guard-Metric, deterministic `fixed`/`missed`/`regressed` SIM attribution, atomic commit on `keep`, and automatic rollback on `discard` / `discard-noise` / `guard-fail` / `scope-violation` / `verifier-tampered` / `crash`. Preserve this exact CLI flag template across plan/execute handoffs.
 4. **Escape Local Optima (`Fork-and-Flush`) & Plateau Stop**: unless `--no-fork`, follow `loop_control.recommended_action` emitted by `rsi-gate.mjs evaluate` (and `iteration-context` hook alerts):
-   - When `recommended_action === "trigger_fork"` (default after 5 consecutive non-`keep` iterations, or at 33%/66% checkpoints), run `node <skill_dir>/scripts/rsi-gate.mjs fork-prep --manifest <run_dir>/rsi-manifest.json --record-round` (or pass `--shared-resource`) to generate ready-to-run `fork_args` (including `sim_memory_path`, `origin_repo`, and `symlink_paths`), then execute `workflows/fork-and-flush.py` (`references/fork-and-flush.md`). To promote a winning branch safely without triggering `history-tampered`, bring its changes in via `git merge --squash <winner_sha>` and run `node <skill_dir>/scripts/rsi-gate.mjs evaluate --manifest <run_dir>/rsi-manifest.json --iteration <next_iter> --problem-id <P_k|new> --action <add|revise|replace|remove> [--predict-buckets "<b1,b2>"] --description "fork winner: ..."` so Confirm + Guard + SHA256 integrity + SIM recording are enforced identically.
-   - When `recommended_action === "early_stop"` (plateau persists after fork rounds or `--early-stop-after`), stop the search loop cleanly and proceed to Phase 3 (Critic Audit).
+   - Only when `recommended_action === "trigger_fork"` (default after 5 consecutive non-`keep` iterations, or at 33%/66% checkpoints): read `references/fork-and-flush.md`, run `node <skill_dir>/scripts/rsi-gate.mjs fork-prep --manifest <run_dir>/rsi-manifest.json --record-round` (pass `--shared-resource` if set) to get `fork_args`, and execute `workflows/fork-and-flush.py`. Bring any winner in via `git merge --squash <winner_sha>` and run `rsi-gate.mjs evaluate` (`--iteration <next_iter> ... --description "fork winner: ..."`).
+   - When `recommended_action === "early_stop"`, stop the search loop cleanly and proceed to Phase 3 (Critic Audit).
 
 ## Phase 3: Independent Adversarial Critic Audit
 
 When the loop finishes, if `incumbent.sha != baseline.sha`:
-- Run the zero-history Critic workflow (which runs a read-only `research` workflow agent):
-  `run_workflow(ScriptPath="<skill_dir>/workflows/rsi-critic.py", Args={"manifest_path": "<run_dir>/rsi-manifest.json"})`
-- If `run_workflow` is unavailable in the host (or for single-critic audits), generate the deterministic audit packet via:
-  `node <skill_dir>/scripts/rsi-gate.mjs critic-packet --manifest <run_dir>/rsi-manifest.json`
-  and pass that packet to a fresh `research` subagent (`invoke_subagent`) with the 7-Point Anti-Goodhart & SIM Integrity Checklist (`causal_and_sim_consistency`, `active_branch_coverage`, and `anti_gaming_warnings` included) from `references/rsi-critic-protocol.md`, writing `<run_dir>/critic-report.json`.
+- On Antigravity: run the zero-history Critic workflow directly (`run_workflow(ScriptPath="<skill_dir>/workflows/rsi-critic.py", Args={"manifest_path": "<run_dir>/rsi-manifest.json"})`, which embeds the 7-Point checklist).
+- On non-Antigravity hosts (or when `run_workflow` is unavailable): generate `node <skill_dir>/scripts/rsi-gate.mjs critic-packet --manifest <run_dir>/rsi-manifest.json`, lazy-load `references/rsi-critic-protocol.md` for the 7-Point Anti-Goodhart & SIM Integrity Checklist, and pass the packet to a fresh non-swarm subagent writing `<run_dir>/critic-report.json`.
 
 ## Phase 4: Paired Sealed Holdout, Promotion Brief & CRSI Compounding
 

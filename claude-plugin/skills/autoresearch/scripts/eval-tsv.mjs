@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 
-// Deterministic TSV analyzer and cross-run comparator for autoresearch evals.
+// Deterministic TSV analyzer, anti-amnesia tailer, and cross-run comparator for autoresearch evals.
 // Usage:
-//   node scripts/eval-tsv.mjs analyze <results.tsv> [--format text|json|md]
-//   node scripts/eval-tsv.mjs compare <baseline.tsv> <candidate.tsv> [--format text|json|md] [--force]
+//   node scripts/eval-tsv.mjs analyze <results.tsv> [--format text|json|md] [--pretty]
+//   node scripts/eval-tsv.mjs compare <baseline.tsv> <candidate.tsv> [--format text|json|md] [--force] [--pretty]
+//   node scripts/eval-tsv.mjs tail <results.tsv> [--rows 5] [--format text|json|md] [--pretty]
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -11,8 +12,9 @@ import path from 'node:path';
 function usage() {
   console.error(
     'Usage:\n' +
-    '  eval-tsv.mjs analyze <results.tsv> [--format text|json|md]\n' +
-    '  eval-tsv.mjs compare <baseline.tsv> <candidate.tsv> [--format text|json|md] [--force]'
+    '  eval-tsv.mjs analyze <results.tsv> [--format text|json|md] [--pretty]\n' +
+    '  eval-tsv.mjs compare <baseline.tsv> <candidate.tsv> [--format text|json|md] [--force] [--pretty]\n' +
+    '  eval-tsv.mjs tail <results.tsv> [--rows 5] [--format text|json|md] [--pretty]'
   );
   process.exit(2);
 }
@@ -23,6 +25,8 @@ function parseArgs(argv) {
   const cmd = args[0];
   let format = 'text';
   let force = false;
+  let rows = 5;
+  let pretty = process.env.AR_PRETTY_JSON === '1';
   const positional = [];
 
   for (let i = 1; i < args.length; i++) {
@@ -31,8 +35,17 @@ function parseArgs(argv) {
       format = args[++i];
     } else if (tok.startsWith('--format=')) {
       format = tok.slice('--format='.length);
+    } else if (tok === '--rows' && args[i + 1] !== undefined) {
+      rows = Number(args[++i]);
+    } else if (tok.startsWith('--rows=')) {
+      rows = Number(tok.slice('--rows='.length));
     } else if (tok === '--force') {
       force = true;
+    } else if (tok === '--pretty') {
+      pretty = true;
+    } else if (tok.startsWith('--pretty=')) {
+      const v = tok.slice('--pretty='.length);
+      pretty = v === 'true' || v === '1';
     } else if (tok.startsWith('-')) {
       console.error(`Unknown option: ${tok}`);
       process.exit(2);
@@ -45,7 +58,11 @@ function parseArgs(argv) {
     console.error(`Invalid --format: ${format}`);
     process.exit(2);
   }
-  return { cmd, positional, format, force };
+  if (!Number.isInteger(rows) || rows < 1) {
+    console.error(`Invalid --rows: ${rows} (must be integer >= 1)`);
+    process.exit(2);
+  }
+  return { cmd, positional, format, force, rows, pretty };
 }
 
 function parseTsv(filePath) {
@@ -98,9 +115,11 @@ function parseTsv(filePath) {
   }
 
   const rows = [];
+  const rawDataLines = [];
   for (let i = headerIdx + 1; i < lines.length; i++) {
     const line = lines[i];
     if (line.startsWith('#')) continue;
+    rawDataLines.push(line);
     const cols = line.split('\t');
     const obj = {};
     headers.forEach((h, idx) => {
@@ -117,7 +136,7 @@ function parseTsv(filePath) {
     throw new Error(`No data rows in TSV: ${filePath}`);
   }
 
-  return { filePath, direction, headers, rows };
+  return { filePath, direction, headers, rows, rawHeaderLine: lines[headerIdx], rawDataLines };
 }
 
 function isBetter(a, b, direction) {
@@ -358,18 +377,118 @@ function formatCompareText(res, asMd) {
   return lines.join('\n') + '\n';
 }
 
+function summarizePriorNegatives(priorRows) {
+  const negativeCounts = {};
+  const failedItems = [];
+  let negativeTotal = 0;
+
+  for (const r of priorRows) {
+    const st = String(r.status || '').toLowerCase().trim();
+    if (!st || st === 'baseline' || st === 'keep' || st === 'keep (reworked)') continue;
+    negativeTotal += 1;
+    negativeCounts[st] = (negativeCounts[st] || 0) + 1;
+    const iter = String(r.iteration || '?').trim();
+    const desc = String(r.description || '').replace(/[\t\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+    const shortDesc = desc.length > 60 ? desc.slice(0, 57) + '...' : desc;
+    failedItems.push(`r${iter}(${st})${shortDesc ? `:${shortDesc}` : ''}`);
+  }
+
+  if (negativeTotal === 0) {
+    return {
+      summary: '[Prior negative/dead-ends: none]',
+      counts: {},
+      total: 0,
+      items: [],
+    };
+  }
+
+  const countPairs = Object.entries(negativeCounts)
+    .map(([k, v]) => `${k}=${v}`)
+    .join(', ');
+  const preview = [];
+  let len = 0;
+  for (let i = failedItems.length - 1; i >= 0; i--) {
+    const item = failedItems[i];
+    if (preview.length >= 6 || (preview.length > 0 && len + item.length + 2 > 260)) break;
+    preview.unshift(item);
+    len += item.length + 2;
+  }
+  const omitted = failedItems.length - preview.length;
+  const descPart = preview.join('; ') + (omitted > 0 ? `; +${omitted} earlier` : '');
+  return {
+    summary: `[Prior negative/dead-ends: ${negativeTotal} (${countPairs}) — ${descPart}]`,
+    counts: negativeCounts,
+    total: negativeTotal,
+    items: failedItems,
+  };
+}
+
+function tailTsv(filePath, rowCount) {
+  const parsed = parseTsv(filePath);
+  const { headers, rows, rawHeaderLine, rawDataLines } = parsed;
+  const tailCount = Math.min(rows.length, Math.max(1, rowCount));
+  const splitIdx = rows.length - tailCount;
+  const priorRows = rows.slice(0, splitIdx);
+  const tailRows = rows.slice(splitIdx);
+  const tailRawLines = rawDataLines.slice(splitIdx);
+  const priorNeg = summarizePriorNegatives(priorRows);
+
+  return {
+    file: filePath,
+    total_rows: rows.length,
+    tail_rows_count: tailRows.length,
+    prior_rows_count: priorRows.length,
+    prior_negative_total: priorNeg.total,
+    prior_negative_counts: priorNeg.counts,
+    prior_negative_summary: priorNeg.summary,
+    headers,
+    header_line: rawHeaderLine,
+    tail_lines: tailRawLines,
+    rows: tailRows,
+  };
+}
+
+function formatTailText(res, asMd) {
+  if (asMd) {
+    return [
+      `## Evals Tail (${path.basename(res.file)}, last ${res.tail_rows_count} of ${res.total_rows} rows)`,
+      res.prior_negative_summary,
+      '```tsv',
+      res.header_line,
+      ...res.tail_lines,
+      '```',
+      '',
+    ].join('\n');
+  }
+  return [
+    res.header_line,
+    ...res.tail_lines,
+    res.prior_negative_summary,
+    '',
+  ].join('\n');
+}
+
+function stringifyJson(obj, pretty) {
+  return JSON.stringify(obj, null, pretty ? 2 : undefined);
+}
+
 try {
-  const { cmd, positional, format, force } = parseArgs(process.argv);
+  const { cmd, positional, format, force, rows, pretty } = parseArgs(process.argv);
   if (cmd === 'analyze') {
     if (positional.length !== 1) usage();
     const res = analyzeTsv(positional[0]);
-    if (format === 'json') process.stdout.write(JSON.stringify(res, null, 2) + '\n');
+    if (format === 'json') process.stdout.write(stringifyJson(res, pretty) + '\n');
     else process.stdout.write(formatAnalyzeText(res, format === 'md'));
   } else if (cmd === 'compare') {
     if (positional.length !== 2) usage();
     const res = compareTsvs(positional[0], positional[1], force);
-    if (format === 'json') process.stdout.write(JSON.stringify(res, null, 2) + '\n');
+    if (format === 'json') process.stdout.write(stringifyJson(res, pretty) + '\n');
     else process.stdout.write(formatCompareText(res, format === 'md'));
+  } else if (cmd === 'tail') {
+    if (positional.length !== 1) usage();
+    const res = tailTsv(positional[0], rows);
+    if (format === 'json') process.stdout.write(stringifyJson(res, pretty) + '\n');
+    else process.stdout.write(formatTailText(res, format === 'md'));
   } else {
     usage();
   }

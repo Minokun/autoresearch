@@ -16,7 +16,7 @@ import path from 'node:path';
 
 const VALID_TYPES = new Set(['VALIDATED', 'DEAD_END', 'DECISION', 'CORRECTION']);
 const PINNED_TYPES = new Set(['CORRECTION', 'DEAD_END']);
-const BOOLEAN_FLAGS = new Set(['resolve-origin', 'apply', 'help']);
+const BOOLEAN_FLAGS = new Set(['resolve-origin', 'apply', 'pretty', 'help']);
 const STALE_LOCK_MS = 30_000;
 const LOCK_TIMEOUT_MS = 45_000;
 const DEFAULT_MAX_TOKENS = 800;
@@ -28,12 +28,17 @@ const NEXT_ID_RE = /<!--\s*next_id:\s*(\d+)\s*-->/;
 function usage() {
   console.error(
     'Usage:\n' +
-    '  learnings.mjs query <learnings.md> [--query <text>] [--scope <glob>] [--max-tokens 800] [--limit <N>]\n' +
-    '  learnings.mjs append <learnings.md> --type <VALIDATED|DEAD_END|DECISION|CORRECTION> --source <run-dir> --summary <text> [--scope <glob>] [--resolve-origin]\n' +
-    '  learnings.mjs supersede <learnings.md> --id <L-xxx> --by <L-yyy> [--resolve-origin]\n' +
-    '  learnings.mjs consolidate <learnings.md> [--apply] [--resolve-origin]'
+    '  learnings.mjs query <learnings.md> [--query <text>] [--scope <glob>] [--max-tokens 800] [--limit <N>] [--pretty]\n' +
+    '  learnings.mjs append <learnings.md> --type <VALIDATED|DEAD_END|DECISION|CORRECTION> --source <run-dir> --summary <text> [--scope <glob>] [--resolve-origin] [--pretty]\n' +
+    '  learnings.mjs supersede <learnings.md> --id <L-xxx> --by <L-yyy> [--resolve-origin] [--pretty]\n' +
+    '  learnings.mjs consolidate <learnings.md> [--apply] [--resolve-origin] [--pretty]'
   );
   process.exit(2);
+}
+
+function emitJson(obj, flags) {
+  const pretty = Boolean(flags && flags.pretty) || process.env.AR_PRETTY_JSON === '1';
+  process.stdout.write(JSON.stringify(obj, null, pretty ? 2 : undefined) + '\n');
 }
 
 function sleep(ms) {
@@ -490,7 +495,7 @@ function queryLearnings(filePath, flags) {
   const activeScope = hasScope ? validateScopeFlag(flags.scope) : null;
 
   if (!fs.existsSync(filePath)) {
-    process.stdout.write(JSON.stringify({
+    emitJson({
       total: 0,
       matched: 0,
       pinned_tokens: 0,
@@ -498,7 +503,7 @@ function queryLearnings(filePath, flags) {
       superseded_filtered: 0,
       entries: [],
       message: 'No learnings recorded yet.',
-    }, null, 2) + '\n');
+    }, flags);
     return;
   }
 
@@ -575,14 +580,14 @@ function queryLearnings(filePath, flags) {
     totalTokensEst += tok;
   }
 
-  process.stdout.write(JSON.stringify({
+  emitJson({
     total: allEntries.length,
     matched: selected.length,
     pinned_tokens: pinnedTokens,
     total_tokens_est: totalTokensEst,
     superseded_filtered: supersededFiltered,
     entries: selected,
-  }, null, 2) + '\n');
+  }, flags);
 }
 
 async function appendLearning(filePath, flags) {
@@ -624,13 +629,13 @@ async function appendLearning(filePath, flags) {
         normalizeSummary(e.summary) === norm
     );
     if (dup) {
-      process.stdout.write(JSON.stringify({
+      emitJson({
         status: 'duplicate',
         total: entries.length,
         consolidation_recommended: entries.length > 100,
         file: targetPath,
         entry: dup.line,
-      }, null, 2) + '\n');
+      }, flags);
       return;
     }
 
@@ -648,7 +653,7 @@ async function appendLearning(filePath, flags) {
     writeAtomic(targetPath, updated);
 
     const newTotal = entries.length + 1;
-    process.stdout.write(JSON.stringify({
+    emitJson({
       status: 'appended',
       id: assignedId,
       next_id: nextId,
@@ -656,7 +661,7 @@ async function appendLearning(filePath, flags) {
       consolidation_recommended: newTotal > 100,
       file: targetPath,
       entry: newLine,
-    }, null, 2) + '\n');
+    }, flags);
   });
 }
 
@@ -692,13 +697,13 @@ async function supersedeLearning(filePath, flags) {
     }
 
     if (target.superseded_by === byId) {
-      process.stdout.write(JSON.stringify({
+      emitJson({
         status: 'already_superseded',
         id: targetId,
         superseded_by: byId,
         file: targetPath,
         entry: target.line,
-      }, null, 2) + '\n');
+      }, flags);
       return;
     }
     if (target.superseded_by) {
@@ -713,13 +718,13 @@ async function supersedeLearning(filePath, flags) {
     const body = lines.join('\n');
     writeAtomic(targetPath, body.endsWith('\n') ? body : body + trailingNewline);
 
-    process.stdout.write(JSON.stringify({
+    emitJson({
       status: 'superseded',
       id: targetId,
       superseded_by: byId,
       file: targetPath,
       entry: updatedLine.trim(),
-    }, null, 2) + '\n');
+    }, flags);
   });
 }
 
@@ -777,7 +782,7 @@ async function consolidateLearnings(filePath, flags) {
 
   if (!apply) {
     if (!fs.existsSync(targetPath)) {
-      process.stdout.write(JSON.stringify({
+      emitJson({
         status: 'dry_run',
         applied: false,
         file: targetPath,
@@ -789,11 +794,11 @@ async function consolidateLearnings(filePath, flags) {
         next_id: 1,
         folded_entries: [],
         archived_entries: [],
-      }, null, 2) + '\n');
+      }, flags);
       return;
     }
     const plan = planConsolidation(fs.readFileSync(targetPath, 'utf8'));
-    process.stdout.write(JSON.stringify({
+    emitJson({
       status: 'dry_run',
       applied: false,
       file: targetPath,
@@ -805,13 +810,13 @@ async function consolidateLearnings(filePath, flags) {
       next_id: plan.preservedNextId,
       folded_entries: plan.foldedDuplicates.map((e) => e.line),
       archived_entries: plan.supersededEntries.map((e) => e.line),
-    }, null, 2) + '\n');
+    }, flags);
     return;
   }
 
   await withLock(targetPath, () => {
     if (!fs.existsSync(targetPath)) {
-      process.stdout.write(JSON.stringify({
+      emitJson({
         status: 'consolidated',
         applied: true,
         file: targetPath,
@@ -823,7 +828,7 @@ async function consolidateLearnings(filePath, flags) {
         next_id: 1,
         folded_entries: [],
         archived_entries: [],
-      }, null, 2) + '\n');
+      }, flags);
       return;
     }
 
@@ -849,7 +854,7 @@ async function consolidateLearnings(filePath, flags) {
     if (!newContent.endsWith('\n')) newContent += '\n';
     writeAtomic(targetPath, newContent);
 
-    process.stdout.write(JSON.stringify({
+    emitJson({
       status: 'consolidated',
       applied: true,
       file: targetPath,
@@ -861,7 +866,7 @@ async function consolidateLearnings(filePath, flags) {
       next_id: plan.preservedNextId,
       folded_entries: plan.foldedDuplicates.map((e) => e.line),
       archived_entries: plan.supersededEntries.map((e) => e.line),
-    }, null, 2) + '\n');
+    }, flags);
   });
 }
 

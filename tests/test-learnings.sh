@@ -330,5 +330,14 @@ grep -q 'CORRECTION' "$KNOWLEDGE_LOOP_MD" \
   && pass "knowledge-loop.md documents all Upgrade 2 & metabolic loop contracts" \
   || fail "knowledge-loop.md missing required documentation"
 
+L_COMPACT=$(node "$LEARNINGS_JS" query "$META_FILE" --query "threshold")
+L_PRETTY=$(node "$LEARNINGS_JS" query "$META_FILE" --query "threshold" --pretty)
+L_ENV_PRETTY=$(AR_PRETTY_JSON=1 node "$LEARNINGS_JS" query "$META_FILE" --query "threshold")
+[[ "$(printf '%s\n' "$L_COMPACT" | wc -l | tr -d ' ')" -eq 1 ]] \
+  && [[ "$(printf '%s\n' "$L_PRETTY" | wc -l | tr -d ' ')" -gt 1 ]] \
+  && [[ "$(printf '%s\n' "$L_ENV_PRETTY" | wc -l | tr -d ' ')" -gt 1 ]] \
+  && pass "learnings.mjs emits compact JSON by default and pretty JSON with --pretty or AR_PRETTY_JSON=1" \
+  || fail "learnings.mjs compact vs --pretty failed"
+
 printf '\nSummary: %d passed, %d failed (total %d)\n' "$PASS" "$FAIL" "$TOTAL"
 [[ "$FAIL" -eq 0 ]]

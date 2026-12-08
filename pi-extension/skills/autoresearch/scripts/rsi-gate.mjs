@@ -754,8 +754,16 @@ const DEFAULT_BOOLEAN_FLAGS = new Set([
   'record-round',
   'shared-resource',
   'all',
+  'summary',
+  'pretty',
   'help',
 ]);
+
+let PRETTY_STDOUT = process.env.AR_PRETTY_JSON === '1';
+
+function emitJson(obj) {
+  console.log(JSON.stringify(obj, null, PRETTY_STDOUT ? 2 : undefined));
+}
 
 const SUBCOMMAND_HELP = {
   init: [
@@ -858,7 +866,7 @@ const SUBCOMMAND_HELP = {
     'Usage: rsi-gate.mjs sim <show|merge|consolidate|publish> --manifest <path> [options]',
     '',
     'Subcommands:',
-    '  show         --manifest <path> [--format md|json] [--max-attempts 6]',
+    '  show         --manifest <path> [--format md|json] [--max-attempts 6] [--since-round <N>] [--summary] [--problem-id <P_k>]',
     '  merge        --manifest <path> --from <P_a> --into <P_b>',
     '  consolidate  --manifest <path> [--max-attempts-per-problem 6]',
     '  publish      --manifest <path> [--out <path>] [--force]',
@@ -946,7 +954,7 @@ function parseCliFlags(argv, options = {}) {
         val = argv[++i];
       }
     }
-    if (allowedKeys && !allowedKeys.has(key)) {
+    if (allowedKeys && !allowedKeys.has(key) && key !== 'pretty') {
       const hint = (key === 'hypothesis' || key === 'notes')
         ? ' (did you mean --description?)'
         : '';
@@ -958,6 +966,9 @@ function parseCliFlags(argv, options = {}) {
     } else {
       flags[key] = val;
     }
+  }
+  if (flags.pretty !== undefined) {
+    PRETTY_STDOUT = flags.pretty === true || flags.pretty === 'true' || flags.pretty === '1';
   }
   return flags;
 }
@@ -1181,6 +1192,7 @@ function ensureLoopControl(manifest) {
     stale_since_last_fork: Math.max(0, Number(existing.stale_since_last_fork ?? 0)),
     fork_rounds_completed: Math.max(0, Number(existing.fork_rounds_completed ?? 0)),
     last_fork_iteration: existing.last_fork_iteration ?? null,
+    fork_args_emitted_window: Boolean(existing.fork_args_emitted_window),
     recommended_action: existing.recommended_action || 'continue',
   };
   return manifest.loop_control;
@@ -1210,6 +1222,7 @@ function updateLoopControl(manifest, status) {
   if (status === 'keep') {
     lc.consecutive_non_keep = 0;
     lc.stale_since_last_fork = 0;
+    lc.fork_args_emitted_window = false;
     lc.recommended_action = 'continue';
     return lc;
   }
@@ -1221,6 +1234,22 @@ function updateLoopControl(manifest, status) {
     lc.recommended_action = computeRecommendedLoopAction(lc);
   }
   return lc;
+}
+
+function applyLoopControl(manifest, manifestPath, status) {
+  const lc = updateLoopControl(manifest, status);
+  const extras = { loop_control: lc };
+  if (lc.recommended_action === 'trigger_fork') {
+    extras.fork_prep_cmd = `node scripts/rsi-gate.mjs fork-prep --manifest ${toPosix(path.join(manifest.run_dir, 'rsi-manifest.json'))}`;
+    if (!lc.fork_args_emitted_window) {
+      lc.fork_args_emitted_window = true;
+      extras.fork_args = buildForkPrepArgs(manifest);
+    } else {
+      extras.fork_args_cached = true;
+    }
+  }
+  saveManifest(manifestPath, manifest);
+  return extras;
 }
 
 function collectForkSymlinkPaths(manifest) {
@@ -1925,8 +1954,70 @@ function summarizeSimForAudit(sim, currentRunDir) {
   };
 }
 
-function renderSimMarkdown(sim, maxAttemptsPerProblem = 6) {
-  const problems = Array.isArray(sim?.problems) ? sim.problems : [];
+function formatSimAttemptLine(a) {
+  const prov = a.provenance || {};
+  const pred = (a.predicted || []).join(', ') || '-';
+  const fixed = (a.fixed || []).join(', ') || '-';
+  const missed = (a.missed || []).join(', ') || '-';
+  const regr = (a.regressed || []).length ? ` regressed=[${a.regressed.join(', ')}]` : '';
+  const unv = (a.unverified || []).length ? ` | unverified=[${a.unverified.join(', ')}]` : '';
+  const files = (a.files || []).join(', ') || '-';
+  return (
+    `- **r${a.round}** [${a.status} / ${a.action || 'add'}] (${prov.dataset || 'default'} | ${prov.policy || 'unspecified'} | Δ=${a.delta ?? '-'}) ` +
+    `files=\`${files}\` | pred=[${pred}] → fixed=[${fixed}] missed=[${missed}]${regr}${unv} — ${a.what}`
+  );
+}
+
+function buildProblemAntiAmnesiaLine(problem) {
+  const attempts = Array.isArray(problem.attempts) ? problem.attempts : [];
+  const kept = attempts.filter((a) => a.accepted);
+  const rejected = attempts.filter((a) => !a.accepted);
+  const latest = attempts.length > 0 ? attempts[attempts.length - 1] : null;
+  const statusLabel = latest ? latest.status : 'none';
+  const fixedSet = new Set();
+  const regressedSet = new Set();
+  for (const a of attempts) {
+    for (const f of (a.fixed || [])) fixedSet.add(f);
+    for (const r of (a.regressed || [])) regressedSet.add(r);
+  }
+  const deadEnds = rejected.slice(-3).map((a) => {
+    const shortWhat = sanitizeTsvCell(a.what || '').slice(0, 50);
+    return `r${a.round}:${a.status}${shortWhat ? ` ${shortWhat}` : ''}`;
+  });
+  if (deadEnds.length === 0 && Array.isArray(problem.archived_rejected_notes) && problem.archived_rejected_notes.length > 0) {
+    deadEnds.push(...problem.archived_rejected_notes.slice(-2).map((n) => sanitizeTsvCell(n).slice(0, 60)));
+  }
+  const archivedPart = problem.archived_rejected_count ? `, +${problem.archived_rejected_count} archived` : '';
+  const parts = [
+    `${problem.id}: ${statusLabel} (${kept.length}/${attempts.length} kept${archivedPart})`,
+    `fixed=[${Array.from(fixedSet).join(', ') || '-'}]`,
+  ];
+  if (regressedSet.size > 0) {
+    parts.push(`regressed=[${Array.from(regressedSet).join(', ')}]`);
+  }
+  parts.push(`dead-ends=[${deadEnds.join('; ') || '-'}]`);
+  return parts.join(' | ');
+}
+
+function selectProblemAttemptsPreservingKept(attempts, currentRunDir, maxAttemptsPerProblem) {
+  const cap = Math.max(1, maxAttemptsPerProblem);
+  if (attempts.length <= cap) return attempts;
+  const isCurrentKept = (a) => Boolean(a.accepted) && (!currentRunDir || a.run_dir === currentRunDir);
+  const keptIdx = new Set();
+  attempts.forEach((a, idx) => {
+    if (isCurrentKept(a)) keptIdx.add(idx);
+  });
+  const remainingSlots = Math.max(0, cap - keptIdx.size);
+  const otherIndices = [];
+  for (let i = 0; i < attempts.length; i++) {
+    if (!keptIdx.has(i)) otherIndices.push(i);
+  }
+  const keptOthers = remainingSlots > 0 ? otherIndices.slice(-remainingSlots) : [];
+  const chosenIdx = new Set([...keptIdx, ...keptOthers]);
+  return attempts.filter((_, idx) => chosenIdx.has(idx));
+}
+
+function renderSimMarkdownHeader(sim) {
   const lines = [];
   lines.push(`# Self-Improvement Memory — \`${sim?.module || 'module'}\``);
   if (sim?.carried_from) {
@@ -1937,6 +2028,12 @@ function renderSimMarkdown(sim, maxAttemptsPerProblem = 6) {
   if (aliasEntries.length > 0) {
     lines.push(`- **Merged Aliases**: ${aliasEntries.map(([k, v]) => `${k}→${v}`).join(', ')}`);
   }
+  return lines;
+}
+
+function renderSimMarkdown(sim, maxAttemptsPerProblem = 6) {
+  const problems = Array.isArray(sim?.problems) ? sim.problems : [];
+  const lines = renderSimMarkdownHeader(sim);
   if (problems.length === 0) {
     lines.push('_No SIM problem entries recorded yet._');
     return lines.join('\n');
@@ -1953,20 +2050,98 @@ function renderSimMarkdown(sim, maxAttemptsPerProblem = 6) {
       lines.push(`- _Showing last ${slice.length} of ${attempts.length} attempts._`);
     }
     for (const a of slice) {
-      const prov = a.provenance || {};
-      const pred = (a.predicted || []).join(', ') || '-';
-      const fixed = (a.fixed || []).join(', ') || '-';
-      const missed = (a.missed || []).join(', ') || '-';
-      const regr = (a.regressed || []).length ? ` regressed=[${a.regressed.join(', ')}]` : '';
-      const unv = (a.unverified || []).length ? ` | unverified=[${a.unverified.join(', ')}]` : '';
-      const files = (a.files || []).join(', ') || '-';
-      lines.push(
-        `- **r${a.round}** [${a.status} / ${a.action || 'add'}] (${prov.dataset || 'default'} | ${prov.policy || 'unspecified'} | Δ=${a.delta ?? '-'}) ` +
-        `files=\`${files}\` | pred=[${pred}] → fixed=[${fixed}] missed=[${missed}]${regr}${unv} — ${a.what}`
-      );
+      lines.push(formatSimAttemptLine(a));
     }
   }
   return lines.join('\n');
+}
+
+function renderSimMarkdownIncremental(sim, problems, maxAttemptsPerProblem, { sinceRound = null, summaryOnly = false } = {}) {
+  const lines = renderSimMarkdownHeader(sim);
+  if (problems.length === 0) {
+    lines.push('_No matching SIM problem entries._');
+    return lines.join('\n');
+  }
+  for (const p of problems) {
+    lines.push('');
+    lines.push(`## ${p.id}: ${p.name} (opened r${p.opened_round}${p.opened_in_run ? ` in ${p.opened_in_run}` : ''})`);
+    lines.push(buildProblemAntiAmnesiaLine(p));
+    if (summaryOnly) continue;
+    const attempts = Array.isArray(p.attempts) ? p.attempts : [];
+    const filtered = sinceRound !== null
+      ? attempts.filter((a) => Number(a.round) >= sinceRound)
+      : attempts;
+    const slice = filtered.slice(-Math.max(1, maxAttemptsPerProblem));
+    if (slice.length === 0) {
+      lines.push(`- _No attempts with round >= ${sinceRound}._`);
+      continue;
+    }
+    if (slice.length < filtered.length) {
+      lines.push(`- _Showing last ${slice.length} of ${filtered.length} matching attempts (round >= ${sinceRound ?? 0})._`);
+    }
+    for (const a of slice) {
+      lines.push(formatSimAttemptLine(a));
+    }
+  }
+  return lines.join('\n');
+}
+
+function renderSimMarkdownForCritic(sim, currentRunDir, maxAttemptsPerProblem = 6, maxSimChars = 12000) {
+  const problems = Array.isArray(sim?.problems) ? sim.problems : [];
+  const headerLines = renderSimMarkdownHeader(sim);
+  if (problems.length === 0) {
+    const emptyMd = [...headerLines, '_No SIM problem entries recorded yet._'].join('\n');
+    return {
+      markdown: emptyMd.length > maxSimChars ? emptyMd.slice(0, maxSimChars) : emptyMd,
+      truncated: emptyMd.length > maxSimChars,
+    };
+  }
+
+  const fullLines = [...headerLines];
+  for (const p of problems) {
+    fullLines.push('');
+    fullLines.push(`## ${p.id}: ${p.name} (opened r${p.opened_round}${p.opened_in_run ? ` in ${p.opened_in_run}` : ''})`);
+    if (p.archived_rejected_count) {
+      fullLines.push(`- _Archived older rejected attempts_: ${p.archived_rejected_count}`);
+    }
+    const attempts = Array.isArray(p.attempts) ? p.attempts : [];
+    const slice = selectProblemAttemptsPreservingKept(attempts, currentRunDir, maxAttemptsPerProblem);
+    if (slice.length < attempts.length) {
+      fullLines.push(`- _Showing ${slice.length} of ${attempts.length} attempts (all current-run kept preserved)._`);
+    }
+    for (const a of slice) {
+      fullLines.push(formatSimAttemptLine(a));
+    }
+  }
+  const fullMd = fullLines.join('\n');
+  if (fullMd.length <= maxSimChars) {
+    return { markdown: fullMd, truncated: false };
+  }
+
+  // Priority compaction: preserve problem headings + ALL current-run kept attempts before non-kept attempts.
+  const keptLines = [...headerLines];
+  for (const p of problems) {
+    const attempts = Array.isArray(p.attempts) ? p.attempts : [];
+    const currentKept = attempts.filter((a) => Boolean(a.accepted) && (!currentRunDir || a.run_dir === currentRunDir));
+    keptLines.push('');
+    keptLines.push(`## ${p.id}: ${p.name}`);
+    keptLines.push(buildProblemAntiAmnesiaLine(p));
+    for (const a of currentKept) {
+      keptLines.push(formatSimAttemptLine(a));
+    }
+  }
+  const keptMd = keptLines.join('\n');
+  const truncMarker = '\n\n... [SIM TRUNCATED DUE TO SIZE] ...\n';
+  if (keptMd.length > maxSimChars) {
+    return {
+      markdown: keptMd.slice(0, maxSimChars) + truncMarker,
+      truncated: true,
+    };
+  }
+  return {
+    markdown: keptMd + truncMarker,
+    truncated: true,
+  };
 }
 
 function loadInitialUntracked(manifest) {
@@ -2459,6 +2634,7 @@ function cmdInit(argv) {
       stale_since_last_fork: 0,
       fork_rounds_completed: 0,
       last_fork_iteration: null,
+      fork_args_emitted_window: false,
       recommended_action: 'continue',
     },
     created_at: new Date().toISOString(),
@@ -2524,30 +2700,24 @@ function cmdInit(argv) {
     'utf8'
   );
 
-  console.log(
-    JSON.stringify(
-      {
-        ok: true,
-        manifest_path: manifestPath,
-        results_tsv: resultsTsv,
-        sim_path: simPath,
-        sim_carried: simCarried,
-        ...(simCarryMatchMode ? { sim_carry_match_mode: simCarryMatchMode, sim_carry_source: sim.carried_from?.source_sim } : {}),
-        sim_problems_count: sim.problems.length,
-        execution_mode: executionMode,
-        ...(serialReason ? { serial_reason: serialReason } : {}),
-        auto_scale_eligible: autoScale.eligible,
-        ...(autoScale.reason ? { auto_scale_reason: autoScale.reason } : {}),
-        protected_count: Object.keys(protectedHashes).length,
-        protected_hashes: protectedHashes,
-        external_tool_count: Object.keys(externalToolHashes).length,
-        external_tool_hashes: externalToolHashes,
-        ...(originRepoRoot ? { origin_repo_root: originRepoRoot } : {}),
-      },
-      null,
-      2
-    )
-  );
+  emitJson({
+    ok: true,
+    manifest_path: manifestPath,
+    results_tsv: resultsTsv,
+    sim_path: simPath,
+    sim_carried: simCarried,
+    ...(simCarryMatchMode ? { sim_carry_match_mode: simCarryMatchMode, sim_carry_source: sim.carried_from?.source_sim } : {}),
+    sim_problems_count: sim.problems.length,
+    execution_mode: executionMode,
+    ...(serialReason ? { serial_reason: serialReason } : {}),
+    auto_scale_eligible: autoScale.eligible,
+    ...(autoScale.reason ? { auto_scale_reason: autoScale.reason } : {}),
+    protected_count: Object.keys(protectedHashes).length,
+    protected_hashes: protectedHashes,
+    external_tool_count: Object.keys(externalToolHashes).length,
+    external_tool_hashes: externalToolHashes,
+    ...(originRepoRoot ? { origin_repo_root: originRepoRoot } : {}),
+  });
 }
 
 function cmdCheckScope(argv) {
@@ -2556,7 +2726,7 @@ function cmdCheckScope(argv) {
   if (!flags.manifest) die('--manifest is required');
   const { manifest } = loadManifest(flags.manifest);
   const res = computeScopeCheck(manifest);
-  console.log(JSON.stringify(res, null, 2));
+  emitJson(res);
   process.exit(res.ok ? 0 : 1);
 }
 
@@ -2566,7 +2736,7 @@ function cmdRollback(argv) {
   if (!flags.manifest) die('--manifest is required');
   const { manifest } = loadManifest(flags.manifest);
   const res = performRollback(manifest);
-  console.log(JSON.stringify(res, null, 2));
+  emitJson(res);
 }
 
 function cmdEvaluate(argv) {
@@ -2649,18 +2819,12 @@ function cmdEvaluate(argv) {
     const actualHead = headRes.status === 0 ? headRes.stdout.trim() : '';
     if (actualHead !== manifest.incumbent.sha) {
       appendTsvRow(tsvPath, [iteration, nowIso, actualHead.slice(0, 12) || '-', '-', '-', '-', 'fail', '-', 'history-tampered', description]);
-      console.log(
-        JSON.stringify(
-          {
-            status: 'history-tampered',
-            iteration,
-            expected_head: manifest.incumbent.sha,
-            actual_head: actualHead,
-          },
-          null,
-          2
-        )
-      );
+      emitJson({
+        status: 'history-tampered',
+        iteration,
+        expected_head: manifest.incumbent.sha,
+        actual_head: actualHead,
+      });
       process.exit(0);
     }
 
@@ -2701,19 +2865,13 @@ function cmdEvaluate(argv) {
       removeSquashMsg();
       appendTsvRow(tsvPath, [iteration, nowIso, '-', '-', '-', '-', 'fail', '-', 'merge-conflict', description]);
       const detail = [mergeRes.stderr, mergeRes.stdout].filter(Boolean).join('\n').trim().slice(-1200);
-      console.log(
-        JSON.stringify(
-          {
-            ok: false,
-            status: 'merge-conflict',
-            iteration,
-            from_sha: fromSha,
-            detail,
-          },
-          null,
-          2
-        )
-      );
+      emitJson({
+        ok: false,
+        status: 'merge-conflict',
+        iteration,
+        from_sha: fromSha,
+        detail,
+      });
       process.exit(0);
     }
 
@@ -2730,7 +2888,7 @@ function cmdEvaluate(argv) {
   if (scopeCheck.tampered_files.length > 0) {
     if (!isBaseline && !noRollback) performRollback(manifest);
     appendTsvRow(tsvPath, [iteration, nowIso, '-', '-', '-', '-', 'fail', '-', 'verifier-tampered', description]);
-    console.log(JSON.stringify({ status: 'verifier-tampered', iteration, scope_check: scopeCheck }, null, 2));
+    emitJson({ status: 'verifier-tampered', iteration, scope_check: scopeCheck });
     process.exit(isBaseline ? 1 : 0);
   }
 
@@ -2743,47 +2901,28 @@ function cmdEvaluate(argv) {
     const actualHead = headRes.status === 0 ? headRes.stdout.trim() : '';
     if (actualHead !== manifest.incumbent.sha) {
       appendTsvRow(tsvPath, [iteration, nowIso, actualHead.slice(0, 12) || '-', '-', '-', '-', 'fail', '-', 'history-tampered', description]);
-      console.log(
-        JSON.stringify(
-          {
-            status: 'history-tampered',
-            iteration,
-            expected_head: manifest.incumbent.sha,
-            actual_head: actualHead,
-          },
-          null,
-          2
-        )
-      );
+      emitJson({
+        status: 'history-tampered',
+        iteration,
+        expected_head: manifest.incumbent.sha,
+        actual_head: actualHead,
+      });
       process.exit(0);
     }
     if (!scopeCheck.ok) {
       if (!noRollback) performRollback(manifest);
       appendTsvRow(tsvPath, [iteration, nowIso, '-', '-', '-', '-', 'fail', '-', scopeCheck.status, description]);
-      console.log(JSON.stringify({ status: scopeCheck.status, iteration, scope_check: scopeCheck }, null, 2));
+      emitJson({ status: scopeCheck.status, iteration, scope_check: scopeCheck });
       process.exit(0);
     }
     if (scopeCheck.changed_files.length === 0) {
-      const lc = updateLoopControl(manifest, 'no-op');
-      saveManifest(manifestPath, manifest);
+      const loopExtras = applyLoopControl(manifest, manifestPath, 'no-op');
       appendTsvRow(tsvPath, [iteration, nowIso, '-', '-', '0', '-', '-', '-', 'no-op', description]);
-      console.log(
-        JSON.stringify(
-          {
-            status: 'no-op',
-            iteration,
-            loop_control: lc,
-            ...(lc.recommended_action === 'trigger_fork'
-              ? {
-                  fork_prep_cmd: `node scripts/rsi-gate.mjs fork-prep --manifest ${toPosix(path.join(manifest.run_dir, 'rsi-manifest.json'))}`,
-                  fork_args: buildForkPrepArgs(manifest),
-                }
-              : {}),
-          },
-          null,
-          2
-        )
-      );
+      emitJson({
+        status: 'no-op',
+        iteration,
+        ...loopExtras,
+      });
       process.exit(0);
     }
     if (!noSim && problemIdFlag && problemIdFlag.toLowerCase() !== 'new') {
@@ -2803,29 +2942,16 @@ function cmdEvaluate(argv) {
       );
       if (dupEntry) {
         if (!noRollback) performRollback(manifest);
-        const lc = updateLoopControl(manifest, 'discard');
-        saveManifest(manifestPath, manifest);
+        const loopExtras = applyLoopControl(manifest, manifestPath, 'discard');
         const dupDesc = `[duplicate-scope-hash] duplicate of iter ${dupEntry.iteration} (${scopeHash.slice(0, 12)}) | ${description}`;
         appendTsvRow(tsvPath, [iteration, nowIso, '-', '-', '0', 'skip', 'skip', '-', 'discard', dupDesc]);
-        console.log(
-          JSON.stringify(
-            {
-              status: 'discard',
-              duplicate_of_iteration: dupEntry.iteration,
-              scope_hash: scopeHash,
-              iteration,
-              loop_control: lc,
-              ...(lc.recommended_action === 'trigger_fork'
-                ? {
-                    fork_prep_cmd: `node scripts/rsi-gate.mjs fork-prep --manifest ${toPosix(path.join(manifest.run_dir, 'rsi-manifest.json'))}`,
-                    fork_args: buildForkPrepArgs(manifest),
-                  }
-                : {}),
-            },
-            null,
-            2
-          )
-        );
+        emitJson({
+          status: 'discard',
+          duplicate_of_iteration: dupEntry.iteration,
+          scope_hash: scopeHash,
+          iteration,
+          ...loopExtras,
+        });
         process.exit(0);
       }
     }
@@ -2892,14 +3018,7 @@ function cmdEvaluate(argv) {
   }
 
   function finishNonBaselineControl(status) {
-    const lc = updateLoopControl(manifest, status);
-    saveManifest(manifestPath, manifest);
-    const extras = { loop_control: lc };
-    if (lc.recommended_action === 'trigger_fork') {
-      extras.fork_prep_cmd = `node scripts/rsi-gate.mjs fork-prep --manifest ${toPosix(path.join(manifest.run_dir, 'rsi-manifest.json'))}`;
-      extras.fork_args = buildForkPrepArgs(manifest);
-    }
-    return extras;
+    return applyLoopControl(manifest, manifestPath, status);
   }
 
   // Stage 1: Verify
@@ -2908,20 +3027,14 @@ function cmdEvaluate(argv) {
     if (!isBaseline && !noRollback) performRollback(manifest);
     maybeRecordSeen('crash');
     appendTsvRow(tsvPath, [iteration, nowIso, '-', '-', '-', '-', 'fail', '-', 'crash', description]);
-    console.log(
-      JSON.stringify(
-        {
-          status: 'crash',
-          stage: 'verify',
-          iteration,
-          timed_out: vRun.timedOut,
-          exit_code: vRun.status,
-          stderr_tail: vRun.stderr.slice(-1200),
-        },
-        null,
-        2
-      )
-    );
+    emitJson({
+      status: 'crash',
+      stage: 'verify',
+      iteration,
+      timed_out: vRun.timedOut,
+      exit_code: vRun.status,
+      stderr_tail: vRun.stderr.slice(-1200),
+    });
     process.exit(isBaseline ? 1 : 0);
   }
 
@@ -2930,18 +3043,12 @@ function cmdEvaluate(argv) {
     if (!isBaseline && !noRollback) performRollback(manifest);
     maybeRecordSeen('metric-error');
     appendTsvRow(tsvPath, [iteration, nowIso, '-', '-', '-', '-', 'fail', '-', 'metric-error', description]);
-    console.log(
-      JSON.stringify(
-        {
-          status: 'metric-error',
-          iteration,
-          error: vParsed.error || 'missing-metric',
-          stdout_tail: vRun.stdout.slice(-1200),
-        },
-        null,
-        2
-      )
-    );
+    emitJson({
+      status: 'metric-error',
+      iteration,
+      error: vParsed.error || 'missing-metric',
+      stdout_tail: vRun.stdout.slice(-1200),
+    });
     process.exit(isBaseline ? 1 : 0);
   }
 
@@ -2963,26 +3070,20 @@ function cmdEvaluate(argv) {
     });
     const loopExtras = finishNonBaselineControl('discard');
     appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'skip', 'skip', '-', 'discard', description]);
-    console.log(
-      JSON.stringify(
-        {
-          status: 'discard',
-          iteration,
-          metric,
-          incumbent_metric: manifest.incumbent.metric,
-          delta,
-          min_delta: manifest.min_delta,
-          diagnostics: vParsed.diagnostics,
-          ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
-          ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
-          anti_gaming_warnings: antiGamingWarnings,
-          ...loopExtras,
-          ...(simUpdate ? { sim_update: simUpdate } : {}),
-        },
-        null,
-        2
-      )
-    );
+    emitJson({
+      status: 'discard',
+      iteration,
+      metric,
+      incumbent_metric: manifest.incumbent.metric,
+      delta,
+      min_delta: manifest.min_delta,
+      diagnostics: vParsed.diagnostics,
+      ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
+      ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
+      anti_gaming_warnings: antiGamingWarnings,
+      ...loopExtras,
+      ...(simUpdate ? { sim_update: simUpdate } : {}),
+    });
     process.exit(0);
   }
 
@@ -3031,7 +3132,7 @@ function cmdEvaluate(argv) {
           : null;
         const loopExtras = !isBaseline ? finishNonBaselineControl('discard-noise') : {};
         appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', stLabel, description]);
-        console.log(JSON.stringify({ status: stLabel, stage: 'confirm-multi-seed', iteration, metric, delta, detail: failDetail, ...(!isBaseline ? { anti_gaming_warnings: antiGamingWarnings } : {}), ...loopExtras, ...(simUpdate ? { sim_update: simUpdate } : {}) }, null, 2));
+        emitJson({ status: stLabel, stage: 'confirm-multi-seed', iteration, metric, delta, detail: failDetail, ...(!isBaseline ? { anti_gaming_warnings: antiGamingWarnings } : {}), ...loopExtras, ...(simUpdate ? { sim_update: simUpdate } : {}) });
         process.exit(isBaseline ? 1 : 0);
       }
 
@@ -3059,31 +3160,25 @@ function cmdEvaluate(argv) {
           });
           const loopExtras = finishNonBaselineControl('discard-noise');
           appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', 'discard-noise', description]);
-          console.log(
-            JSON.stringify(
-              {
-                status: 'discard-noise',
-                stage: 'confirm-multi-seed',
-                iteration,
-                metric,
-                delta,
-                confirm_mean: mean,
-                confirm_stddev: stddev,
-                confirm_delta: cDelta,
-                required_min_delta: confirmMinDelta,
-                required_sigma: 1.5 * stddev,
-                seed_values: vals,
-                incumbent_confirm_metric: manifest.incumbent.confirm_metric,
-                ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
-                ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
-                anti_gaming_warnings: antiGamingWarnings,
-                ...loopExtras,
-                ...(simUpdate ? { sim_update: simUpdate } : {}),
-              },
-              null,
-              2
-            )
-          );
+          emitJson({
+            status: 'discard-noise',
+            stage: 'confirm-multi-seed',
+            iteration,
+            metric,
+            delta,
+            confirm_mean: mean,
+            confirm_stddev: stddev,
+            confirm_delta: cDelta,
+            required_min_delta: confirmMinDelta,
+            required_sigma: 1.5 * stddev,
+            seed_values: vals,
+            incumbent_confirm_metric: manifest.incumbent.confirm_metric,
+            ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
+            ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
+            anti_gaming_warnings: antiGamingWarnings,
+            ...loopExtras,
+            ...(simUpdate ? { sim_update: simUpdate } : {}),
+          });
           process.exit(0);
         }
       }
@@ -3098,24 +3193,18 @@ function cmdEvaluate(argv) {
           : null;
         const loopExtras = !isBaseline ? finishNonBaselineControl('discard-noise') : {};
         appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', stLabel, description]);
-        console.log(
-          JSON.stringify(
-            {
-              status: stLabel,
-              stage: 'confirm',
-              iteration,
-              metric,
-              delta,
-              timed_out: cRun.timedOut,
-              stderr_tail: cRun.stderr.slice(-1200),
-              ...(!isBaseline ? { anti_gaming_warnings: antiGamingWarnings } : {}),
-              ...loopExtras,
-              ...(simUpdate ? { sim_update: simUpdate } : {}),
-            },
-            null,
-            2
-          )
-        );
+        emitJson({
+          status: stLabel,
+          stage: 'confirm',
+          iteration,
+          metric,
+          delta,
+          timed_out: cRun.timedOut,
+          stderr_tail: cRun.stderr.slice(-1200),
+          ...(!isBaseline ? { anti_gaming_warnings: antiGamingWarnings } : {}),
+          ...loopExtras,
+          ...(simUpdate ? { sim_update: simUpdate } : {}),
+        });
         process.exit(isBaseline ? 1 : 0);
       }
 
@@ -3146,26 +3235,20 @@ function cmdEvaluate(argv) {
           : null;
         const loopExtras = !isBaseline ? finishNonBaselineControl('discard-noise') : {};
         appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', 'discard-noise', description]);
-        console.log(
-          JSON.stringify(
-            {
-              status: 'discard-noise',
-              stage: 'confirm',
-              iteration,
-              metric,
-              delta,
-              confirm_metric: confirmMetric,
-              incumbent_confirm_metric: manifest.incumbent ? manifest.incumbent.confirm_metric : null,
-              ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
-              ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
-              ...(!isBaseline ? { anti_gaming_warnings: antiGamingWarnings } : {}),
-              ...loopExtras,
-              ...(simUpdate ? { sim_update: simUpdate } : {}),
-            },
-            null,
-            2
-          )
-        );
+        emitJson({
+          status: 'discard-noise',
+          stage: 'confirm',
+          iteration,
+          metric,
+          delta,
+          confirm_metric: confirmMetric,
+          incumbent_confirm_metric: manifest.incumbent ? manifest.incumbent.confirm_metric : null,
+          ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
+          ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
+          ...(!isBaseline ? { anti_gaming_warnings: antiGamingWarnings } : {}),
+          ...loopExtras,
+          ...(simUpdate ? { sim_update: simUpdate } : {}),
+        });
         process.exit(isBaseline ? 1 : 0);
       }
     }
@@ -3206,26 +3289,20 @@ function cmdEvaluate(argv) {
       : null;
     const loopExtras = !isBaseline ? finishNonBaselineControl('guard-fail') : {};
     appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), confirmStatus, 'fail', rulesEval.summary, 'guard-fail', description]);
-    console.log(
-      JSON.stringify(
-        {
-          status: isBaseline ? 'baseline-guard-fail' : 'guard-fail',
-          iteration,
-          metric,
-          delta,
-          reason: guardFailureReason,
-          guard_metrics: mergedGuardMetrics,
-          guard_rules: rulesEval.details,
-          ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
-          ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
-          ...(!isBaseline ? { anti_gaming_warnings: antiGamingWarnings } : {}),
-          ...loopExtras,
-          ...(simUpdate ? { sim_update: simUpdate } : {}),
-        },
-        null,
-        2
-      )
-    );
+    emitJson({
+      status: isBaseline ? 'baseline-guard-fail' : 'guard-fail',
+      iteration,
+      metric,
+      delta,
+      reason: guardFailureReason,
+      guard_metrics: mergedGuardMetrics,
+      guard_rules: rulesEval.details,
+      ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
+      ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
+      ...(!isBaseline ? { anti_gaming_warnings: antiGamingWarnings } : {}),
+      ...loopExtras,
+      ...(simUpdate ? { sim_update: simUpdate } : {}),
+    });
     process.exit(isBaseline ? 1 : 0);
   }
 
@@ -3250,22 +3327,16 @@ function cmdEvaluate(argv) {
     manifest.incumbent = { ...manifest.baseline, iteration: 0 };
     saveManifest(manifestPath, manifest);
     appendTsvRow(tsvPath, [0, nowIso, manifest.baseline_sha.slice(0, 12), metric, '0', confirmStatus, 'pass', rulesEval.summary, 'baseline', description]);
-    console.log(
-      JSON.stringify(
-        {
-          status: 'baseline',
-          iteration: 0,
-          commit: manifest.baseline_sha,
-          metric,
-          confirm_metric: confirmMetric,
-          confirm_stats: confirmStats,
-          guard_metrics: mergedGuardMetrics,
-          diagnostics: vParsed.diagnostics,
-        },
-        null,
-        2
-      )
-    );
+    emitJson({
+      status: 'baseline',
+      iteration: 0,
+      commit: manifest.baseline_sha,
+      metric,
+      confirm_metric: confirmMetric,
+      confirm_stats: confirmStats,
+      guard_metrics: mergedGuardMetrics,
+      diagnostics: vParsed.diagnostics,
+    });
     process.exit(0);
   }
 
@@ -3275,7 +3346,7 @@ function cmdEvaluate(argv) {
     if (addRes.status !== 0) {
       if (!noRollback) performRollback(manifest);
       appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), confirmStatus, 'pass', rulesEval.summary, 'hook-blocked', description]);
-      console.log(JSON.stringify({ status: 'hook-blocked', iteration, error: addRes.stderr }, null, 2));
+      emitJson({ status: 'hook-blocked', iteration, error: addRes.stderr });
       process.exit(0);
     }
     const commitMsg = `rsi(${manifest.module}): ${sanitizeTsvCell(description).slice(0, 120)}`;
@@ -3283,7 +3354,7 @@ function cmdEvaluate(argv) {
     if (cmRes.status !== 0) {
       if (!noRollback) performRollback(manifest);
       appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), confirmStatus, 'pass', rulesEval.summary, 'hook-blocked', description]);
-      console.log(JSON.stringify({ status: 'hook-blocked', iteration, error: cmRes.stderr || cmRes.stdout }, null, 2));
+      emitJson({ status: 'hook-blocked', iteration, error: cmRes.stderr || cmRes.stdout });
       process.exit(0);
     }
     const revRes = runGit(['rev-parse', 'HEAD'], manifest.repo_root);
@@ -3311,29 +3382,23 @@ function cmdEvaluate(argv) {
   });
   appendTsvRow(tsvPath, [iteration, nowIso, commitSha.slice(0, 12), metric, delta.toFixed(6), confirmStatus, 'pass', rulesEval.summary, 'keep', description]);
 
-  console.log(
-    JSON.stringify(
-      {
-        status: 'keep',
-        iteration,
-        commit: commitSha,
-        ...(fromSha ? { from_sha: fromSha } : {}),
-        metric,
-        delta,
-        confirm_metric: confirmMetric,
-        confirm_stats: confirmStats,
-        guard_metrics: mergedGuardMetrics,
-        diagnostics: vParsed.diagnostics,
-        ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
-        ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
-        anti_gaming_warnings: antiGamingWarnings,
-        loop_control: lcKeep,
-        ...(simUpdate ? { sim_update: simUpdate } : {}),
-      },
-      null,
-      2
-    )
-  );
+  emitJson({
+    status: 'keep',
+    iteration,
+    commit: commitSha,
+    ...(fromSha ? { from_sha: fromSha } : {}),
+    metric,
+    delta,
+    confirm_metric: confirmMetric,
+    confirm_stats: confirmStats,
+    guard_metrics: mergedGuardMetrics,
+    diagnostics: vParsed.diagnostics,
+    ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
+    ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
+    anti_gaming_warnings: antiGamingWarnings,
+    loop_control: lcKeep,
+    ...(simUpdate ? { sim_update: simUpdate } : {}),
+  });
 }
 
 const WORKER_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -3488,19 +3553,13 @@ function cmdWorktreePrep(argv) {
   };
   saveManifest(manifestPath, manifest);
 
-  console.log(
-    JSON.stringify(
-      {
-        ok: true,
-        name: workerSlug,
-        path: wtPath,
-        base_sha: baseSha,
-        symlinked,
-      },
-      null,
-      2
-    )
-  );
+  emitJson({
+    ok: true,
+    name: workerSlug,
+    path: wtPath,
+    base_sha: baseSha,
+    symlinked,
+  });
 }
 
 function cmdWorktreeClean(argv) {
@@ -3527,18 +3586,12 @@ function cmdWorktreeClean(argv) {
   const res = cleanSwarmWorktrees(manifest, { name: workerSlug, all: hasAll });
   saveManifest(manifestPath, manifest);
 
-  console.log(
-    JSON.stringify(
-      {
-        ok: true,
-        removed: res.removed,
-        ...(res.missing.length > 0 ? { missing: res.missing } : {}),
-        pruned: true,
-      },
-      null,
-      2
-    )
-  );
+  emitJson({
+    ok: true,
+    removed: res.removed,
+    ...(res.missing.length > 0 ? { missing: res.missing } : {}),
+    pruned: true,
+  });
 }
 
 function cmdForkPrep(argv) {
@@ -3557,6 +3610,7 @@ function cmdForkPrep(argv) {
   if (flags['record-round']) {
     lc.fork_rounds_completed += 1;
     lc.stale_since_last_fork = 0;
+    lc.fork_args_emitted_window = false;
     const tsvPath = path.join(path.resolve(manifest.repo_root, manifest.run_dir), 'rsi-results.tsv');
     let latestIter = manifest.incumbent?.iteration ?? 0;
     if (fs.existsSync(tsvPath)) {
@@ -3577,19 +3631,13 @@ function cmdForkPrep(argv) {
     sharedResource: Boolean(flags['shared-resource']),
   });
 
-  console.log(
-    JSON.stringify(
-      {
-        ok: true,
-        fork_rounds_completed: lc.fork_rounds_completed,
-        loop_control: lc,
-        workflow_script: 'workflows/fork-and-flush.py',
-        fork_args: forkArgs,
-      },
-      null,
-      2
-    )
-  );
+  emitJson({
+    ok: true,
+    fork_rounds_completed: lc.fork_rounds_completed,
+    loop_control: lc,
+    workflow_script: 'workflows/fork-and-flush.py',
+    fork_args: forkArgs,
+  });
 }
 
 function consolidateSimData(sim, maxAttempts = 6) {
@@ -3700,7 +3748,7 @@ function cmdSim(argv) {
     die('Usage: rsi-gate.mjs sim {show|merge|consolidate|publish} --manifest <path> [options]', 64);
   }
   const simAllowedByAction = {
-    show: ['manifest', 'format', 'max-attempts'],
+    show: ['manifest', 'format', 'max-attempts', 'since-round', 'summary', 'problem-id'],
     merge: ['manifest', 'from', 'into'],
     consolidate: ['manifest', 'max-attempts-per-problem'],
     publish: ['manifest', 'out', 'force'],
@@ -3724,10 +3772,65 @@ function cmdSim(argv) {
     const sim = loadSim(simPath, manifest.module);
     const fmt = (flags.format || 'md').toLowerCase();
     const maxAttempts = Math.max(1, Number(flags['max-attempts'] ?? 6));
+    let sinceRound = null;
+    if (flags['since-round'] !== undefined) {
+      const parsedSince = Number(flags['since-round']);
+      if (!Number.isInteger(parsedSince) || parsedSince < 0) {
+        die(`Invalid --since-round: ${flags['since-round']} (must be integer >= 0)`);
+      }
+      sinceRound = parsedSince;
+    }
+    const summaryMode = Boolean(flags.summary);
+    const problemIdRaw = flags['problem-id'] !== undefined ? String(flags['problem-id']).trim() : '';
+    const resolvedPid = problemIdRaw ? resolveProblemId(sim, problemIdRaw) : null;
+    const filteredProblems = resolvedPid
+      ? (sim.problems || []).filter((p) => p.id === resolvedPid)
+      : (sim.problems || []);
+    const incrementalMode = sinceRound !== null || summaryMode;
+
     if (fmt === 'json') {
-      console.log(JSON.stringify(sim, null, 2));
+      if (!incrementalMode) {
+        emitJson(resolvedPid ? { ...sim, problems: filteredProblems } : sim);
+      } else {
+        const summaries = filteredProblems.map(buildProblemAntiAmnesiaLine);
+        const problemsOut = filteredProblems.map((p) => {
+          const attempts = Array.isArray(p.attempts) ? p.attempts : [];
+          const baseObj = {
+            id: p.id,
+            name: p.name,
+            opened_round: p.opened_round,
+            opened_in_run: p.opened_in_run,
+            attempts_total: attempts.length,
+            summary_line: buildProblemAntiAmnesiaLine(p),
+          };
+          if (!summaryMode) {
+            baseObj.attempts = sinceRound !== null
+              ? attempts.filter((a) => Number(a.round) >= sinceRound)
+              : attempts;
+          }
+          return baseObj;
+        });
+        emitJson({
+          version: sim.version,
+          module: sim.module,
+          carried_from: sim.carried_from,
+          aliases: sim.aliases,
+          since_round: sinceRound,
+          summary: summaryMode,
+          anti_amnesia_summaries: summaries,
+          problems: problemsOut,
+        });
+      }
     } else if (fmt === 'md') {
-      console.log(renderSimMarkdown(sim, maxAttempts));
+      if (!incrementalMode) {
+        const simView = resolvedPid ? { ...sim, problems: filteredProblems } : sim;
+        console.log(renderSimMarkdown(simView, maxAttempts));
+      } else {
+        console.log(renderSimMarkdownIncremental(sim, filteredProblems, maxAttempts, {
+          sinceRound,
+          summaryOnly: summaryMode,
+        }));
+      }
     } else {
       die(`Invalid --format: ${flags.format} (expected md or json)`);
     }
@@ -3767,19 +3870,13 @@ function cmdSim(argv) {
       if (v === fromId) sim.aliases[k] = intoId;
     }
     saveSim(simPath, sim);
-    console.log(
-      JSON.stringify(
-        {
-          ok: true,
-          merged_from: fromId,
-          into: intoId,
-          total_attempts: intoProb.attempts.length,
-          aliases: sim.aliases,
-        },
-        null,
-        2
-      )
-    );
+    emitJson({
+      ok: true,
+      merged_from: fromId,
+      into: intoId,
+      total_attempts: intoProb.attempts.length,
+      aliases: sim.aliases,
+    });
     return;
   }
 
@@ -3788,16 +3885,10 @@ function cmdSim(argv) {
     const sim = loadSim(simPath, manifest.module);
     const stats = consolidateSimData(sim, maxAttempts);
     saveSim(simPath, sim);
-    console.log(
-      JSON.stringify(
-        {
-          ok: true,
-          ...stats,
-        },
-        null,
-        2
-      )
-    );
+    emitJson({
+      ok: true,
+      ...stats,
+    });
     return;
   }
 
@@ -3810,9 +3901,65 @@ function cmdSim(argv) {
       console.error(`rsi-gate error: ${pub.error}`);
       process.exit(1);
     }
-    console.log(JSON.stringify(pub, null, 2));
+    emitJson(pub);
     return;
   }
+}
+
+function renderTsvTailForCritic(tsvPath, maxDataRows = 30) {
+  if (!fs.existsSync(tsvPath)) return '';
+  const nonEmpty = fs.readFileSync(tsvPath, 'utf8').split(/\r?\n/).filter((l) => l.trim().length > 0);
+  let headerIdx = -1;
+  for (let i = 0; i < nonEmpty.length; i++) {
+    if (!nonEmpty[i].startsWith('#')) {
+      headerIdx = i;
+      break;
+    }
+  }
+  if (headerIdx === -1) return nonEmpty.slice(-maxDataRows).join('\n');
+
+  const headerLine = nonEmpty[headerIdx];
+  const headers = headerLine.split('\t').map((h) => h.trim());
+  const iterCol = headers.indexOf('iteration');
+  const statusCol = headers.indexOf('status');
+  const descCol = headers.indexOf('description');
+  const dataLines = nonEmpty.slice(headerIdx + 1).filter((l) => !l.startsWith('#'));
+  if (dataLines.length <= maxDataRows) {
+    return [headerLine, ...dataLines].join('\n');
+  }
+
+  const splitIdx = dataLines.length - maxDataRows;
+  const priorLines = dataLines.slice(0, splitIdx);
+  const tailLines = dataLines.slice(splitIdx);
+  const negCounts = {};
+  const negItems = [];
+  let negTotal = 0;
+  for (const line of priorLines) {
+    const cols = line.split('\t');
+    const st = String((statusCol >= 0 ? cols[statusCol] : '') || '').toLowerCase().trim();
+    if (!st || st === 'baseline' || st === 'keep' || st === 'keep (reworked)') continue;
+    negTotal += 1;
+    negCounts[st] = (negCounts[st] || 0) + 1;
+    const iter = iterCol >= 0 ? String(cols[iterCol] || '?').trim() : '?';
+    const desc = descCol >= 0 ? sanitizeTsvCell(cols[descCol] || '').slice(0, 50) : '';
+    negItems.push(`r${iter}(${st})${desc ? `:${desc}` : ''}`);
+  }
+
+  let summaryLine = '[Prior negative/dead-ends: none]';
+  if (negTotal > 0) {
+    const countsStr = Object.entries(negCounts).map(([k, v]) => `${k}=${v}`).join(', ');
+    const preview = [];
+    let len = 0;
+    for (let i = negItems.length - 1; i >= 0; i--) {
+      const item = negItems[i];
+      if (preview.length >= 6 || (preview.length > 0 && len + item.length + 2 > 260)) break;
+      preview.unshift(item);
+      len += item.length + 2;
+    }
+    const omitted = negItems.length - preview.length;
+    summaryLine = `[Prior negative/dead-ends: ${negTotal} (${countsStr}) — ${preview.join('; ')}${omitted > 0 ? `; +${omitted} earlier` : ''}]`;
+  }
+  return [summaryLine, headerLine, ...tailLines].join('\n');
 }
 
 function cmdCriticPacket(argv) {
@@ -3834,13 +3981,26 @@ function cmdCriticPacket(argv) {
   const tsvPath = path.join(runDirAbs, 'rsi-results.tsv');
   const simPath = simPathForManifest(manifest);
   const sim = fs.existsSync(simPath) ? loadSim(simPath, manifest.module) : null;
-  const simSummary = sim ? summarizeSimForAudit(sim, manifest.run_dir) : null;
-  let simMemoryMd = sim ? renderSimMarkdown(sim, 6) : '';
-  let simTruncated = false;
-  if (simMemoryMd.length > maxSimChars) {
-    simMemoryMd = simMemoryMd.slice(0, maxSimChars) + '\n\n... [SIM TRUNCATED DUE TO SIZE] ...\n';
-    simTruncated = true;
-  }
+  const rawSimSummary = sim ? summarizeSimForAudit(sim, manifest.run_dir) : null;
+  const simRendered = sim
+    ? renderSimMarkdownForCritic(sim, manifest.run_dir, 6, maxSimChars)
+    : { markdown: '', truncated: false };
+  const simMemoryMd = simRendered.markdown;
+  const simTruncated = simRendered.truncated;
+  // Compact sim_summary when sim_memory_md already carries full structured SIM details.
+  const simSummary = rawSimSummary
+    ? (simMemoryMd && !simTruncated
+        ? {
+            problems_count: rawSimSummary.problems_count,
+            total_attempts: rawSimSummary.total_attempts,
+            carried_from: rawSimSummary.carried_from,
+            aliases: rawSimSummary.aliases,
+            current_run_kept_attempts: rawSimSummary.current_run_kept_attempts,
+            zero_hit_kept_attempts: rawSimSummary.zero_hit_kept_attempts,
+            claim_mismatch_kept_attempts: rawSimSummary.claim_mismatch_kept_attempts,
+          }
+        : rawSimSummary)
+    : null;
 
   const baseSha = manifest.baseline?.sha || manifest.baseline_sha;
   const incSha = manifest.incumbent?.sha || baseSha;
@@ -3876,11 +4036,7 @@ function cmdCriticPacket(argv) {
     }
   }
 
-  let tsvTail = '';
-  if (fs.existsSync(tsvPath)) {
-    const lines = fs.readFileSync(tsvPath, 'utf8').split(/\r?\n/);
-    tsvTail = lines.slice(-60).join('\n');
-  }
+  const tsvTail = renderTsvTailForCritic(tsvPath, 30);
 
   let diffStat = '';
   let diffBody = '';
@@ -3901,46 +4057,40 @@ function cmdCriticPacket(argv) {
     }
   }
 
-  console.log(
-    JSON.stringify(
-      {
-        ok: true,
-        status: tamperedFiles.length > 0 ? 'verifier-tampered' : 'ok',
-        manifest_summary: {
-          goal: manifest.goal,
-          module: manifest.module,
-          tier: manifest.tier,
-          scope: manifest.scope,
-          metric: manifest.metric,
-          direction: manifest.direction,
-          min_delta: manifest.min_delta,
-          confirm_min_delta: manifest.confirm_min_delta,
-          guard_metric_rules: manifest.guard_metric_rules,
-          baseline_sha: baseSha,
-          incumbent_sha: incSha,
-          actual_head: actualHead,
-          head_matches_incumbent: actualHead === incSha,
-          baseline_metric: manifest.baseline?.metric ?? null,
-          incumbent_metric: manifest.incumbent?.metric ?? null,
-          baseline_confirm_metric: manifest.baseline?.confirm_metric ?? null,
-          incumbent_confirm_metric: manifest.incumbent?.confirm_metric ?? null,
-        },
-        verifier_integrity_ok: tamperedFiles.length === 0,
-        tampered_files: tamperedFiles,
-        verifier_sources: verifierSources,
-        anti_gaming_warnings: antiGamingWarnings,
-        tsv_tail: tsvTail,
-        diff_stat: diffStat,
-        diff_body: diffBody,
-        diff_truncated: diffTruncated,
-        sim_summary: simSummary,
-        sim_memory_md: simMemoryMd,
-        sim_truncated: simTruncated,
-      },
-      null,
-      2
-    )
-  );
+  emitJson({
+    ok: true,
+    status: tamperedFiles.length > 0 ? 'verifier-tampered' : 'ok',
+    manifest_summary: {
+      goal: manifest.goal,
+      module: manifest.module,
+      tier: manifest.tier,
+      scope: manifest.scope,
+      metric: manifest.metric,
+      direction: manifest.direction,
+      min_delta: manifest.min_delta,
+      confirm_min_delta: manifest.confirm_min_delta,
+      guard_metric_rules: manifest.guard_metric_rules,
+      baseline_sha: baseSha,
+      incumbent_sha: incSha,
+      actual_head: actualHead,
+      head_matches_incumbent: actualHead === incSha,
+      baseline_metric: manifest.baseline?.metric ?? null,
+      incumbent_metric: manifest.incumbent?.metric ?? null,
+      baseline_confirm_metric: manifest.baseline?.confirm_metric ?? null,
+      incumbent_confirm_metric: manifest.incumbent?.confirm_metric ?? null,
+    },
+    verifier_integrity_ok: tamperedFiles.length === 0,
+    tampered_files: tamperedFiles,
+    verifier_sources: verifierSources,
+    anti_gaming_warnings: antiGamingWarnings,
+    tsv_tail: tsvTail,
+    diff_stat: diffStat,
+    diff_body: diffBody,
+    diff_truncated: diffTruncated,
+    sim_summary: simSummary,
+    sim_memory_md: simMemoryMd,
+    sim_truncated: simTruncated,
+  });
 }
 
 function formatNumericDelta(baseVal, incVal) {
@@ -4184,19 +4334,13 @@ function cmdBrief(argv) {
   if (!flags.manifest) die('--manifest is required');
   const { manifest } = loadManifest(flags.manifest);
   const res = generateBrief(manifest, { out: flags.out, critic: flags.critic });
-  console.log(
-    JSON.stringify(
-      {
-        ok: res.ok,
-        brief_path: res.brief_path,
-        verifier_integrity_ok: res.verifier_integrity_ok,
-        critic_verdict: res.critic_verdict,
-        sim_problems_count: res.sim_problems_count,
-      },
-      null,
-      2
-    )
-  );
+  emitJson({
+    ok: res.ok,
+    brief_path: res.brief_path,
+    verifier_integrity_ok: res.verifier_integrity_ok,
+    critic_verdict: res.critic_verdict,
+    sim_problems_count: res.sim_problems_count,
+  });
 }
 
 function copyRunLedger(srcDir, dstDir) {
@@ -4282,17 +4426,11 @@ function cmdFinalize(argv) {
 
   const tampered = verifyManifestHashes(manifest);
   if (tampered.length > 0 && !flags.force) {
-    console.log(
-      JSON.stringify(
-        {
-          ok: false,
-          status: 'verifier-tampered',
-          tampered_files: tampered,
-        },
-        null,
-        2
-      )
-    );
+    emitJson({
+      ok: false,
+      status: 'verifier-tampered',
+      tampered_files: tampered,
+    });
     process.exit(1);
   }
 
@@ -4436,27 +4574,21 @@ function cmdFinalize(argv) {
     syncedTo = destRunDir;
   }
 
-  console.log(
-    JSON.stringify(
-      {
-        ok: true,
-        status: manifest.status,
-        closed_at: manifest.closed_at,
-        active_marker_removed: !fs.existsSync(activePath),
-        holdout_result: manifest.holdout_result || null,
-        brief_path: briefRes.brief_path,
-        ...(simPublished ? { sim_published: simPublished } : {
-          sim_publish_recommended: simPublishEligible,
-          ...(simPublishEligible
-            ? { sim_publish_cmd: `node scripts/rsi-gate.mjs sim publish --manifest ${toPosix(path.join(manifest.run_dir, 'rsi-manifest.json'))}` }
-            : {}),
-        }),
-        synced_to: syncedTo,
-      },
-      null,
-      2
-    )
-  );
+  emitJson({
+    ok: true,
+    status: manifest.status,
+    closed_at: manifest.closed_at,
+    active_marker_removed: !fs.existsSync(activePath),
+    holdout_result: manifest.holdout_result || null,
+    brief_path: briefRes.brief_path,
+    ...(simPublished ? { sim_published: simPublished } : {
+      sim_publish_recommended: simPublishEligible,
+      ...(simPublishEligible
+        ? { sim_publish_cmd: `node scripts/rsi-gate.mjs sim publish --manifest ${toPosix(path.join(manifest.run_dir, 'rsi-manifest.json'))}` }
+        : {}),
+    }),
+    synced_to: syncedTo,
+  });
 }
 
 const subcmd = process.argv[2];

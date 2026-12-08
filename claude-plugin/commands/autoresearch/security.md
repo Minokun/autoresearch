@@ -17,9 +17,8 @@ Extract from $ARGUMENTS:
 - `--diff` — delta mode: only audit files changed since last audit
 - `--fix` — after audit, auto-fix Critical/High findings (chains to fix)
 - `--fail-on <severity>` — exit non-zero if findings at/above threshold (CI gate)
-- `--evals`, `--evals-interval N`, `--chain`, `--<subcommand>`
-- `--no-swarm` / `--serial` — opt out of Swarm Mode and run the sequential red-team loop below
-- `--swarm` — explicit backward-compatible alias for Mode C Sharded Pipeline Swarm (`references/swarm-protocol.md`; already **ON by default** on Swarm-capable hosts)
+- `--evals`, `--evals-interval N`, `--chain`, `--<subcommand>` — see `SKILL.md`
+- `--no-swarm` / `--serial` | `--swarm` — opt out / explicit alias for Mode C Sharded Pipeline (`references/swarm-protocol.md`)
 
 ## Setup (if required context missing)
 
@@ -46,7 +45,8 @@ TSV header: `# metric_direction: higher_is_better\niteration\ttimestamp\tfinding
 
 ## Iteration Loop
 
-> **Swarm Mode (Mode C Default-ON; opt-out `--no-swarm` / `--serial`):** By default on Swarm-capable hosts (Antigravity `swarm`, Claude Code Agent Teams, DSH `dsh-agent-team`), unless `--no-swarm`/`--serial` or `--dry-run` is passed (`--swarm` accepted as explicit alias; `--dry-run` prints planned topology without spawning), follow **Mode C (Sharded Pipeline)** in `references/swarm-protocol.md`: initialize `node <skill_dir>/scripts/swarm-ctl.mjs init --run-dir <run_dir> --mode pipeline --incumbent-sha <head_sha> --budget <N> --critique-cap 1`, shard red-team attack vectors (`Auth/Boundary`, `Injection/Data`, `Supply-Chain/Infra`) via `propose --channel pipeline` (read-only `workspace:"inherit"`, `file:line` proof required, **no mandatory 2-round `#debate`**), dynamically hand off High/Critical leads to a `verify-poc` worker (with optional 1-round `critique_cap = 1` challenge only on disputed exploitability/severity), and dispatch an isolated `fix` worktree worker when `--fix` is set. If `--no-swarm`/`--serial` is passed or the host lacks native swarm/team tools, fall back silently to the sequential Iteration Loop below.
+> **Swarm Mode (Mode C Default-ON; `references/swarm-protocol.md`):** Unless `--no-swarm`/`--serial`/`--dry-run` or unavailable, initialize `swarm-ctl.mjs init --mode pipeline --critique-cap 1`: shard attack vectors (`Auth/Boundary`, `Injection/Data`, `Supply-Chain/Infra`) across read-only scouts (`propose --slim --channel pipeline`, `file:line` proof required, no 2-round `#debate`).
+> Hand off High/Critical leads to `verify-poc` (optional 1-round dispute challenge), and dispatch an isolated `fix` worktree (`workspace:"share"` / `write_scopes` mutex) only when `--fix` is set.
 
 ### Phase 1: Review
 - Read results TSV + coverage tracking
@@ -73,32 +73,18 @@ TSV header: `# metric_direction: higher_is_better\niteration\ttimestamp\tfinding
 ### Composite Metric
 `score = (owasp_tested/10)*50 + (stride_tested/6)*30 + min(findings, 20)`
 
-### Eval Checkpoint
-If --evals: check if current_iteration % interval == 0 → run checkpoint.
-
-### Bounded Check
-If bounded: current_iteration >= max_iterations → exit loop.
+### Eval Checkpoint & Bounded Check
+- If `--evals` and `current_iteration % interval == 0` → run `SKILL.md` Eval Checkpoint (`Score: {start} -> {end} | New findings: {n} | OWASP {x}/10, STRIDE {y}/6`).
+- If bounded and `current_iteration >= max_iterations` → exit loop.
 
 ## After Loop
 
-1. Write `findings.md` (severity-ranked)
-2. Write `owasp-coverage.md`
-3. Write `recommendations.md`
-4. If `--fix` → chain to fix with Critical/High findings
-5. If `--fail-on` → check findings against threshold, exit non-zero if exceeded
+1. Write `findings.md` (severity-ranked), `owasp-coverage.md`, `recommendations.md` (and `evals-summary.md` if `--evals`).
+2. If `--fix` → chain to fix with Critical/High findings; if `--fail-on` → exit non-zero if threshold exceeded.
 
 ## Summary
 
 Print: total findings by severity, OWASP coverage X/10, STRIDE coverage Y/6, composite score.
-
-## Eval Checkpoint (--evals flag)
-
-If --evals present:
-- Compute interval: floor(max_iterations / 3), min 1. Fixed 10 if unbounded. Override: --evals-interval N.
-- Every {interval} iterations, analyze results TSV.
-- Print: `--- Eval Checkpoint (iterations {X}-{Y}) ---\nScore: {start} → {end} | New findings: {n} | Coverage: OWASP {x}/10, STRIDE {y}/6\n{recommendation}\n---`
-- If no new findings 3+ checkpoints → recommend early stop.
-- At loop end → full evals summary to evals-summary.md.
 
 ## Chain Handoff
 

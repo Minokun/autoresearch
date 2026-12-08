@@ -49,9 +49,9 @@ def build_prompt(branch):
     kind = branch.get("kind", "random")
     assigned = branch.get("assigned_experiment", "")
     guided_block = (
-        f"\nAssigned first experiment (test this in iteration 1): {assigned}\n"
+        f"- Assigned first experiment (test this in iteration 1): {assigned}"
         if kind == "guided" and assigned
-        else "\nYou are a random fresh-context branch: inspect the code, git log, and TSV, then choose your own ideas.\n"
+        else "- Instruction: You are a random fresh-context branch: inspect the code, git log, and TSV, then choose your own ideas."
     )
     sim_block = (
         f"SIM Memory (read-only historical artifact): {sim_memory_path}\n"
@@ -63,26 +63,32 @@ def build_prompt(branch):
     symlink_block = (
         f"Gitignored Verifier/Data Paths (symlink from Origin Repo if absent in share worktree, NEVER `git add`):\n"
         f"  - Origin Repo: {origin_repo}\n"
-        f"  - Paths: {json.dumps(symlink_paths)}\n"
+        f"  - Paths: {json.dumps(symlink_paths, separators=(',', ':'))}\n"
         if symlink_paths
         else f"Origin Repo (for read-only gitignored verifiers/data if needed): {origin_repo}\n"
     )
     return (
-        f"Autoresearch Fork-and-Flush Branch {branch['branch_id']} ({kind})\n"
-        f"Run up to {int(branch.get('budget', budget))} iterations from incumbent commit {incumbent_sha}.\n"
+        "Autoresearch Fork-and-Flush Branch Worker\n"
+        "Rules:\n"
+        "1. Verify-before-Commit: only commit changes that improve the metric and pass Guard.\n"
+        "2. Never reset, amend, or overwrite tag `autoresearch/incumbent` (if tagging locally, pass `git -c tag.gpgsign=false tag -f`).\n"
+        "3. Do NOT push or deploy.\n"
+        "4. Return your best metric, best SHA, kept commit SHAs, and a concise summary via finish.\n"
+        "\nShared Run Context:\n"
         f"Goal: {goal}\n"
         f"Scope: {scope}\n"
-        f"Metric ({direction}): {metric} (current incumbent: {incumbent_metric})\n"
+        f"Metric ({direction}): {metric}\n"
         f"Verify: {verify_cmd}\n"
         f"Guard: {guard_cmd or 'none'}\n"
         f"Results TSV (read-only reference): {results_tsv}\n"
         f"{symlink_block}"
         f"{sim_block}"
-        "Rules:\n"
-        "1. Verify-before-Commit: only commit changes that improve the metric and pass Guard.\n"
-        "2. Never reset, amend, or overwrite tag `autoresearch/incumbent` (if tagging locally, pass `git -c tag.gpgsign=false tag -f`).\n"
-        "3. Do NOT push or deploy.\n"
-        "4. Return your best metric, best SHA, kept commit SHAs, and a concise summary via finish."
+        "\nBranch Assignment:\n"
+        f"- Branch ID: {branch['branch_id']}\n"
+        f"- Kind: {kind}\n"
+        f"- Budget: up to {int(branch.get('budget', budget))} iterations\n"
+        f"- Incumbent SHA: {incumbent_sha}\n"
+        f"- Incumbent Metric: {incumbent_metric}\n"
         f"{guided_block}"
     )
 
@@ -141,4 +147,4 @@ summary = {
     "results": results,
 }
 log(f"Winner: {winner['branch_id'] if winner else 'none'} | beat_incumbent={beat_incumbent}")
-print(json.dumps(summary, indent=2))
+print(json.dumps(summary, separators=(",", ":")))

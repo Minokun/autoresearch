@@ -1135,11 +1135,11 @@ printf '\n// tampered\n' >> "$EXT_DIR/ext_verify.mjs"
 CS_EXT_CODE=0
 CS_EXT=$(cd "$R10" && node "$RSI_GATE" check-scope --manifest autoresearch/rsi-ext/rsi-manifest.json) || CS_EXT_CODE=$?
 assert_eq 1 "$CS_EXT_CODE" "check-scope exits 1 on external_tool_hashes tamper"
-assert_contains '"status": "verifier-tampered"' "$CS_EXT" "check-scope reports verifier-tampered for external tool"
+assert_contains '"status":[[:space:]]*"verifier-tampered"' "$CS_EXT" "check-scope reports verifier-tampered for external tool"
 
 printf '{"score":0.75}\n' > "$R10/src/mod.json"
 EVAL_EXT_TAMP=$(cd "$R10" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-ext/rsi-manifest.json --iteration 1 --description "after ext tamper")
-assert_contains '"status": "verifier-tampered"' "$EVAL_EXT_TAMP" "evaluate reports verifier-tampered when external tool changes"
+assert_contains '"status":[[:space:]]*"verifier-tampered"' "$EVAL_EXT_TAMP" "evaluate reports verifier-tampered when external tool changes"
 
 CP_EXT_TAMP=$(cd "$R10" && node "$RSI_GATE" critic-packet --manifest autoresearch/rsi-ext/rsi-manifest.json)
 node -e '
@@ -1151,7 +1151,7 @@ if (!d.tampered_files.some((t) => t.external === true && t.path.endsWith("/ext_v
 FIN_EXT_CODE=0
 FIN_EXT=$(cd "$R10" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-ext/rsi-manifest.json --skip-holdout) || FIN_EXT_CODE=$?
 assert_eq 1 "$FIN_EXT_CODE" "finalize exits 1 on external_tool_hashes tamper"
-assert_contains '"status": "verifier-tampered"' "$FIN_EXT" "finalize reports verifier-tampered on external tool mismatch"
+assert_contains '"status":[[:space:]]*"verifier-tampered"' "$FIN_EXT" "finalize reports verifier-tampered on external tool mismatch"
 
 # 3. Full-Scope SHA-256 deduplication in cmdEvaluate (including >20KB change detection, --force-eval, and crash retry)
 R11="$TMP_ROOT/repo11"
@@ -1229,7 +1229,7 @@ const fs = require("fs");
 fs.writeFileSync(process.argv[1], "CRASH_ME\n" + "A".repeat(25000) + "\n0.50\n");
 ' "$R11/src/big.txt"
 CRASH_DEDUP=$(cd "$R11" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-dedup/rsi-manifest.json --iteration 5 --description "transient crash")
-assert_contains '"status": "crash"' "$CRASH_DEDUP" "crash recorded in seen-hashes"
+assert_contains '"status":[[:space:]]*"crash"' "$CRASH_DEDUP" "crash recorded in seen-hashes"
 node -e '
 const fs = require("fs");
 fs.writeFileSync(process.argv[1], "CRASH_ME\n" + "A".repeat(25000) + "\n0.50\n");
@@ -1282,6 +1282,177 @@ for (const label of ["test_skip_marker_added", "assertion_deletion_without_repla
   }
 }
 ' "$AG_EVAL" "$AG_PKT" && pass "anti-gaming probes detect test_skip_marker_added, assertion_deletion_without_replacement, and trivial_stub_return_added in evaluate & critic-packet" || fail "anti-gaming probes failed"
+
+printf '\n--- Package 2: Compact JSON/--pretty, fork_args_cached, Incremental sim show, Compact critic-packet & eval-tsv tail ---\n'
+
+# 1. Compact single-line JSON default vs --pretty & AR_PRETTY_JSON=1
+R13="$TMP_ROOT/repo13"
+init_test_repo "$R13"
+INIT13=$(cd "$R13" && node "$RSI_GATE" init \
+  --run-dir autoresearch/rsi-p2 \
+  --goal "Package 2 tests" --scope "src/**" --metric accuracy \
+  --verify "node eval/verify.mjs" \
+  --fork-after 2 --post-fork-stop-after 3 --early-stop-after 10)
+INIT13_LINES=$(printf '%s\n' "$INIT13" | wc -l | tr -d ' ')
+assert_eq "1" "$INIT13_LINES" "rsi-gate init emits single-line compact JSON by default"
+
+CS13_COMPACT=$(cd "$R13" && node "$RSI_GATE" check-scope --manifest autoresearch/rsi-p2/rsi-manifest.json)
+CS13_PRETTY=$(cd "$R13" && node "$RSI_GATE" check-scope --manifest autoresearch/rsi-p2/rsi-manifest.json --pretty)
+CS13_ENV_PRETTY=$(cd "$R13" && AR_PRETTY_JSON=1 node "$RSI_GATE" check-scope --manifest autoresearch/rsi-p2/rsi-manifest.json)
+[[ "$(printf '%s\n' "$CS13_COMPACT" | wc -l | tr -d ' ')" -eq 1 ]] \
+  && [[ "$(printf '%s\n' "$CS13_PRETTY" | wc -l | tr -d ' ')" -gt 1 ]] \
+  && [[ "$(printf '%s\n' "$CS13_ENV_PRETTY" | wc -l | tr -d ' ')" -gt 1 ]] \
+  && pass "rsi-gate emits compact JSON by default and pretty JSON with --pretty or AR_PRETTY_JSON=1" \
+  || fail "rsi-gate compact vs --pretty check failed"
+
+# Also check blind-judge.mjs compact vs --pretty
+BJ_CAND="$TMP_ROOT/bj_cand.json"
+printf '{"Candidate-A":"x","Candidate-B":"y"}\n' > "$BJ_CAND"
+BJ_COMPACT=$(node "$REPO_ROOT/scripts/blind-judge.mjs" prepare "$BJ_CAND" --seed 7)
+BJ_PRETTY=$(node "$REPO_ROOT/scripts/blind-judge.mjs" prepare "$BJ_CAND" --seed 7 --pretty)
+[[ "$(printf '%s\n' "$BJ_COMPACT" | wc -l | tr -d ' ')" -eq 1 ]] \
+  && [[ "$(printf '%s\n' "$BJ_PRETTY" | wc -l | tr -d ' ')" -gt 1 ]] \
+  && pass "blind-judge.mjs emits compact JSON by default and pretty JSON with --pretty" \
+  || fail "blind-judge.mjs compact vs --pretty failed"
+
+# 2. Consecutive fork_args_cached dedup + reset on fork-prep --record-round and keep
+(cd "$R13" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-p2/rsi-manifest.json --baseline >/dev/null)
+
+# r1: keep (bucket_a fixed) -> creates P1
+printf '{"score":0.70,"guard_ok":true,"mode":"fix_a_regress_b"}\n' > "$R13/src/mod.json"
+(cd "$R13" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-p2/rsi-manifest.json --iteration 1 --problem-id new --problem-name "fix_a" --predict-buckets "bucket_a" --description "r1 keep fix_a" >/dev/null)
+
+# r2: discard -> consecutive_non_keep=1 (continue)
+printf '{"score":0.50,"guard_ok":true,"mode":"discard_worse"}\n' > "$R13/src/mod.json"
+(cd "$R13" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-p2/rsi-manifest.json --iteration 2 --problem-id P1 --description "r2 bad threshold" >/dev/null)
+
+# r3: discard -> consecutive_non_keep=2 (FIRST trigger_fork in window -> emits full fork_args)
+printf '{"score":0.51,"guard_ok":true,"mode":"discard_worse"}\n' > "$R13/src/mod.json"
+EV_FORK1=$(cd "$R13" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-p2/rsi-manifest.json --iteration 3 --problem-id P1 --description "r3 bad knob")
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.loop_control.recommended_action !== "trigger_fork") process.exit(1);
+if (!d.fork_args || d.fork_args_cached !== undefined) process.exit(1);
+if (d.loop_control.fork_args_emitted_window !== true) process.exit(1);
+' "$EV_FORK1" && pass "first trigger_fork emits full fork_args and sets fork_args_emitted_window=true" || fail "first trigger_fork failed"
+
+# r4: consecutive discard in same stall window -> omits fork_args and emits fork_args_cached=true
+printf '{"score":0.52,"guard_ok":true,"mode":"discard_worse"}\n' > "$R13/src/mod.json"
+EV_FORK2=$(cd "$R13" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-p2/rsi-manifest.json --iteration 4 --problem-id P1 --description "r4 consecutive stall")
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.loop_control.recommended_action !== "trigger_fork") process.exit(1);
+if (d.fork_args !== undefined || d.fork_args_cached !== true || !d.fork_prep_cmd) process.exit(1);
+' "$EV_FORK2" && pass "consecutive trigger_fork omits fork_args and emits fork_args_cached=true" || fail "consecutive fork_args_cached failed"
+
+# r5: no-op in same stall window also omits fork_args and emits fork_args_cached=true
+EV_NOOP_FORK=$(cd "$R13" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-p2/rsi-manifest.json --iteration 5 --description "r5 noop stall")
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.status !== "no-op" || d.loop_control.recommended_action !== "trigger_fork") process.exit(1);
+if (d.fork_args !== undefined || d.fork_args_cached !== true) process.exit(1);
+' "$EV_NOOP_FORK" && pass "no-op consecutive trigger_fork emits fork_args_cached=true without fork_args" || fail "no-op fork_args_cached failed"
+
+# keep resets fork_args_emitted_window=false
+printf '{"score":0.80,"guard_ok":true,"mode":"fix_a_regress_b"}\n' > "$R13/src/mod.json"
+EV_KEEP_RESET=$(cd "$R13" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-p2/rsi-manifest.json --iteration 6 --problem-id P1 --description "r6 keep resets window")
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.status !== "keep" || d.loop_control.fork_args_emitted_window !== false) process.exit(1);
+' "$EV_KEEP_RESET" && pass "keep resets loop_control.fork_args_emitted_window=false" || fail "keep did not reset fork_args_emitted_window"
+
+# Trigger fork again, then verify fork-prep --record-round resets fork_args_emitted_window=false
+printf '{"score":0.53,"guard_ok":true,"mode":"discard_worse"}\n' > "$R13/src/mod.json"
+(cd "$R13" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-p2/rsi-manifest.json --iteration 7 --problem-id new --problem-name "p2_issue" --description "r7 P2 discard" >/dev/null)
+printf '{"score":0.54,"guard_ok":true,"mode":"discard_worse"}\n' > "$R13/src/mod.json"
+(cd "$R13" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-p2/rsi-manifest.json --iteration 8 --problem-id P2 --description "r8 P2 discard" >/dev/null)
+FP_RESET=$(cd "$R13" && node "$RSI_GATE" fork-prep --manifest autoresearch/rsi-p2/rsi-manifest.json --record-round)
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (!d.ok || d.loop_control.fork_args_emitted_window !== false) process.exit(1);
+' "$FP_RESET" && pass "fork-prep --record-round resets fork_args_emitted_window=false" || fail "fork-prep --record-round reset failed"
+
+# 3. Incremental sim show (--since-round, --summary, --problem-id)
+SIM_SINCE_MD=$(cd "$R13" && node "$RSI_GATE" sim show --manifest autoresearch/rsi-p2/rsi-manifest.json --format md --since-round 4)
+node -e '
+const txt = process.argv[1];
+if (!txt.includes("P1:") || !txt.includes("fixed=[bucket_a]") || !txt.includes("dead-ends=[")) process.exit(1);
+if (txt.includes("**r1**") || txt.includes("**r2**") || txt.includes("**r3**")) process.exit(1);
+if (!txt.includes("**r4**") || !txt.includes("**r6**")) process.exit(1);
+' "$SIM_SINCE_MD" && pass "sim show --since-round emits 1-line Anti-Amnesia summary and filters older attempt bodies" || fail "sim show --since-round md failed"
+
+SIM_SUMMARY_MD=$(cd "$R13" && node "$RSI_GATE" sim show --manifest autoresearch/rsi-p2/rsi-manifest.json --format md --summary)
+node -e '
+const txt = process.argv[1];
+if (!txt.includes("P1:") || !txt.includes("P2:")) process.exit(1);
+if (/\*\*r\d+\*\*/.test(txt)) process.exit(1);
+' "$SIM_SUMMARY_MD" && pass "sim show --summary emits per-problem 1-line summary and omits attempt bodies" || fail "sim show --summary md failed"
+
+SIM_PID_JSON=$(cd "$R13" && node "$RSI_GATE" sim show --manifest autoresearch/rsi-p2/rsi-manifest.json --format json --since-round 4 --problem-id P1)
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.problems.length !== 1 || d.problems[0].id !== "P1") process.exit(1);
+if (!d.problems[0].attempts.every(a => a.round >= 4)) process.exit(1);
+if (!Array.isArray(d.anti_amnesia_summaries) || d.anti_amnesia_summaries.length !== 1) process.exit(1);
+' "$SIM_PID_JSON" && pass "sim show --since-round --problem-id --format json filters problem and rounds" || fail "sim show json incremental failed"
+
+SIM_SUM_JSON=$(cd "$R13" && node "$RSI_GATE" sim show --manifest autoresearch/rsi-p2/rsi-manifest.json --format json --summary)
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.problems.length !== 2) process.exit(1);
+if (d.problems.some(p => p.attempts !== undefined)) process.exit(1);
+if (!d.problems.every(p => typeof p.summary_line === "string" && p.summary_line.includes(":"))) process.exit(1);
+' "$SIM_SUM_JSON" && pass "sim show --summary --format json omits attempt bodies while retaining summary_line" || fail "sim show json summary failed"
+
+# 4. Compact critic-packet: tsv_tail <=30 + [Prior negative/dead-ends], kept preservation, compact sim_summary
+# Append synthetic rows so rsi-results.tsv has >35 data rows
+node -e '
+const fs = require("fs");
+const p = process.argv[1];
+let txt = fs.readFileSync(p, "utf8");
+for (let i = 10; i <= 45; i++) {
+  const st = i % 5 === 0 ? "guard-fail" : "discard";
+  txt += `${i}\t2026-12-08T00:00:00Z\t-\t0.4\t-0.1\tskip\tfail\t-\t${st}\tsynthetic fail row ${i}\n`;
+}
+fs.writeFileSync(p, txt, "utf8");
+' "$R13/autoresearch/rsi-p2/rsi-results.tsv"
+
+CP_P2=$(cd "$R13" && node "$RSI_GATE" critic-packet --manifest autoresearch/rsi-p2/rsi-manifest.json)
+CP_P2_COMPACT=$(cd "$R13" && node "$RSI_GATE" critic-packet --manifest autoresearch/rsi-p2/rsi-manifest.json --max-sim-chars 500)
+node -e '
+const cp = JSON.parse(process.argv[1]);
+const cpTight = JSON.parse(process.argv[2]);
+const tsvLines = cp.tsv_tail.split("\n").filter(Boolean);
+if (!tsvLines[0].startsWith("[Prior negative/dead-ends:")) process.exit(1);
+// summary + header + 30 tail rows = 32 lines
+if (tsvLines.length !== 32) process.exit(1);
+if (!cp.sim_summary || cp.sim_summary.problems !== undefined) process.exit(1);
+if (!cp.sim_memory_md.includes("**r1**") || !cp.sim_memory_md.includes("**r6**")) process.exit(1);
+// Even under tight max-sim-chars=500, priority compaction keeps current-run kept r1/r6
+if (!cpTight.sim_memory_md.includes("**r1**") || !cpTight.sim_memory_md.includes("**r6**")) process.exit(1);
+' "$CP_P2" "$CP_P2_COMPACT" && pass "critic-packet uses 30-row tsv_tail with [Prior negative/dead-ends], preserves kept attempts, and compacts sim_summary" || fail "critic-packet compaction check failed"
+
+# 5. eval-tsv.mjs tail Anti-Amnesia subcommand + compact vs --pretty
+TAIL_TEXT=$(node "$REPO_ROOT/scripts/eval-tsv.mjs" tail "$R13/autoresearch/rsi-p2/rsi-results.tsv" --rows 5 --format text)
+TAIL_MD=$(node "$REPO_ROOT/scripts/eval-tsv.mjs" tail "$R13/autoresearch/rsi-p2/rsi-results.tsv" --rows 5 --format md)
+TAIL_JSON=$(node "$REPO_ROOT/scripts/eval-tsv.mjs" tail "$R13/autoresearch/rsi-p2/rsi-results.tsv" --rows 5 --format json)
+TAIL_JSON_PRETTY=$(node "$REPO_ROOT/scripts/eval-tsv.mjs" tail "$R13/autoresearch/rsi-p2/rsi-results.tsv" --rows 5 --format json --pretty)
+node -e '
+const txt = process.argv[1];
+const md = process.argv[2];
+const jRaw = process.argv[3];
+const jPretty = process.argv[4];
+if (jRaw.trim().includes("\n")) process.exit(1);
+if (!jPretty.trim().includes("\n")) process.exit(1);
+const txtLines = txt.trim().split("\n");
+// header + 5 rows + [Prior negative/dead-ends] = 7 lines
+if (txtLines.length !== 7) process.exit(1);
+if (!txtLines[0].startsWith("iteration\t")) process.exit(1);
+if (!txtLines[6].startsWith("[Prior negative/dead-ends:")) process.exit(1);
+if (!md.includes("[Prior negative/dead-ends:") || !md.includes("```tsv")) process.exit(1);
+const j = JSON.parse(jRaw);
+if (j.tail_rows_count !== 5 || j.prior_negative_total <= 0 || !j.prior_negative_summary.startsWith("[Prior negative/dead-ends:")) process.exit(1);
+' "$TAIL_TEXT" "$TAIL_MD" "$TAIL_JSON" "$TAIL_JSON_PRETTY" && pass "eval-tsv.mjs tail emits header + last N rows + [Prior negative/dead-ends] and compact/pretty JSON" || fail "eval-tsv.mjs tail failed"
 
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

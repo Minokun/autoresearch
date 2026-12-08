@@ -28,7 +28,7 @@ function realpathSafe(p) {
   }
 }
 
-function shouldSkipDuplicate(activeDir, fingerprint) {
+function shouldSkipDuplicate(activeDir, fingerprint, allowPeriodicRefresh = false) {
   if (process.env.AR_DISABLE_DEDUP === '1') return false;
   try {
     const key = crypto.createHash('sha256').update(realpathSafe(activeDir)).digest('hex').slice(0, 16);
@@ -41,9 +41,11 @@ function shouldSkipDuplicate(activeDir, fingerprint) {
         prev = null;
       }
     }
-    if (prev && prev.fingerprint === fingerprint && (prev.skips || 0) < 4) {
-      fs.writeFileSync(cachePath, JSON.stringify({ fingerprint, skips: (prev.skips || 0) + 1 }), 'utf8');
-      return true;
+    if (prev && prev.fingerprint === fingerprint) {
+      if (!allowPeriodicRefresh || (prev.skips || 0) < 4) {
+        fs.writeFileSync(cachePath, JSON.stringify({ fingerprint, skips: (prev.skips || 0) + 1 }), 'utf8');
+        return true;
+      }
     }
     fs.writeFileSync(cachePath, JSON.stringify({ fingerprint, skips: 0 }), 'utf8');
   } catch {
@@ -124,12 +126,14 @@ try {
     } catch { /* ignore unreadable sim */ }
   }
 
+  let hasAlert = false;
   if (isRsiRun) {
     const execMode = rsiManifest?.execution_mode;
     if (execMode && execMode !== 'unspecified') {
       const hasSwarmState = fs.existsSync(path.join(active.dir, 'swarm-state.json'));
       if (execMode === 'swarm' && !hasSwarmState) {
         parts.push('mode=swarm (WARN: swarm-state.json missing — init swarm-ctl.mjs & spawn native swarm)');
+        hasAlert = true;
       } else if (execMode === 'auto-serial' && rsiManifest?.serial_reason) {
         parts.push(`mode=auto-serial (${String(rsiManifest.serial_reason).slice(0, 60)})`);
       } else {
@@ -143,8 +147,10 @@ try {
       }
       if (lc.recommended_action === 'trigger_fork') {
         parts.push('ACTION=TRIGGER_FORK (run fork-prep & fork-and-flush.py)');
+        hasAlert = true;
       } else if (lc.recommended_action === 'early_stop') {
         parts.push('ACTION=EARLY_STOP (plateau reached; proceed to Critic & finalize)');
+        hasAlert = true;
       }
     }
     parts.push('eval_flags: --iteration --problem-id --action --predict-buckets --description');
@@ -152,7 +158,7 @@ try {
   parts.push('Invariants: keep holdout sets untouched; never push/deploy without explicit approval.');
 
   const msg = parts.join(' | ');
-  if (shouldSkipDuplicate(active.dir, msg)) {
+  if (shouldSkipDuplicate(active.dir, msg, hasAlert)) {
     emitInvocationNoop();
   }
   emitInjectSystemMessage(msg);

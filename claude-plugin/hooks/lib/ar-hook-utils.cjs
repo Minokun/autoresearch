@@ -123,6 +123,7 @@ function findRecentTsv(cwd, maxAgeMinutes) {
       let stat;
       try { stat = fs.statSync(subdir); } catch { continue; }
       if (!stat.isDirectory()) continue;
+      if (isClosedRsiDir(subdir)) continue;
       try {
         const files = fs.readdirSync(subdir);
         for (const f of files) {

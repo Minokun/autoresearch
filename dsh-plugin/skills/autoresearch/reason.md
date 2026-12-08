@@ -19,9 +19,8 @@ Extract from $ARGUMENTS:
 - `--judge-personas` — custom judge persona overrides
 - `--no-synthesis` — skip synthesis, pure debate only
 - `--temperature` — generation temperature hint
-- `--evals`, `--evals-interval N`, `--chain`, `--<subcommand>`
-- `--no-swarm` / `--serial` — opt out of Swarm Mode and run the sequential round loop below
-- `--swarm` — explicit backward-compatible alias for Mode B Swarm parallel exploration and `#debate` cross-examination (`references/swarm-protocol.md`; already **ON by default** on Swarm-capable hosts) while keeping blind judges isolated in `#blind`
+- `--evals`, `--evals-interval N`, `--chain`, `--<subcommand>` — see `SKILL.md`
+- `--no-swarm` / `--serial` | `--swarm` — opt out / explicit alias for Mode B `#debate` + `#blind` (`references/swarm-protocol.md`)
 
 Remaining text not matching flags = task description.
 
@@ -69,7 +68,8 @@ If all provided → skip.
 - Each judge evaluates independently and produces `{"judge": N, "winner": "Label-?", "ranking": [...]}` + one-paragraph justification
 - Run `node scripts/blind-judge.mjs tally <mapping.json> <votes.json>` to de-anonymize votes, compute majority vote + `agreement_rate`, and apply tie-break (`Candidate-AB` wins ties cleanly regardless of which randomized label it received)
 
-> **Swarm Mode (Mode B Default-ON; opt-out `--no-swarm` / `--serial`):** By default on Swarm-capable hosts (Antigravity `swarm`, Claude Code Agent Teams, DSH `dsh-agent-team`), unless `--no-swarm`/`--serial` or `--dry-run` is passed (`--swarm` accepted as explicit alias; `--dry-run` prints planned topology without spawning), follow Mode B in `references/swarm-protocol.md` (`swarm-ctl.mjs init --mode debate`): run Author-A/Critic/Author-B/Synthesizer across `#control` and `#debate` (max 2 rounds), then ALWAYS run Phase 5 Blind Judge Panel in isolated `#blind` (`scripts/blind-judge.mjs` with zero `#debate` history or author lobbying). **Hard Non-Swarm Blind Judge Rule:** Blind Judges MUST NEVER be spawned as Swarm or Team members (`swarm.add` on Antigravity, `Agent(team_name=...)` on Claude Code, and team `subagent` on DSH are FORBIDDEN for judges) — dispatch judges strictly via `run_workflow` (Antigravity), standalone non-team `Agent` (Claude Code), or the `workflow` tool (DSH). If `--no-swarm`/`--serial` is passed or the host lacks native swarm/team tools, fall back silently to the sequential Phases 1–5 protocol above.
+> **Swarm Mode (Mode B Default-ON; `references/swarm-protocol.md`):** Unless `--no-swarm`/`--serial`/`--dry-run` or unavailable, initialize `swarm-ctl.mjs init --mode debate` (read-only `workspace:"inherit"`): run Author-A/Critic/Author-B/Synthesizer across `#control`/`#debate` (max 2 rounds).
+> **Hard Non-Swarm `#blind` Rule:** Blind Judges (`scripts/blind-judge.mjs`) MUST NEVER be spawned as Swarm or Team members (`swarm.add` / `Agent(team_name=...)` / team `subagent` FORBIDDEN) — dispatch judges strictly in isolated zero-history `#blind` (`run_workflow` / standalone non-team `Agent` / `workflow`).
 
 ### Phase 6: Convergence Check
 - If winner == incumbent → convergence_count++
@@ -84,11 +84,9 @@ If incumbent changed 5+ times in last 8 rounds → recommend early stop (not con
 ### Phase 8: Log
 Append to TSV: round, timestamp, winning candidate label, judge verdict, convergence_count, description
 
-### Eval Checkpoint
-If --evals: check if current_round % interval == 0 → run checkpoint.
-
-### Bounded Check
-If bounded: current_round >= max_iterations → exit loop.
+### Eval Checkpoint & Bounded Check
+- If `--evals` and `current_round % interval == 0` → run `SKILL.md` Eval Checkpoint (`Incumbent: {label} | Convergence: {count}/{target} | Oscillations: {n}`).
+- If bounded and `current_round >= max_iterations` → exit loop.
 
 ## Output
 
@@ -98,16 +96,8 @@ If bounded: current_round >= max_iterations → exit loop.
 
 ## Summary
 
-Print: total rounds, convergence status, final winner summary, judge agreement rate.
+Print: total rounds, convergence status, final winner summary, judge agreement rate. If `--evals`, write `evals-summary.md`.
 Follow `references/knowledge-loop.md` to check prior `[DECISION]`/`[DEAD_END]` records before Round 1 and optionally persist up to 3 distilled architecture/product decisions on convergence.
-
-## Eval Checkpoint (--evals flag)
-
-If --evals present:
-- Compute interval: floor(max_iterations / 3), min 1. Fixed 10 if unbounded.
-- Print: `--- Eval Checkpoint (rounds {X}-{Y}) ---\nIncumbent: {label} | Convergence: {count}/{target} | Oscillations: {n}\n{recommendation}\n---`
-- If oscillation detected 3+ checkpoints → recommend early stop.
-- At loop end → full evals summary to evals-summary.md.
 
 ## Chain Handoff
 

@@ -445,5 +445,48 @@ assert_js "$OUT" 'data.ok === true && data.candidate.scope_hash === undefined &&
 OUT=$(node "$CTL" submit --state "$STATE5" --proposal P-005 --worker w5 --sha s-nohash2 --base-sha base0 --fast-metric 0.71)
 assert_js "$OUT" 'data.ok === true && data.evaluations_used === 8' "multiple submits without --scope-hash are never deduplicated"
 
+printf '\n=== 13. compact JSON vs --pretty, --slim receipts, and board --limit / --summary ===\n'
+RUN6="$TMP_ROOT/run6"
+STATE6="$RUN6/swarm-state.json"
+INIT6=$(node "$CTL" init --run-dir "$RUN6" --mode debate --incumbent-sha base00 --incumbent-metric 0.50 --budget 10)
+INIT6_PRETTY=$(node "$CTL" status --state "$STATE6" --pretty)
+INIT6_ENV_PRETTY=$(AR_PRETTY_JSON=1 node "$CTL" status --state "$STATE6")
+[[ "$(printf '%s\n' "$INIT6" | wc -l | tr -d ' ')" -eq 1 ]] \
+  && [[ "$(printf '%s\n' "$INIT6_PRETTY" | wc -l | tr -d ' ')" -gt 1 ]] \
+  && [[ "$(printf '%s\n' "$INIT6_ENV_PRETTY" | wc -l | tr -d ' ')" -gt 1 ]] \
+  && pass "swarm-ctl emits compact single-line JSON by default and pretty JSON with --pretty or AR_PRETTY_JSON=1" \
+  || fail "swarm-ctl compact vs --pretty failed"
+
+LONG_TEXT=$(node -e 'process.stdout.write("X".repeat(220))')
+# Create 6 debate events + 6 wildcard/submit/control events to test post-filter slicing
+SLIM_PROP=$(node "$CTL" propose --state "$STATE6" --worker w1 --channel debate --problem-id p-slim-1 --hypothesis "$LONG_TEXT" --write-scopes "src/s1.js" --slim)
+assert_js "$SLIM_PROP" 'data.ok === true && data.id === "P-001" && data.proposal_id === "P-001" && data.state === "PROPOSED" && data.base_sha === "base00" && data.incumbent_sha === "base00" && data.proposal === undefined && data.hypothesis === undefined' "propose --slim returns minimal receipt without echoed proposal/hypothesis"
+
+for idx in 2 3 4 5 6; do
+  node "$CTL" propose --state "$STATE6" --worker "wd$idx" --channel debate --problem-id "p-deb-$idx" --hypothesis "debate $idx $LONG_TEXT" --write-scopes "src/deb$idx.js" --slim >/dev/null
+done
+for idx in 1 2 3 4 5 6; do
+  node "$CTL" propose --state "$STATE6" --worker "ww$idx" --channel wildcard --problem-id "p-wild-$idx" --hypothesis "wild $idx $LONG_TEXT" --write-scopes "src/w$idx.js" --slim >/dev/null
+done
+
+SLIM_SUB1=$(node "$CTL" submit --state "$STATE6" --proposal P-007 --worker ww1 --sha sha-w1 --base-sha base00 --fast-metric 0.85 --description "$LONG_TEXT" --slim)
+assert_js "$SLIM_SUB1" 'data.ok === true && data.id === "C-001" && data.proposal_id === "P-007" && data.state === "QUEUED_FOR_GATE" && data.evaluations_used === 1 && data.budget === 10 && data.stop_recommended === false && data.candidate === undefined && data.description === undefined' "submit --slim returns minimal receipt without echoed candidate/description"
+
+node "$CTL" submit --state "$STATE6" --proposal P-008 --worker ww2 --sha sha-w2 --base-sha base00 --fast-metric 0.75 --description "second" --slim >/dev/null
+
+SLIM_NEXT=$(node "$CTL" next-eval --state "$STATE6" --slim)
+assert_js "$SLIM_NEXT" 'data.ok === true && data.id === "C-001" && data.proposal_id === "P-007" && data.state === "GATE_VERIFY" && data.candidate === undefined && data.stale_candidates === undefined' "next-eval --slim returns minimal receipt"
+
+SLIM_RES=$(node "$CTL" resolve --state "$STATE6" --candidate C-001 --outcome promoted --new-incumbent-sha sha-w1 --new-metric 0.86 --slim)
+assert_js "$SLIM_RES" 'data.ok === true && data.id === "C-001" && data.proposal_id === "P-007" && data.state === "PROMOTED" && data.incumbent_sha === "sha-w1" && Array.isArray(data.rebase_ids) && data.rebase_ids.includes("C-002") && data.candidate === undefined && data.proposal === undefined && data.rebase_candidates === undefined' "resolve --slim returns minimal receipt with rebase_ids"
+
+# board --exclude-channel debate --limit 5 must filter out debate FIRST, compute total, then slice last 5
+BOARD_LIM=$(node "$CTL" board --state "$STATE6" --exclude-channel debate --limit 5)
+assert_js "$BOARD_LIM" 'data.ok === true && data.returned === 5 && data.events.length === 5 && data.total > 5 && data.truncated === true && data.events.every(e => e.channel !== "debate") && data.last_seq === data.events[data.events.length - 1].seq && data.events.some(e => e.type === "incumbent_updated")' "board --exclude-channel debate --limit 5 filters first, sets total/returned/truncated/last_seq, and returns tail 5"
+
+# board --summary truncates hypothesis/description > 160 chars
+BOARD_SUM=$(node "$CTL" board --state "$STATE6" --channel submit --limit 2 --summary)
+assert_js "$BOARD_SUM" 'data.ok === true && data.returned === 2 && data.events.every(e => typeof e.description === "string" && e.description.length <= 160 && (e.description.endsWith("...") || e.description.length < 160)) && data.events[0].description.length === 160' "board --summary truncates long description strings to <= 160 chars"
+
 printf '\n=== Summary: %d/%d passed ===\n' "$PASS" "$TOTAL"
 [[ "$FAIL" -eq 0 ]]

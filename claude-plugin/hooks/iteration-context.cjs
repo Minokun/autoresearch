@@ -65,7 +65,7 @@ try {
     process.exit(0);
   }
 
-  const tsv = readTsvTail(tsvPath, 3);
+  const tsv = readTsvTail(tsvPath, 1);
   if (!tsv) {
     log('iteration-context', { action: 'skip', iterationCount, reason: 'tsv-unreadable' });
     process.exit(0);
@@ -78,7 +78,7 @@ try {
 
   // Append loop state info when prompt contains autoresearch command content
   if (hasArCommand(stdin.prompt || '')) {
-    text += `\n\n**Loop state:** active — ${tsv.total} iterations recorded, last 3 rows above`;
+    text += `\n\n**Loop state:** active — ${tsv.total} iterations recorded, latest row above`;
   }
 
   log('iteration-context', { action: 'inject', iterationCount, tsvRows: tsv.total });

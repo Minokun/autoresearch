@@ -16,9 +16,8 @@ Extract from $ARGUMENTS:
 - `--fix` — shorthand for `--chain fix`
 - `--severity` — filter: critical, high, medium, low
 - `--technique` — force specific technique
-- `--evals`, `--evals-interval N`, `--chain`
-- `--no-swarm` / `--serial` — opt out of Swarm Mode and run the sequential hypothesis loop below
-- `--swarm` — explicit backward-compatible alias for Mode C Race-to-Repro Swarm parallel technique sharding and dynamic `verify-poc`/`fix` handoff (`references/swarm-protocol.md`; already **ON by default** on Swarm-capable hosts)
+- `--evals`, `--evals-interval N`, `--chain` — see `SKILL.md`
+- `--no-swarm` / `--serial` | `--swarm` — opt out / explicit alias for Mode C Race-to-Repro (`references/swarm-protocol.md`)
 
 ## Setup (if required context missing)
 
@@ -51,7 +50,8 @@ If all provided → skip.
 
 ## Iteration Loop
 
-> **Swarm Mode (Mode C Race-to-Repro Default-ON; opt-out `--no-swarm` / `--serial`):** By default on Swarm-capable hosts (Antigravity `swarm`, Claude Code Agent Teams, DSH `dsh-agent-team`), unless `--no-swarm`/`--serial` or `--dry-run` is passed (`--swarm` accepted as explicit alias; `--dry-run` prints planned topology without spawning), check the **Auto-Scale Guard** first: if the stack trace/error pinpoints a single file + single line with no competing hypotheses, print `[swarm] auto-serial: <reason>` and run the sequential Iteration Loop below. Otherwise follow **Mode C (Race-to-Repro)** in `references/swarm-protocol.md` (`swarm-ctl.mjs init --mode pipeline --critique-cap 1`): dispatch parallel technique-sharded investigators (`Trace`, `Differential`, `Pattern`, `Binary-search`) claiming shards via `propose --channel pipeline` (no forced 2-round `#debate`). **Race-to-Repro Early Halt:** the first investigator to confirm a Minimal Reproduction broadcasts `[FOUND_REPRO]` and closes the race via `node <skill_dir>/scripts/swarm-ctl.mjs close --state <run_dir>/swarm-state.json --reason found_repro` to halt sibling scouts immediately, then hands off to root-cause writeup or an isolated `fix` worktree worker when `--fix` is set. If `--no-swarm`/`--serial` is passed or the host lacks native swarm/team tools, fall back silently to the sequential Iteration Loop below.
+> **Swarm Mode (Mode C Race-to-Repro Default-ON; `references/swarm-protocol.md`):** Unless `--no-swarm`/`--serial`/`--dry-run` or unavailable, check Auto-Scale: if the stack trace/error pinpoints a single file + single line with no competing hypotheses, print `[swarm] auto-serial: <reason>` and run serially below.
+> Otherwise run `swarm-ctl.mjs init --mode pipeline --critique-cap 1`: dispatch parallel technique scouts (`Trace`, `Differential`, `Pattern`, `Binary-search`) via `propose --slim --channel pipeline` (disjoint `write_scopes`); the first scout confirming a Minimal Reproduction broadcasts `[FOUND_REPRO]` and calls `swarm-ctl.mjs close --reason found_repro` to halt siblings immediately, handing off to root-cause writeup or an isolated `fix` worktree when `--fix` is set.
 
 ### Phase 1: Review Context
 - Read results TSV (past findings)
@@ -76,25 +76,14 @@ If all provided → skip.
 ### Phase 5: Log
 Append to TSV: iteration, timestamp, hypothesis, status, technique, evidence, file_line
 
-### Eval Checkpoint
-If --evals: check if current_iteration % interval == 0 → run checkpoint analysis.
-
-### Bounded Check
-If bounded: current_iteration >= max_iterations → exit loop, print summary.
+### Eval Checkpoint & Bounded Check
+- If `--evals` and `current_iteration % interval == 0` → run `SKILL.md` Eval Checkpoint (`Findings: {confirmed} confirmed`).
+- If bounded and `current_iteration >= max_iterations` → exit loop, print summary.
 
 ## Summary
 
-Print: total hypotheses tested, confirmed/disproven/inconclusive counts, and confirmed bugs with severity and file:line. If `--severity <level>` is set (`critical|high|medium|low`), filter the surfaced summary findings and `handoff.json` findings to items at or above that minimum severity threshold (while preserving all confirmed rows with their severity in `debug-results.tsv`).
+Print: total hypotheses tested, confirmed/disproven/inconclusive counts, and confirmed bugs with severity and file:line. If `--severity <level>` is set (`critical|high|medium|low`), filter the surfaced summary findings and `handoff.json` findings to items at or above that minimum severity threshold (while preserving all confirmed rows with their severity in `debug-results.tsv`). If `--evals`, write `evals-summary.md`.
 Follow `references/knowledge-loop.md` to check prior `autoresearch/LEARNINGS.md` entries before hypothesizing and optionally persist up to 3 confirmed root causes / `[DEAD_END]` traps.
-
-## Eval Checkpoint (--evals flag)
-
-If --evals present:
-- Compute interval: floor(max_iterations / 3), min 1. Fixed 10 if unbounded. Override: --evals-interval N.
-- Every {interval} iterations, pause and analyze current results TSV.
-- Print: `--- Eval Checkpoint (iterations {X}-{Y}) ---\nFindings: {confirmed} confirmed | Trend: {up/flat/down}\n{one-line recommendation}\n---`
-- If plateau 3+ checkpoints (no new confirmed) → recommend early stop.
-- At loop end → full evals summary to evals-summary.md in output directory.
 
 ## Chain Handoff
 

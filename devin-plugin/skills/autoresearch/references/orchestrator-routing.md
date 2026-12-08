@@ -47,46 +47,21 @@ on the working signal, the orchestrator sets `pending_verify` in `orchestrator-s
 independent adversarial check) before declaring `DONE` or shipping. The verify hop is
 advisory input to convergence — it never auto-approves ship, which stays human-gated.
 
-## Two-Mode Split
-
-**Orchestration loop** — used when the goal has an external, mechanical Success predicate: a shell command that returns a value the orchestrator can compare across cycles. Progress is objective (Units remaining falls), plateau is well-defined, and the loop terminates on convergence or a safety backstop. Archetypes: ship-ready, optimize-metric, fix-broken, harden, build-feature, explore.
-
-**Single-pass dispatch** — used when no mechanical predicate exists. The goal is subjective or the subcommand is internally-converging (reason runs its own adversarial loop) or a one-shot terminal emitter (learn, improve produce a document and stop). The orchestrator routes once, the subcommand self-terminates, and the orchestrator reports the result. No Units remaining, no Plateau counter, no ship gate. Archetypes: document, what-to-build, decide-design.
-
-The criterion is: "Can the orchestrator independently verify done without re-running the subcommand?" If yes → loop. If no → dispatch.
-
 ## Build-Feature: TDD Ladder
 
 The `build-feature` archetype has no pre-existing metric, so progress is reframed as `green-assertion-count` (monotone integer, higher-is-better). A change that turns a red sub-test green is kept; a change that regresses a green sub-test is reverted. A floor-guard prevents reverting scaffolding commits that compile and add no new failures but pass zero new tests. Large net-new scope (greenfield with no existing test suite) is detected and the orchestrator advises handing off to a dedicated build command rather than grinding cycles.
 
-## Preset Pipelines (Reference)
+## Orchestrator State
 
-| Archetype | Step 1 | Step 2 | Step 3 | Step 4 | Step 5 |
-|---|---|---|---|---|---|
-| rsi-improve | rsi (audit + lock) | rsi (loop) | rsi-critic | rsi-gate brief | — |
-| ship-ready | probe | debug | fix | regression | ship |
-| optimize-metric | plan | (classic loop) | holdout-verify | evals | — |
-| fix-broken | debug | fix | regression | — | — |
-| harden | security | fix | security | — | — |
-| build-feature | (acceptance-test derive) | debug | fix | regression | — |
-| explore | probe | scenario | plan | — | — |
-| document | learn | — | — | — | — |
-| what-to-build | improve | — | — | — | — |
-| decide-design | reason | — | — | — | — |
+`orchestrator-state.json` — orchestrator-owned, additive. Tracks: goal, archetype, predicate, terminal_choice, `units_remaining` history, cycle count, per-hop pipeline log with outcomes, current incumbent, `fork_rounds_since_progress` (reset to 0 whenever units improve), plus routing fields required by `next-hop`: `errors_remaining` (non-negative int), `regression_verdict` (non-empty string), `untested_gaps` (non-negative int), and `pending_verify` (boolean). Each hop's `handoff.json` is unchanged (single-hop bridge); the orchestrator reads it and folds it in. Two clearly-owned state objects, no overlap.
 
-Presets are starting pipelines. The router adapts per cycle from observed state — it may skip, repeat, or reorder steps based on the decision table above. The preset is a prior, not a fixed schedule.
+## Orchestrator Safety Invariants
 
-## Glossary
-
-Terms used consistently across this file, SKILL.md, and orchestrator-state.json. Definitions live in CONTEXT.md.
-
-| Term | Short meaning |
-|---|---|
-| Goal archetype | Classification of the user's natural-language goal into one of the 9 categories above |
-| Success predicate | Exact shell command + expected output that defines "done" for Orchestration loop goals |
-| Units remaining | Scalar measure of open gaps (failing tests, errors, metric delta); lower-is-better; computed by `scripts/orchestrate.sh units` |
-| Plateau | Units remaining flat or worse for N consecutive computed cycles (default 5); oscillation that nets zero also qualifies |
-| Orchestration loop | The cycle-bounded assess→route→run→record loop used for predicate-bearing archetypes |
-| Single-pass dispatch | One-shot routing to a self-terminating subcommand; no loop, Plateau, ceiling, or ship gate |
-| Independent verify hop | A `verify` routing step (reason/predict) that checks an accepted high-impact change against a fresh signal before DONE/ship; gated by `pending_verify` |
-| Holdout-verify | Acceptance check run on a held-out set, separate from the `units` signal used to choose the change, to prevent overfitting the metric |
+- **Never auto-approve ship/deploy/push.** The orchestrator never passes `--auto` to `ship`; deploy always requires explicit user approval.
+- **Data-migration behind anchored DB-URL allowlist.** Reuses regression's allowlist — host must be `localhost`/`127.0.0.1`/container hostname, or database name carries `_test`/`_ci` suffix. Bare substring match does not qualify. Anything else refused.
+- **screen-cmd on every derived command** — run before the loop starts AND on every command read from a persisted state file on resume. Persisted commands are never trusted; resume re-screens the pinned predicate via `screen-state-predicate` and refuses on `refuse`.
+- **No un-screened commands mid-loop.** The autonomous loop cannot introduce new shell commands that bypass `screen-cmd`.
+- **Predicate pinned, not re-derived.** Round-0 writes the derived Success predicate verbatim into `orchestrator-state.json`; every cycle and every resume reuses that exact string so "done" is reproducible across runs.
+- **Validate the ledger before routing.** `validate-state` gates `orchestrator-state.json` (required fields + coarse types); a malformed ledger is not trusted to route from.
+- **Independent verify before convergence.** High-impact changes accepted on the working signal set `pending_verify`; `next-hop` routes to a `verify` hop (held-out / adversarial check) before `DONE` or ship. The verify hop never auto-approves ship.
+- **Unknown-units cycles excluded from Plateau counter.** A cycle where `units` returns `unknown` (e.g. runner crash) is not counted as zero-progress; repeated `unknown` routes to `BLOCKED`.

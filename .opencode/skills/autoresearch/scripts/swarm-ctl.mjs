@@ -59,7 +59,8 @@ const TERMINAL_CANDIDATE_STATES = new Set([
   'STALE_BASE',
 ]);
 
-const BOOLEAN_FLAGS = new Set(['shared-resource', 'force', 'help']);
+const BOOLEAN_FLAGS = new Set(['shared-resource', 'force', 'slim', 'summary', 'pretty', 'help']);
+let PRETTY_JSON = process.env.AR_PRETTY_JSON === '1';
 
 const HASH_SKIP_DIRS = new Set([
   '.git',
@@ -113,10 +114,20 @@ function sleep(ms) {
 }
 
 function emit(obj, exitCode = 0) {
-  process.stdout.write(JSON.stringify(obj, null, 2) + '\n');
+  process.stdout.write(JSON.stringify(obj, null, PRETTY_JSON ? 2 : undefined) + '\n');
   if (exitCode !== 0) {
     process.exit(exitCode);
   }
+}
+
+function summarizeBoardEvent(ev) {
+  const out = { ...ev };
+  for (const key of ['hypothesis', 'description', 'evidence', 'text']) {
+    if (typeof out[key] === 'string' && out[key].length > 160) {
+      out[key] = out[key].slice(0, 157) + '...';
+    }
+  }
+  return out;
 }
 
 function parseArgs(argv) {
@@ -158,6 +169,9 @@ function parseArgs(argv) {
     flags[key] = argv[++i];
   }
 
+  if (flags.pretty !== undefined) {
+    PRETTY_JSON = Boolean(flags.pretty);
+  }
   return { subcommand, flags, positional };
 }
 
@@ -541,6 +555,19 @@ async function cmdPropose(flags) {
     });
     writeStateAtomic(statePath, state);
 
+    if (flags.slim) {
+      emit({
+        ok: true,
+        id: proposal.id,
+        proposal_id: proposal.id,
+        state: proposal.state,
+        base_sha: proposal.base_sha,
+        incumbent_sha: state.incumbent_sha,
+        seq: event.seq,
+      });
+      return;
+    }
+
     emit({ ok: true, proposal, seq: event.seq });
   });
 }
@@ -610,6 +637,19 @@ async function cmdCritique(flags) {
     });
     writeStateAtomic(statePath, state);
 
+    if (flags.slim) {
+      emit({
+        ok: true,
+        id: proposal.id,
+        proposal_id: proposal.id,
+        state: proposal.state,
+        base_sha: proposal.base_sha,
+        incumbent_sha: state.incumbent_sha,
+        seq: event.seq,
+      });
+      return;
+    }
+
     emit({ ok: true, proposal, seq: event.seq });
   });
 }
@@ -658,6 +698,19 @@ async function cmdRevise(flags) {
       state: proposal.state,
     });
     writeStateAtomic(statePath, state);
+
+    if (flags.slim) {
+      emit({
+        ok: true,
+        id: proposal.id,
+        proposal_id: proposal.id,
+        state: proposal.state,
+        base_sha: proposal.base_sha,
+        incumbent_sha: state.incumbent_sha,
+        seq: event.seq,
+      });
+      return;
+    }
 
     emit({ ok: true, proposal, seq: event.seq });
   });
@@ -768,6 +821,22 @@ async function cmdSubmit(flags) {
     });
     writeStateAtomic(statePath, state);
 
+    if (flags.slim) {
+      emit({
+        ok: true,
+        id: candidate.id,
+        proposal_id: candidate.proposal_id,
+        state: candidate.state,
+        base_sha: candidate.base_sha,
+        incumbent_sha: state.incumbent_sha,
+        evaluations_used: state.evaluations_used,
+        budget: state.budget,
+        stop_recommended: state.evaluations_used >= state.budget,
+        seq: event.seq,
+      });
+      return;
+    }
+
     emit({
       ok: true,
       candidate,
@@ -835,6 +904,23 @@ async function cmdNextEval(flags) {
         });
       }
       writeStateAtomic(statePath, state);
+    }
+
+    if (flags.slim) {
+      const staleIds = staleCandidates.map((c) => c.id);
+      emit({
+        ok: true,
+        id: selected ? selected.id : null,
+        proposal_id: selected ? selected.proposal_id : null,
+        state: selected ? selected.state : null,
+        ...(selected ? { sha: selected.sha, base_sha: selected.base_sha, fast_metric: selected.fast_metric } : {}),
+        incumbent_sha: state.incumbent_sha,
+        evaluations_used: state.evaluations_used,
+        budget: state.budget,
+        stop_recommended: state.evaluations_used >= state.budget,
+        ...(staleIds.length > 0 ? { stale_ids: staleIds } : {}),
+      });
+      return;
     }
 
     emit({
@@ -950,6 +1036,27 @@ async function cmdResolve(flags) {
 
     writeStateAtomic(statePath, state);
 
+    if (flags.slim) {
+      const rebaseIds = rebaseCandidates.map((c) => c.id);
+      emit({
+        ok: true,
+        id: candidate.id,
+        proposal_id: candidate.proposal_id,
+        state: candidate.state,
+        base_sha: candidate.base_sha,
+        incumbent_sha: state.incumbent_sha,
+        ...(state.incumbent_metric !== null && state.incumbent_metric !== undefined
+          ? { incumbent_metric: state.incumbent_metric }
+          : {}),
+        evaluations_used: state.evaluations_used,
+        budget: state.budget,
+        stop_recommended: state.evaluations_used >= state.budget,
+        ...(incumbentEvent ? { seq: incumbentEvent.seq } : {}),
+        ...(rebaseIds.length > 0 ? { rebase_ids: rebaseIds } : {}),
+      });
+      return;
+    }
+
     emit({
       ok: true,
       candidate,
@@ -974,21 +1081,36 @@ async function cmdBoard(flags) {
   const excludeChannels = new Set(parseCsvList(optionalString(flags, 'exclude-channel', '')));
   const since =
     flags.since !== undefined ? parseInteger(flags.since, 'since', { min: 0 }) : 0;
+  const limit =
+    flags.limit !== undefined ? parseInteger(flags.limit, 'limit', { min: 1 }) : null;
+  const summary = Boolean(flags.summary);
 
   await withLock(runDir, () => {
     const state = readState(statePath);
-    const events = readBoardEvents(boardPath).filter((ev) => {
+    const matched = readBoardEvents(boardPath).filter((ev) => {
       if (ev.seq <= since) return false;
       if (channel !== 'all' && ev.channel !== channel) return false;
       if (excludeChannels.has(ev.channel)) return false;
       return true;
     });
 
+    const total = matched.length;
+    const sliced = limit !== null ? matched.slice(-limit) : matched;
+    const truncated = total > sliced.length;
+    const events = summary ? sliced.map(summarizeBoardEvent) : sliced;
+    const lastSeq =
+      events.length > 0
+        ? events[events.length - 1].seq
+        : (matched.length > 0 ? matched[matched.length - 1].seq : (state.next_seq > 1 ? state.next_seq - 1 : 0));
+
     emit({
       ok: true,
-      total: events.length,
-      next_seq: state.next_seq,
       events,
+      total,
+      returned: events.length,
+      truncated,
+      last_seq: lastSeq,
+      next_seq: state.next_seq,
     });
   });
 }

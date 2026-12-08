@@ -703,6 +703,94 @@ fi
 AR_DISABLE_ITERATION_CONTEXT=1 run_hook "iteration-context.cjs" '{"session_id":"test-disabled"}'
 assert_exit 0 "iteration-context: disabled via env var"
 
+# Test: Closed RSI run is skipped by findRecentTsv (no ghost injection)
+CLOSED_RSI_WS=$(mktemp -d)
+mkdir -p "$CLOSED_RSI_WS/autoresearch/rsi-closed-test"
+printf 'iteration\tstatus\tmetric\n1\tkeep\t0.91\n' > "$CLOSED_RSI_WS/autoresearch/rsi-closed-test/rsi-results.tsv"
+printf '{"status":"closed","closed_at":"2026-12-08T00:00:00Z"}\n' > "$CLOSED_RSI_WS/autoresearch/rsi-closed-test/rsi-manifest.json"
+
+TOTAL=$((TOTAL + 1))
+if node -e 'const u = require(process.argv[1]); if (u.findRecentTsv(process.argv[2], 30) !== null) process.exit(1);' "$HOOKS_DIR/lib/ar-hook-utils.cjs" "$CLOSED_RSI_WS"; then
+  printf '  PASS: %s\n' "findRecentTsv: skips closed RSI run directory"
+  PASS=$((PASS + 1))
+else
+  printf '  FAIL: %s\n' "findRecentTsv: skips closed RSI run directory"
+  FAIL=$((FAIL + 1))
+fi
+
+(
+  cd "$CLOSED_RSI_WS"
+  for i in 1 2 3 4; do
+    printf '{"session_id":"closed-rsi-ic"}' | node "$HOOKS_DIR/iteration-context.cjs" >/dev/null
+  done
+  CLOSED_IC_OUT=$(printf '{"session_id":"closed-rsi-ic"}' | node "$HOOKS_DIR/iteration-context.cjs")
+  if [[ -z "$CLOSED_IC_OUT" ]]; then
+    printf '  PASS: %s\n' "iteration-context: skips closed RSI run on 5th call"
+    exit 0
+  else
+    printf '  FAIL: %s (got: %s)\n' "iteration-context: skips closed RSI run on 5th call" "$CLOSED_IC_OUT"
+    exit 1
+  fi
+) && { PASS=$((PASS + 1)); TOTAL=$((TOTAL + 1)); } || { FAIL=$((FAIL + 1)); TOTAL=$((TOTAL + 1)); }
+
+rm -rf "$CLOSED_RSI_WS"
+
+# Test: Antigravity iteration-context steady-state 10-call dedup & alert periodic refresh
+AGY_IC_HOOK="$REPO_ROOT/antigravity-plugin/hooks/iteration-context.cjs"
+AGY_DEDUP_WS=$(mktemp -d)
+mkdir -p "$AGY_DEDUP_WS/autoresearch/loop-261208-0001"
+printf '# metric_direction: higher_is_better\niteration\ttimestamp\tcommit\tmetric\tdelta\tguard\tguard-metric\tstatus\tdescription\n0\t2026-12-08T00:00:00Z\tabc1234\t0.81\t0.0\tpass\t-\tbaseline\tinitial\n' \
+  > "$AGY_DEDUP_WS/autoresearch/loop-261208-0001/loop-results.tsv"
+
+AGY_CALL1=$(printf '{"cwd":"%s","invocationNum":1}' "$AGY_DEDUP_WS" | node "$AGY_IC_HOOK")
+TOTAL=$((TOTAL + 1))
+if echo "$AGY_CALL1" | grep -q 'injectSteps'; then
+  printf '  PASS: %s\n' "antigravity iteration-context: call 1 injects steady-state context"
+  PASS=$((PASS + 1))
+else
+  printf '  FAIL: %s (got: %s)\n' "antigravity iteration-context: call 1 injects steady-state context" "$AGY_CALL1"
+  FAIL=$((FAIL + 1))
+fi
+
+AGY_STEADY_FAIL=0
+for i in 2 3 4 5 6 7 8 9 10; do
+  AGY_CALL_N=$(printf '{"cwd":"%s","invocationNum":%d}' "$AGY_DEDUP_WS" "$i" | node "$AGY_IC_HOOK")
+  if [[ "$AGY_CALL_N" != "{}" ]]; then
+    AGY_STEADY_FAIL=$i
+    break
+  fi
+done
+TOTAL=$((TOTAL + 1))
+if [[ "$AGY_STEADY_FAIL" -eq 0 ]]; then
+  printf '  PASS: %s\n' "antigravity iteration-context: steady-state deduplicates calls 2..10 indefinitely"
+  PASS=$((PASS + 1))
+else
+  printf '  FAIL: %s (call %d was not {}) \n' "antigravity iteration-context: steady-state deduplicates calls 2..10 indefinitely" "$AGY_STEADY_FAIL"
+  FAIL=$((FAIL + 1))
+fi
+
+# Alert state (ACTION=TRIGGER_FORK) injects immediately on change, skips 4, refreshes on 6th call (every 5 skips)
+printf '{"status":"active","loop_control":{"consecutive_non_keep":3,"recommended_action":"trigger_fork"}}\n' \
+  > "$AGY_DEDUP_WS/autoresearch/loop-261208-0001/rsi-manifest.json"
+touch "$AGY_DEDUP_WS/autoresearch/loop-261208-0001/.ar-active"
+AGY_ALERT_1=$(printf '{"cwd":"%s","invocationNum":11}' "$AGY_DEDUP_WS" | node "$AGY_IC_HOOK")
+AGY_ALERT_SKIP_OK=1
+for i in 12 13 14 15; do
+  if [[ "$(printf '{"cwd":"%s","invocationNum":%d}' "$AGY_DEDUP_WS" "$i" | node "$AGY_IC_HOOK")" != "{}" ]]; then
+    AGY_ALERT_SKIP_OK=0
+  fi
+done
+AGY_ALERT_REFRESH=$(printf '{"cwd":"%s","invocationNum":16}' "$AGY_DEDUP_WS" | node "$AGY_IC_HOOK")
+TOTAL=$((TOTAL + 1))
+if echo "$AGY_ALERT_1" | grep -q 'ACTION=TRIGGER_FORK' && [[ "$AGY_ALERT_SKIP_OK" -eq 1 ]] && echo "$AGY_ALERT_REFRESH" | grep -q 'ACTION=TRIGGER_FORK'; then
+  printf '  PASS: %s\n' "antigravity iteration-context: alert state refreshes every 5th skip"
+  PASS=$((PASS + 1))
+else
+  printf '  FAIL: %s\n' "antigravity iteration-context: alert state refreshes every 5th skip"
+  FAIL=$((FAIL + 1))
+fi
+rm -rf "$AGY_DEDUP_WS"
+
 # ============================================================================
 # Test: subagent-context.cjs
 # ============================================================================

@@ -1,6 +1,6 @@
 {
   "name": "autoresearch",
-  "version": "2.3.06-codex.0",
+  "version": "2.3.07-codex.0",
   "description": "Autonomous improvement engine for Codex. 15 commands: iterate, rsi, plan, debug, fix, security, ship, scenario, predict, learn, reason, probe, evals, improve, regression.",
   "author": {
     "name": "Udit Goenka",

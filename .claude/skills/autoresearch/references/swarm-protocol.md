@@ -88,7 +88,7 @@ Used for `/autoresearch:rsi` (unless Auto-Scale Guard triggers on `Iterations <=
 | Role | Workspace | Owns / Responsibility | Forbidden |
 |---|---|---|---|
 | **`coordinator`** | Origin repo | Single-writer gatekeeper: `swarm-ctl.mjs init/next-eval/resolve/close`, `rsi-gate.mjs worktree-prep/evaluate --from-sha/worktree-clean/finalize`, `STALE_BASE` stacking, Wildcard Flush, Phase 3 `#blind` Critic | Never shares write access to incumbent branch |
-| **`diagnostician`** | Read-only (`inherit`) | Analyzes `last_diagnostics.json`, `rsi-results.tsv`, `sim-memory.json`, and `LEARNINGS.md` to map `top_error_buckets` and `P_k` problem IDs onto `#control`/`#debate` | Never edits files |
+| **`diagnostician`** | Read-only (`inherit`) | Analyzes `last_diagnostics.json`, `rsi-results.tsv`, `sim-memory.json`, and `LEARNINGS.md` to emit a `<=400 tok` `<run_dir>/diag-digest.md` (mapping `top_error_buckets`, `P_k` IDs, concrete `case_id` samples, and `guard` margins) onto `#control`/`#debate` | Never edits files |
 | **`explorer-1..M`** | Isolated (`share` / worktree) | Proposes scoped hypotheses on `#debate` (`--write-scopes`), implements on its own worktree from `incumbent_sha`, runs fast `Verify`, submits candidate SHA via `swarm-ctl.mjs submit` | Never writes outside assigned `--write-scopes`; never runs `rsi-gate.mjs evaluate` |
 | **`wildcard`** | Isolated (`share` / worktree) | Flushed independent explorer excluded from `#debate` (`board --exclude-channel debate`). Proposes via `--channel wildcard` (enters `IMPLEMENTING` directly), undergoes periodic Wildcard Flush | Never reads `#debate` |
 | **`live-critic`** | Read-only (`inherit`) | Reviews `#debate` proposals against SIM dead-ends, Goodhart risks, and `Guard-Metric` constraints (`critique_cap = 1`) | Never edits files; never enters `#blind` |
@@ -118,7 +118,7 @@ wildcard ───────────────────────�
 
 #### Exact Mode A-RSI Control-Plane Commands
 
-All `scripts/...` paths resolve relative to `<skill_dir>`.
+All `scripts/...` paths resolve relative to `<skill_dir>`. Pass `--slim` on write commands (`propose`, `submit`, `next-eval`, `resolve`) to emit minimal receipts, and pass `--since <last_seq> --limit 20` (optionally `--summary`) on `board` for incremental reads.
 
 1. **Initialize Swarm + Worktrees (after `rsi-gate.mjs init` & baseline)**:
    ```bash
@@ -134,13 +134,13 @@ All `scripts/...` paths resolve relative to `<skill_dir>`.
 2. **Propose & Critique (`#debate` vs `wildcard`)**:
    ```bash
    # Explorer proposal (starts PROPOSED; checked for active scope_conflict):
-   node <skill_dir>/scripts/swarm-ctl.mjs propose \
+   node <skill_dir>/scripts/swarm-ctl.mjs propose --slim \
      --state <run_dir>/swarm-state.json --worker explorer-1 --channel debate \
      --problem-id <P_k|new> --hypothesis "<text>" --write-scopes "<glob1,glob2>" --base-sha <sha>
 
    # Wildcard proposal (starts IMPLEMENTING; excludes #debate):
-   node <skill_dir>/scripts/swarm-ctl.mjs board --state <run_dir>/swarm-state.json --exclude-channel debate [--since <seq>]
-   node <skill_dir>/scripts/swarm-ctl.mjs propose \
+   node <skill_dir>/scripts/swarm-ctl.mjs board --state <run_dir>/swarm-state.json --exclude-channel debate --since <last_seq> --limit 20
+   node <skill_dir>/scripts/swarm-ctl.mjs propose --slim \
      --state <run_dir>/swarm-state.json --worker wildcard --channel wildcard \
      --problem-id <P_k|new> --hypothesis "<text>" --write-scopes "<glob1>" --base-sha <sha>
 
@@ -156,14 +156,14 @@ All `scripts/...` paths resolve relative to `<skill_dir>`.
    ```
 3. **Fast Verify & Submit (`#submit`)**:
    ```bash
-   node <skill_dir>/scripts/swarm-ctl.mjs submit \
+   node <skill_dir>/scripts/swarm-ctl.mjs submit --slim \
      --state <run_dir>/swarm-state.json --proposal <P-001> --worker explorer-1 \
      --sha <candidate_sha> --base-sha <base_sha> --fast-metric <num> \
      [--predict-buckets "<b1,b2>"] [--description "[Hypothesis] ... | [Knob] ..."]
    ```
 4. **Coordinator Single-Writer Gate (`#submit` -> `#control`)**:
    ```bash
-   node <skill_dir>/scripts/swarm-ctl.mjs next-eval --state <run_dir>/swarm-state.json
+   node <skill_dir>/scripts/swarm-ctl.mjs next-eval --slim --state <run_dir>/swarm-state.json
 
    # Authoritative Verify + Confirm + Guard + SIM + atomic commit (ONLY coordinator runs this):
    node <skill_dir>/scripts/rsi-gate.mjs evaluate \
@@ -172,7 +172,7 @@ All `scripts/...` paths resolve relative to `<skill_dir>`.
      [--predict-buckets "<b1,b2>"] [--predict-cases "<c1,c2>"] \
      --description "[Hypothesis] <why> | [Knob] <exact change>"
 
-   node <skill_dir>/scripts/swarm-ctl.mjs resolve \
+   node <skill_dir>/scripts/swarm-ctl.mjs resolve --slim \
      --state <run_dir>/swarm-state.json --candidate <C-001> \
      --outcome <promoted|discarded|discarded_noise|rejected_cheat|stale_base> \
      [--new-incumbent-sha <sha>] [--new-metric <num>] [--notes "<text>"]
@@ -205,13 +205,13 @@ Used for classic `/autoresearch` (`Metric:` / `Verify:` loops) unless Auto-Scale
      ```
    - Isolate each editing worker using native `workspace:"share"` (Antigravity), `Agent(..., isolation:"worktree")` (Claude Code), or `git worktree add --detach` (DSH / fallback).
 3. **Worker Propose, Local Verify & Submit**:
-   - Explorers propose via `swarm-ctl.mjs propose --channel debate` (or `wildcard` via `--channel wildcard` reading `board --exclude-channel debate`), implement ONE focused change in their isolated workspace, run fast local `Verify`, commit locally, and submit the SHA via `swarm-ctl.mjs submit`.
+   - Explorers propose via `swarm-ctl.mjs propose --slim --channel debate` (or `wildcard` via `--channel wildcard` reading `board --exclude-channel debate --since <last_seq> --limit 20`), implement ONE focused change in their isolated workspace, run fast local `Verify`, commit locally, and submit the SHA via `swarm-ctl.mjs submit --slim`.
 4. **Coordinator Serial Squash-Merge Gate (Verify-before-Commit)**:
-   - Coordinator calls `swarm-ctl.mjs next-eval --state <run_dir>/swarm-state.json`.
+   - Coordinator calls `swarm-ctl.mjs next-eval --slim --state <run_dir>/swarm-state.json`.
    - On the incumbent experiment branch, Coordinator runs `git merge --squash <candidate_sha>` (without committing yet).
      - If merge conflict occurs: reset cleanly (`git reset --hard HEAD` / `git clean -fd` on newly added conflict artifacts), append `discard`/`merge-conflict` row to `loop-results.tsv`, and resolve `discarded`.
    - Run authoritative `Verify` (plus `Min-Delta` check), `Confirm` (if configured), and `Guard` / `Guard-Metric` (if configured):
-     - **If all pass:** `git commit -m "experiment: <description>"` -> record new `incumbent_sha` via `swarm-ctl.mjs resolve --outcome promoted --new-incumbent-sha <sha> --new-metric <num>`.
+     - **If all pass:** `git commit -m "experiment: <description>"` -> record new `incumbent_sha` via `swarm-ctl.mjs resolve --slim --outcome promoted --new-incumbent-sha <sha> --new-metric <num>`.
      - **If any fail:** cleanly roll back (`git reset --hard HEAD` and remove untracked temp files — never commit then revert) -> resolve `discarded` or `discarded_noise`.
    - Append the result row to `<run_dir>/loop-results.tsv`.
    - Stack valid `STALE_BASE` runner-ups via `git cherry-pick <candidate_sha>` onto a fresh worktree at the new `incumbent_sha`, re-verify, and re-submit.
@@ -264,7 +264,7 @@ Mode C is designed for high-throughput parallel sharding and race-to-repro workf
 2. **Immediate Shard Claim (`--channel pipeline`)**:
    - Workers claim disjoint slices via:
      ```bash
-     node <skill_dir>/scripts/swarm-ctl.mjs propose \
+     node <skill_dir>/scripts/swarm-ctl.mjs propose --slim \
        --state <run_dir>/swarm-state.json --worker <worker> --channel pipeline \
        --problem-id <shard_id> --hypothesis "<slice>" --write-scopes "<disjoint_glob_or_file>" --base-sha <sha>
      ```
@@ -305,8 +305,15 @@ Mode C is designed for high-throughput parallel sharding and race-to-repro workf
 | **Shared GPU / Single-DB Contention (`--shared-resource`)** | Spawn a single `evaluator` worker (or serialize evaluation in `coordinator`) and pass `--shared-resource` to `swarm-ctl.mjs init`. Explorers only edit/commit in worktrees and queue fast-verify requests through `evaluator`. |
 | **Two Workers Editing Same Files** | `swarm-ctl.mjs propose` (in `debate`, `wildcard`, AND `pipeline` modes) checks active `PROPOSED`/`REVISED`/`IMPLEMENTING` proposals for `problem_id` or overlapping `--write-scopes` and rejects collisions with `scope_conflict` (exit 3) unless `--force` is explicit. |
 
+### Role-to-Tier Dynamic Routing (M6)
+
+- **Dynamic discovery only:** Coordinator queries `swarm{action:"models"}` (or host model catalog) at runtime — **NEVER hardcode vendor model IDs** in prompts or workflows.
+- **Lightweight tier allowed ONLY for:** `monitor`, `evaluator`, and read-only collection scouts (`security` initial vector scouts, `improve` Category scouts, `learn` file scouts).
+- **HARD-LOCK frontier/inherited model (omit `model` or pin frontier) for:** `diagnostician`, `wildcard`, `live-critic`, `rsi-critic.py`, `blind-judge`, `pre-mortem` (plus code-editing `explorer-*` / `fixer-*` / `verify-poc` unless explicitly overridden).
+
 ---
 
+<!-- host:antigravity -->
 ## 8. Antigravity Native Implementation (Default-ON on Antigravity)
 
 When running on **Antigravity** for Mode A (`rsi`, classic metric loops), Mode B (`reason`, `predict`, `probe --mode autonomous`, `improve` Pre-mortem), or Mode C (`security`, `debug`, `fix`, `improve` Research/PRD) without `--no-swarm` / `--serial`, `--dry-run`, or Auto-Scale Guard downgrade, **you MUST use Antigravity's native `swarm` tool by default** (`--swarm` accepted as explicit alias) rather than simulating a swarm serially:
@@ -331,8 +338,9 @@ When running on **Antigravity** for Mode A (`rsi`, classic metric loops), Mode B
    - Land winning candidate SHAs (`rsi-gate.mjs evaluate --from-sha <sha>` for Mode A-RSI, or Coordinator `git merge --squash <sha>` + `Verify`/`Target`/`Guard` for Mode A-Classic / Mode C `fix`) BEFORE killing any `workspace:"share"` worker (`kill` deletes the worker's share workspace).
    - Kill helpers (`swarm{action:"kill", name:"..."}`), run `rsi-gate.mjs worktree-clean --all` (if RSI), run `swarm-ctl.mjs close` (using `--reason found_repro` when `debug` halts on minimal repro), and finish (`rsi-gate.mjs finalize` for Mode A-RSI).
 
----
+<!-- /host -->
 
+<!-- host:claude -->
 ## 9. Claude Code Native Implementation (Default-ON on Claude Code — Agent Teams)
 
 When running on **Claude Code** for Mode A, Mode B, or Mode C without `--no-swarm` / `--serial`, `--dry-run`, or Auto-Scale Guard downgrade (`--swarm` accepted as explicit alias), use Claude Code **Agent Teams** (`TeamCreate` + `Agent` + `TaskCreate`/`TaskList`/`TaskUpdate` + `SendMessage` + `TeamDelete`) backed by `scripts/swarm-ctl.mjs` (and `scripts/rsi-gate.mjs` for Mode A-RSI):
@@ -376,8 +384,9 @@ When running on **Claude Code** for Mode A, Mode B, or Mode C without `--no-swar
    - Shut down idle teammates via `SendMessage`, then call `TeamDelete`.
    - Run `node <skill_dir>/scripts/swarm-ctl.mjs close --state <run_dir>/swarm-state.json --reason <reason>`, `node <skill_dir>/scripts/rsi-gate.mjs worktree-clean --manifest <run_dir>/rsi-manifest.json --all` (if RSI), and `node <skill_dir>/scripts/rsi-gate.mjs finalize` (if RSI).
 
----
+<!-- /host -->
 
+<!-- host:dsh -->
 ## 10. DSH (`0.2.2-rc.5`) Native Implementation (Default-ON on DeepSeek Harness)
 
 When running on **DeepSeek Harness (`0.2.2-rc.5`)** for Mode A, Mode B, or Mode C without `--no-swarm` / `--serial`, `--dry-run`, or Auto-Scale Guard downgrade (`--swarm` accepted as explicit alias), combine DSH's `dsh-agent-team` primitives with per-worker `cwd` git worktrees, the native `workflow` tool for `#blind` judging, and the 0-tool `dsh-autoresearch-guard` Cordis plugin (or fall back silently to parallel `subagent(cwd=...)` / serial loop if team primitives are unavailable):
@@ -411,13 +420,13 @@ When running on **DeepSeek Harness (`0.2.2-rc.5`)** for Mode A, Mode B, or Mode 
 7. **Clean Land & Teardown**:
    - Coordinator lands candidates (`rsi-gate.mjs evaluate --from-sha <sha>` for Mode A-RSI, or `git merge --squash <sha>` + `Verify`/`Target`/`Guard` for Mode A-Classic / Mode C `fix`), records outcomes via `swarm-ctl.mjs resolve`, closes with `swarm-ctl.mjs close` (`--reason found_repro` on early `debug` repro halt), cleans all worktrees, and finishes with `rsi-gate.mjs finalize` (if RSI).
 
----
+<!-- /host -->
 
-## 11. Host Adapter Matrix
+<!-- host:none -->
+## 8. Universal `swarm-ctl.mjs` Fallback (Non-Native Hosts)
 
-| Host (Priority) | Swarm Primitive | Workspace Isolation | Board / Channel Transport (`--mode experiment\|debate\|pipeline`) | `#blind` Isolation (Non-Swarm Judges) | Quota / Stall Recovery | Fallback when Unavailable |
-|---|---|---|---|---|---|---|
-| **Antigravity (P1)** | Native `swarm` (`title`, `add`, `kill`, `model`) + `swarm_monitor` + `swarm_pane` `plan.json` | `workspace:"share"` + `rsi-gate.mjs worktree-prep` / `git worktree` | Native swarm board (`post_message` / `read_board` / `swarm_wait`, `channels` if supported) + `swarm-ctl.mjs` (`#debate`, `#pipeline`, `wildcard` excluded) | `run_workflow` (`workflows/rsi-critic.py`) / cold non-swarm `invoke_subagent` + `blind-judge.mjs` (NEVER `swarm.add`) | `swarm{action:"models"}` + `swarm{action:"model"}` + `swarm-ctl.mjs status` | `run_workflow` (`fork-and-flush.py`) or sequential loop |
-| **Claude Code Agent Teams (P2)** | Agent Teams (`TeamCreate` / `Agent` + `TaskCreate`/`TaskList`/`TaskUpdate` + `SendMessage` + `TeamDelete`; requires `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1`) | `Agent(..., isolation:"worktree")` + `rsi-gate.mjs worktree-prep` (non-team `Agent` for `wildcard`) | Team mailbox (`SendMessage`) + `swarm-ctl.mjs` `swarm-board.jsonl` (`--channel pipeline`, `--exclude-channel debate`) + `eval-guard.cjs` / `subagent-context.cjs` | Standalone non-team read-only `Agent` (`rsi-gate.mjs critic-packet` / `blind-judge.mjs`, NEVER `Agent(team_name=...)`) | Teammate idle/stall check via `swarm-ctl.mjs status` + `TaskList`; respawn fresh worker from `incumbent_sha` | Parallel `Agent(..., isolation:"worktree")` or serial loop |
-| **DSH `0.2.2-rc.5` Agent Teams (P3)** | `dsh-agent-team` (`team_task_create`/`list`/`get`/`update` CAS, `list_agents`, `send_message`, `wait_agent`) + `subagent` + 0-tool `dsh-autoresearch-guard` | Explicit `rsi-gate.mjs worktree-prep` / `git worktree` / `create_worktree` passed as `cwd: <wt_path>` to `subagent(...)` | `send_message` + `team_task_*` + `swarm-ctl.mjs` `swarm-board.jsonl` (`--channel pipeline`, `--exclude-channel debate`) | DSH native JS `workflow` tool (`agent`, `parallel`, `pipeline`) + `critic-packet` / `blind-judge.mjs` (NEVER team `subagent`) | `swarm-ctl.mjs status --stall-sec` + `wait_agent` timeout + re-dispatch `subagent(cwd=...)` | Parallel `subagent(cwd=...)` or serial loop |
-| **OpenCode / Codex / Pi / Muse / Devin** | `swarm-ctl.mjs` + subagents (if host supports) | `rsi-gate.mjs worktree-prep` / isolated branches | `swarm-ctl.mjs` `swarm-board.jsonl` (`experiment`, `debate`, `pipeline`) | Cold-start fresh subagent / `blind-judge.mjs` | `swarm-ctl.mjs status` | Standard serial loop / `fork-and-flush.md` |
+When native team/swarm tools are absent, coordinate parallel subagents (if supported) or fall back silently to the serial loop / `references/fork-and-flush.md`:
+1. Isolate edits via `rsi-gate.mjs worktree-prep` (RSI) or `git worktree add --detach` (Classic/`fix`).
+2. Track proposals, `--slim` receipts (`propose`/`submit`/`next-eval`/`resolve`), and incremental reads (`board --since <last_seq> --limit 20`) in `swarm-ctl.mjs` (`swarm-board.jsonl`).
+3. Run `#blind` judging (`blind-judge.mjs` / `critic-packet`) in cold-start isolated subagents; use `swarm-ctl.mjs status` for stall checks.
+<!-- /host -->

@@ -11,10 +11,19 @@ import crypto from 'node:crypto';
 function usage() {
   console.error(
     'Usage:\n' +
-    '  blind-judge.mjs prepare <candidates.json> [--seed N]\n' +
-    '  blind-judge.mjs tally <mapping.json> <votes.json>'
+    '  blind-judge.mjs prepare <candidates.json> [--seed N] [--pretty]\n' +
+    '  blind-judge.mjs tally <mapping.json> <votes.json> [--pretty]'
   );
   process.exit(2);
+}
+
+function isPrettyEnabled(flagVal) {
+  if (flagVal !== undefined) return Boolean(flagVal);
+  return process.env.AR_PRETTY_JSON === '1';
+}
+
+function stringifyJson(obj, pretty) {
+  return JSON.stringify(obj, null, pretty ? 2 : undefined);
 }
 
 function makeRng(seedArg) {
@@ -151,18 +160,40 @@ function tally(mappingPath, votesPath) {
 try {
   const args = process.argv.slice(2);
   const cmd = args[0];
+  let prettyFlag;
   if (cmd === 'prepare') {
     if (args.length < 2) usage();
     let seed;
-    for (let i = 2; i < args.length; i++) {
-      if (args[i] === '--seed' && args[i + 1] !== undefined) seed = args[++i];
-      else if (args[i].startsWith('--seed=')) seed = args[i].slice('--seed='.length);
-      else usage();
+    const positional = [];
+    for (let i = 1; i < args.length; i++) {
+      const tok = args[i];
+      if (tok === '--seed' && args[i + 1] !== undefined) seed = args[++i];
+      else if (tok.startsWith('--seed=')) seed = tok.slice('--seed='.length);
+      else if (tok === '--pretty') prettyFlag = true;
+      else if (tok.startsWith('--pretty=')) {
+        const v = tok.slice('--pretty='.length);
+        prettyFlag = v === 'true' || v === '1';
+      } else if (tok.startsWith('-')) usage();
+      else positional.push(tok);
     }
-    process.stdout.write(JSON.stringify(prepare(args[1], seed), null, 2) + '\n');
+    if (positional.length !== 1) usage();
+    const pretty = isPrettyEnabled(prettyFlag);
+    process.stdout.write(stringifyJson(prepare(positional[0], seed), pretty) + '\n');
   } else if (cmd === 'tally') {
-    if (args.length !== 3) usage();
-    process.stdout.write(JSON.stringify(tally(args[1], args[2]), null, 2) + '\n');
+    if (args.length < 3) usage();
+    const positional = [];
+    for (let i = 1; i < args.length; i++) {
+      const tok = args[i];
+      if (tok === '--pretty') prettyFlag = true;
+      else if (tok.startsWith('--pretty=')) {
+        const v = tok.slice('--pretty='.length);
+        prettyFlag = v === 'true' || v === '1';
+      } else if (tok.startsWith('-')) usage();
+      else positional.push(tok);
+    }
+    if (positional.length !== 2) usage();
+    const pretty = isPrettyEnabled(prettyFlag);
+    process.stdout.write(stringifyJson(tally(positional[0], positional[1]), pretty) + '\n');
   } else {
     usage();
   }

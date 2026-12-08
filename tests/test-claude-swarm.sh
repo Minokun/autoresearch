@@ -269,6 +269,29 @@ rm -f "$MAIN_REPO/autoresearch/rsi-swarm/.ar-active"
 run_hook "eval-guard.cjs" "{\"cwd\":\"$WT_WORKER\",\"tool_name\":\"Read\",\"tool_input\":{\"file_path\":\"$WT_WORKER/holdout/sealed.json\"}}"
 assert_decision "allow" "closed RSI run no longer blocks Read"
 
+if node -e 'const u = require(process.argv[1]); if (u.findRecentTsv(process.argv[2], 30) !== null) process.exit(1);' "$HOOKS_DIR/lib/ar-hook-utils.cjs" "$MAIN_REPO"; then
+  pass "findRecentTsv ignores closed RSI run directory"
+else
+  fail "findRecentTsv still returned closed RSI run TSV"
+fi
+
+CLOSED_SUBAGENT_OUT=$(cd "$MAIN_REPO" && printf '{"session_id":"closed-subagent","cwd":"%s","subagent_type":"explorer"}' "$MAIN_REPO" | node "$HOOKS_DIR/subagent-context.cjs")
+if [[ -z "$CLOSED_SUBAGENT_OUT" ]]; then
+  pass "subagent-context emits nothing for closed RSI run"
+else
+  fail "subagent-context leaked context for closed RSI run: $CLOSED_SUBAGENT_OUT"
+fi
+
+CLOSED_IC_OUT=""
+for i in 1 2 3 4 5; do
+  CLOSED_IC_OUT=$(cd "$MAIN_REPO" && printf '{"session_id":"closed-ic"}' | node "$HOOKS_DIR/iteration-context.cjs")
+done
+if [[ -z "$CLOSED_IC_OUT" ]]; then
+  pass "iteration-context emits nothing for closed RSI run on 5th call"
+else
+  fail "iteration-context leaked context for closed RSI run: $CLOSED_IC_OUT"
+fi
+
 if [[ "$HOOKS_ONLY" -eq 0 ]]; then
   printf '\n=== 5. claude-plugin/ parity checks ===\n'
   if [[ -f "$REPO_ROOT/claude-plugin/hooks/eval-guard.cjs" ]]; then

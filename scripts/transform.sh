@@ -46,6 +46,84 @@ done
 
 die() { printf 'Error: %s\n' "$1" >&2; exit 1; }
 
+strip_host_blocks() {
+  local host_tag="$1"
+  local file="$2"
+  command -v node >/dev/null 2>&1 || die "Node.js is required for strip_host_blocks"
+  node -e '
+const fs = require("fs");
+const hostTag = process.argv[1];
+const filePath = process.argv[2];
+const raw = fs.readFileSync(filePath, "utf8");
+if (!raw.includes("<!--")) {
+  process.stdout.write(raw);
+  process.exit(0);
+}
+const hasTrailingNl = raw.endsWith("\n");
+const lines = raw.split("\n");
+if (hasTrailingNl) lines.pop();
+
+const openRe = /^\s*<!--\s*host:([A-Za-z0-9_,\s-]+)\s*-->\s*$/;
+const closeRe = /^\s*<!--\s*\/host\s*-->\s*$/;
+const badHostRe = /<!--\s*(?:host:|\/host\b)/;
+
+const stack = [];
+const out = [];
+let hadHostFence = false;
+let strippedAny = false;
+
+for (let i = 0; i < lines.length; i++) {
+  const line = lines[i];
+  const openMatch = line.match(openRe);
+  if (openMatch) {
+    hadHostFence = true;
+    const hosts = openMatch[1].split(",").map((s) => s.trim()).filter(Boolean);
+    if (hosts.length === 0) {
+      console.error(`strip_host_blocks: empty host list at ${filePath}:${i + 1}`);
+      process.exit(1);
+    }
+    const parentIncluded = stack.length === 0 ? true : stack[stack.length - 1].included;
+    const matches = hosts.includes(hostTag);
+    const included = parentIncluded && matches;
+    if (!included) strippedAny = true;
+    stack.push({ lineNum: i + 1, included });
+    continue;
+  }
+  if (closeRe.test(line)) {
+    hadHostFence = true;
+    if (stack.length === 0) {
+      console.error(`strip_host_blocks: unmatched <!-- /host --> at ${filePath}:${i + 1}`);
+      process.exit(1);
+    }
+    stack.pop();
+    continue;
+  }
+  if (badHostRe.test(line)) {
+    console.error(`strip_host_blocks: malformed host fence at ${filePath}:${i + 1}: ${line}`);
+    process.exit(1);
+  }
+  const included = stack.length === 0 ? true : stack[stack.length - 1].included;
+  if (included) {
+    out.push(line);
+  } else {
+    strippedAny = true;
+  }
+}
+
+if (stack.length > 0) {
+  const top = stack[stack.length - 1];
+  console.error(`strip_host_blocks: unclosed <!-- host:... --> opened at ${filePath}:${top.lineNum}`);
+  process.exit(1);
+}
+
+let result = out.join("\n") + (hasTrailingNl && out.length > 0 ? "\n" : "");
+if (hadHostFence && strippedAny) {
+  result = result.replace(/\n{3,}/g, "\n\n");
+}
+process.stdout.write(result);
+' "$host_tag" "$file"
+}
+
 [[ -d "$CLAUDE_SKILLS" ]] || die "Source not found: $CLAUDE_SKILLS"
 [[ -d "$CLAUDE_COMMANDS" ]] || die "Source not found: $CLAUDE_COMMANDS"
 
@@ -102,6 +180,18 @@ transform_claude() {
   cp -R "$CLAUDE_COMMANDS/autoresearch" "$dst_commands/autoresearch"
   cp "$CLAUDE_COMMANDS/autoresearch.md" "$dst_commands/autoresearch.md"
 
+  local f tmp
+  while IFS= read -r -d '' f; do
+    if grep -qE '<!--\s*(host:|/host\s*-->)' "$f"; then
+      tmp="$(mktemp)"
+      if ! strip_host_blocks claude "$f" > "$tmp"; then
+        rm -f "$tmp"
+        die "strip_host_blocks failed on $f"
+      fi
+      mv "$tmp" "$f"
+    fi
+  done < <(find "$dst_skills" "$dst_commands" -type f -name '*.md' -print0)
+
   printf 'Claude: transformed %s → %s\n' ".claude/" "claude-plugin/"
 }
 
@@ -117,7 +207,7 @@ transform_opencode() {
   mkdir -p "$dst_skills/references" "$dst_commands"
 
   adapt_opencode() {
-    sed \
+    strip_host_blocks none "$1" | sed \
       -e 's/`AskUserQuestion`/`question`/g' \
       -e 's/AskUserQuestion/question/g' \
       -e 's|/autoresearch:plan|/autoresearch_plan|g' \
@@ -149,8 +239,7 @@ transform_opencode() {
       -e 's|name: autoresearch:improve|name: autoresearch_improve|g' \
       -e 's|\.\./\.\./commands/autoresearch/<name>\.md|../../commands/autoresearch_<name>.md|g' \
       -e 's|\.claude/skills/|.opencode/skills/|g' \
-      -e 's|\.claude/commands/|.opencode/commands/|g' \
-      "$1"
+      -e 's|\.claude/commands/|.opencode/commands/|g'
   }
 
   # SKILL.md
@@ -188,7 +277,7 @@ transform_codex() {
   mkdir -p "$dst_skills/references" "$dst_agents/references"
 
   adapt_codex() {
-    sed \
+    strip_host_blocks none "$1" | sed \
       -e 's|\.\./\.\./commands/autoresearch/<name>\.md|<name>.md|g' \
       -e 's|\.\./\.\./commands/autoresearch\.md|autoresearch.md|g' \
       -e 's/`AskUserQuestion`/`request_user_input`/g' \
@@ -209,8 +298,7 @@ transform_codex() {
       -e 's|/autoresearch:regression|\$autoresearch regression|g' \
       -e 's|/autoresearch|\$autoresearch|g' \
       -e 's|\.claude/skills/|skills/autoresearch/|g' \
-      -e 's|\.claude/commands/|skills/autoresearch/|g' \
-      "$1"
+      -e 's|\.claude/commands/|skills/autoresearch/|g'
   }
 
   # Skills
@@ -267,7 +355,7 @@ transform_muse() {
   mkdir -p "$dst_skills/references"
 
   adapt_muse() {
-    sed \
+    strip_host_blocks none "$1" | sed \
       -e 's|\.\./\.\./commands/autoresearch/<name>\.md|<name>.md|g' \
       -e 's|\.\./\.\./commands/autoresearch\.md|autoresearch.md|g' \
       -e 's|\.claude/skills/autoresearch/|@@MUSE_SKILL@@/|g' \
@@ -290,8 +378,7 @@ transform_muse() {
       -e 's|/autoresearch:improve|autoresearch improve|g' \
       -e 's|/autoresearch:regression|autoresearch regression|g' \
       -e 's|/autoresearch|autoresearch|g' \
-      -e 's|@@MUSE_SKILL@@|skills/autoresearch|g' \
-      "$1"
+      -e 's|@@MUSE_SKILL@@|skills/autoresearch|g'
   }
 
   # Skills
@@ -363,7 +450,7 @@ transform_pi() {
   mkdir -p "$dst_skills/references" "$dst_prompts"
 
   adapt_pi() {
-    sed \
+    strip_host_blocks none "$1" | sed \
       -e 's/`AskUserQuestion`/`ctx.ui`/g' \
       -e 's/AskUserQuestion/ctx.ui/g' \
       -e 's|/autoresearch:plan|/autoresearch_plan|g' \
@@ -397,8 +484,7 @@ transform_pi() {
       -e 's|\.claude/skills/|pi-extension/skills/|g' \
       -e 's|\.claude/commands/|pi-extension/prompts/|g' \
       -e 's|\.\./\.\./commands/autoresearch/<name>\.md|../../prompts/autoresearch_<name>.md|g' \
-      -e 's|\.\./\.\./commands/autoresearch\.md|../../prompts/autoresearch.md|g' \
-      "$1"
+      -e 's|\.\./\.\./commands/autoresearch\.md|../../prompts/autoresearch.md|g'
   }
 
   # SKILL.md + references
@@ -435,7 +521,7 @@ transform_antigravity() {
   mkdir -p "$dst_skills/references"
 
   adapt_antigravity() {
-    sed \
+    strip_host_blocks antigravity "$1" | sed \
       -e 's|\.\./\.\./commands/autoresearch/<name>\.md|<name>.md|g' \
       -e 's|\.\./\.\./commands/autoresearch\.md|autoresearch.md|g' \
       -e 's|\.claude/skills/autoresearch/|@@AGY_SKILL@@/|g' \
@@ -460,8 +546,7 @@ transform_antigravity() {
       -e 's|/autoresearch:improve|autoresearch improve|g' \
       -e 's|/autoresearch:regression|autoresearch regression|g' \
       -e 's|/autoresearch|autoresearch|g' \
-      -e 's|@@AGY_SKILL@@|skills/autoresearch|g' \
-      "$1"
+      -e 's|@@AGY_SKILL@@|skills/autoresearch|g'
   }
 
   # SKILL.md + references
@@ -507,7 +592,7 @@ transform_devin() {
   mkdir -p "$dst_skills/references"
 
   adapt_devin() {
-    sed \
+    strip_host_blocks none "$1" | sed \
       -e 's|\.\./\.\./commands/autoresearch/<name>\.md|<name>.md|g' \
       -e 's|\.\./\.\./commands/autoresearch\.md|autoresearch.md|g' \
       -e 's|\.claude/skills/autoresearch/|@@DEVIN_SKILL@@/|g' \
@@ -533,8 +618,7 @@ transform_devin() {
       -e 's|/autoresearch:evals|/autoresearch evals|g' \
       -e 's|/autoresearch:improve|/autoresearch improve|g' \
       -e 's|/autoresearch:regression|/autoresearch regression|g' \
-      -e 's|@@DEVIN_SKILL@@|skills/autoresearch|g' \
-      "$1"
+      -e 's|@@DEVIN_SKILL@@|skills/autoresearch|g'
   }
 
   # SKILL.md + references
@@ -568,7 +652,7 @@ transform_dsh() {
   mkdir -p "$dst_skills/references"
 
   adapt_dsh() {
-    sed \
+    strip_host_blocks dsh "$1" | sed \
       -e 's|\.\./\.\./commands/autoresearch/<name>\.md|<name>.md|g' \
       -e 's|\.\./\.\./commands/autoresearch\.md|autoresearch.md|g' \
       -e 's|\.claude/skills/autoresearch/|@@DSH_SKILL@@/|g' \
@@ -596,8 +680,7 @@ transform_dsh() {
       -e 's|/autoresearch:improve|autoresearch improve|g' \
       -e 's|/autoresearch:regression|autoresearch regression|g' \
       -e 's|/autoresearch|autoresearch|g' \
-      -e 's|@@DSH_SKILL@@|skills/autoresearch|g' \
-      "$1"
+      -e 's|@@DSH_SKILL@@|skills/autoresearch|g'
   }
 
   # SKILL.md + references

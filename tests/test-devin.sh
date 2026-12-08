@@ -21,7 +21,7 @@ const fs = require('fs');
 const [pluginFile, hooksFile] = process.argv.slice(2);
 const plugin = JSON.parse(fs.readFileSync(pluginFile, 'utf8'));
 if (plugin.name !== 'autoresearch') throw new Error('bad plugin name');
-if (plugin.version !== '2.3.06-devin.1') throw new Error('bad plugin version');
+if (plugin.version !== '2.3.07-devin.1') throw new Error('bad plugin version');
 if (!Array.isArray(plugin.platforms) || !plugin.platforms.includes('local') || !plugin.platforms.includes('cloud')) throw new Error('bad platforms');
 const hooks = JSON.parse(fs.readFileSync(hooksFile, 'utf8'));
 if (hooks.hooks) throw new Error('hooks.json must not use a wrapper');

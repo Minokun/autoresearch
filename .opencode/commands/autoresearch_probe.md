@@ -18,9 +18,8 @@ Extract from $ARGUMENTS:
 - `--mode` or `Mode:` — interactive (default, uses question) or autonomous (self-answers from codebase)
 - `--adversarial` — rotate hostile personas to front
 - `Iterations:` or `--iterations` — default 15 rounds. "unlimited" for unbounded.
-- `--evals`, `--evals-interval N`, `--chain`, `--<subcommand>`
-- `--no-swarm` / `--serial` — opt out of Swarm Mode and run the sequential persona round loop below
-- `--swarm` — explicit backward-compatible alias for Mode B Swarm in `--mode autonomous` (`references/swarm-protocol.md`; already **ON by default** on Swarm-capable hosts when `--mode autonomous`)
+- `--evals`, `--evals-interval N`, `--chain`, `--<subcommand>` — see `SKILL.md`
+- `--no-swarm` / `--serial` | `--swarm` — opt out / explicit alias for Mode B in `--mode autonomous` (`references/swarm-protocol.md`)
 
 ## Setup (if Topic missing)
 
@@ -55,9 +54,9 @@ Apply `--personas N` (default 6, range 3-8) by taking the first `N` personas fro
 
 ## Round Loop
 
-> **Swarm Mode (Mode B Default-ON in `--mode autonomous`; Auto-Serial in `--mode interactive`):**
-> - In **`--mode interactive`**, the **Auto-Scale Guard** always applies: print `[swarm] auto-serial: interactive human Q&A` and run the sequential Round Loop below so the user is never spammed by concurrent `question` prompts.
-> - In **`--mode autonomous`** on Swarm-capable hosts (Antigravity `swarm`, Claude Code Agent Teams, DSH `dsh-agent-team`), unless `--no-swarm`/`--serial` or `--dry-run` is passed (`--swarm` accepted as explicit alias; `--dry-run` prints planned topology without spawning), follow **Mode B** in `references/swarm-protocol.md` (`swarm-ctl.mjs init --mode debate`): spawn the 6–8 active Persona workers in parallel read-only (`workspace:"inherit"`) to ground constraints in the codebase, have `Contradiction Finder` + `Skeptic` cross-check conflicts in `#debate`, and let Coordinator synthesize `constraints.md` / `conflicts.md`. If `--no-swarm`/`--serial` is passed or the host lacks native swarm/team tools, fall back silently to the sequential Round Loop below.
+> **Swarm Mode (Mode B in `--mode autonomous`; Auto-Serial in `--mode interactive`; `references/swarm-protocol.md`):**
+> - In `--mode interactive`, Auto-Scale always triggers: print `[swarm] auto-serial: interactive human Q&A` and run serially below (no concurrent `question` spam).
+> - In `--mode autonomous` (unless `--no-swarm`/`--serial`/`--dry-run` or unavailable), run `swarm-ctl.mjs init --mode debate`: spawn 6–8 active Personas read-only (`workspace:"inherit"`) for codebase grounding, cross-check conflicts via `Contradiction Finder` + `Skeptic` in `#debate`, and synthesize `constraints.md` / `conflicts.md`.
 
 ### Phase 2: Persona Activation
 - Select 2-3 personas for this round (rotate through all 8)
@@ -88,11 +87,9 @@ Apply `--personas N` (default 6, range 3-8) by taking the first `N` personas fro
 ### Phase 8: Log
 Append to output: round number, personas active, questions asked, constraints extracted, net-new count
 
-### Eval Checkpoint
-If --evals: check if current_round % interval == 0 → run checkpoint.
-
-### Bounded Check
-If bounded: current_round >= max_iterations → exit loop.
+### Eval Checkpoint & Bounded Check
+- If `--evals` and `current_round % interval == 0` → run `SKILL.md` Eval Checkpoint (`Constraints: {total} (+{new}) | Saturation: {window_count}/3`).
+- If bounded and `current_round >= max_iterations` → exit loop.
 
 ## Phase 9: Synthesize & Output
 
@@ -108,15 +105,7 @@ Print: total rounds, constraints found, saturation status, unresolved conflicts.
 
 ## Summary
 
-Print: total rounds, total constraints, net-new trend, saturation status, top 5 most impactful constraints.
-
-## Eval Checkpoint (--evals flag)
-
-If --evals present:
-- Compute interval: floor(max_iterations / 3), min 1. Fixed 10 if unbounded.
-- Print: `--- Eval Checkpoint (rounds {X}-{Y}) ---\nConstraints: {total} (+{new}) | Saturation: {window_count}/3\n{recommendation}\n---`
-- If saturated 3+ checkpoints → recommend early stop.
-- At loop end → full evals summary to evals-summary.md.
+Print: total rounds, total constraints, net-new trend, saturation status, top 5 most impactful constraints. If `--evals`, write `evals-summary.md`.
 
 ## Chain Handoff
 

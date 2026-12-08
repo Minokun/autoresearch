@@ -5,34 +5,11 @@ Autoresearch Agents" ([arXiv:2610.07447](https://arxiv.org/abs/2610.07447)), for
 al., "Stateless Language Agents: Scaling Long-Horizon Automated Research"
 ([arXiv:2610.07625](https://arxiv.org/abs/2610.07625)), for the guided branches.
 
-## Contents
-- Why
-- Random and guided branches
-- When to run a round
-- One round
-- Advisor
-- Orchestrator
-- Cost
-- Opt out
-
 ## Why
 
-A single loop keeps improving inside one family of ideas (an idea basin) and plateaus there. Its own chat
-context holds it there: every new idea is reasoned from the old ones. Compaction does not fix this.
-
-Two moves get it out, and they work best together:
-
-- **Flush**: start a new agent from the files only, with no chat history. It has to work out the intent again
-  from the artifacts, which is what lets it land in a different basin.
-- **Fork**: run several of those fresh agents from the same state and keep the best one.
-
-Paper results, 13 tasks, matched budget (normalized score):
-
-| Single run | Best-of-4 | Flush only | Fork only | Fork-and-flush |
-|---|---|---|---|---|
-| 0.47 | 0.54 | 0.55 | 0.57 | 0.78 |
-
-The flush-only and fork-only numbers come from the ablation, which ran on 11 of the 13 tasks.
+A single loop plateaus inside one idea basin because its chat history biases every new idea; compaction does not reset this. Two moves break out (Cai et al. [arXiv:2610.07447](https://arxiv.org/abs/2610.07447); Zhang et al. [arXiv:2610.07625](https://arxiv.org/abs/2610.07625)):
+- **Flush:** start a fresh agent from repo artifacts only (no chat history).
+- **Fork:** run K fresh branches from the same incumbent and keep the best.
 
 ## Random and guided branches
 
@@ -78,9 +55,7 @@ The orchestrator has no fixed iteration budget, so it uses its plateau signal in
    it needs a single shared resource such as one local stack or one test database. In that shared-resource case run the
    branches one after another.
    - Each branch is a fresh-context sub-agent in its own isolated checkout/worktree, starting at the incumbent:
-     - **Claude Code**: the `Agent` tool with `isolation: "worktree"`, one call per branch, all in one message when they can run in parallel.
-     - **Antigravity**: prefer `run_workflow(ScriptPath="<skill_dir>/workflows/fork-and-flush.py", Args=...)` (uses `parallel()` with `workspace="share"` or `"branch"`, automatically falling back to `pipeline()` when `shared_resource=true`), or `invoke_subagent` with `Workspace: "share"` / `"branch"`.
-     - **Other platforms**: whatever starts a sub-agent with an empty conversation on its own checkout.
+     - Use the `Agent` tool with `isolation: "worktree"`, one call per branch, all in one message when they can run in parallel.
    - Branch budget & split: use `node scripts/fork-select.mjs plan-branches --iterations <N> [--forks K] [--guided R] [--shared-resource]` to compute deterministic K, branch budget (`max(2, round(0.06 × N))`, capped to `K = 2, budget = 2` and `<= max(4, floor(0.35 × N))` for `N < 16`), and `random`/`guided` assignments.
 3. **Ask the Advisor** (skip when there are no guided branches). One stateless call returns one experiment per
    guided branch. See Advisor below.
@@ -106,10 +81,8 @@ The orchestrator has no fixed iteration budget, so it uses its plateau signal in
      branches and remove their worktrees.
    - If no branch beat the incumbent, the loop branch stays at the incumbent, and the winner's context still
      becomes the leader.
-7. **Hand over leadership.** The winning branch's agent continues as the leader until the next round. In Claude
-   Code, resume it with `SendMessage` so its context carries on; in Antigravity, resume it with `send_message`. If the platform can't resume it, the main agent
-   continues, but only after re-reading the TSV and `git log`, and it treats its own earlier hypotheses as
-   stale.
+7. **Hand over leadership.** The winning branch's agent continues as the leader until the next round.
+   Resume it with `SendMessage` so its context carries on; if not resumable, re-read the TSV and `git log` and treat prior hypotheses as stale.
 8. **Log.**
    - One TSV row per branch with status `fork-{k}`, carrying that branch's best metric. Start the description
      with `random:` or `guided: <experiment>`.
@@ -142,14 +115,6 @@ improve. Once 2 rounds pass with no progress, stop and report `PLATEAU`. `orches
 the same rule: it answers `FORK` while rounds remain and `PLATEAU` after. Under `--no-fork`, skip the rounds
 and treat `FORK` as `PLATEAU`.
 
-## Cost
-
-A round costs about K × 6% of the budget. The Advisor adds one short call per round; in the stateless-agents
-paper the Advisor used under 0.6% of all tokens. The paper spends roughly 72% of the budget on branches (an opening
-round plus two scheduled rounds) and still beats a single run at the same total cost. When Verify is expensive,
-use K = 2 rather than skipping rounds: flushing alone recovers about half of the gain.
-
 ## Opt out
 
-Use `--no-fork` when the loop is a mechanical sweep with no ideas to get stuck on, for example a parameter grid
-or a list of known fixes worked through in order.
+Use `--no-fork` for mechanical sweeps with no idea basin (e.g., parameter grids or fixed fix lists); when Verify is expensive, prefer `K = 2` over skipping rounds.

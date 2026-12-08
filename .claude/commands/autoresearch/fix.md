@@ -16,10 +16,8 @@ Extract from $ARGUMENTS:
 - `Iterations:` or `--iterations` — default 20. "unlimited" for unbounded.
 - `--from-debug` — read handoff.json from previous debug run
 - `--category` — filter: test, type, lint, build
-- `--evals`, `--evals-interval N`, `--chain`
-- `--no-swarm` / `--serial` — opt out of Swarm Mode and run the sequential single-agent error loop below
-- `--swarm` — explicit backward-compatible alias for Mode C Disjoint Error-Shard Swarm (`references/swarm-protocol.md`; already **ON by default** on Swarm-capable hosts)
-- `Swarm-Workers: N` — override parallel `fixer-*` worker count when Swarm Mode is active
+- `--evals`, `--evals-interval N`, `--chain` — see `SKILL.md` Universal Flags / Eval Checkpoint
+- `--no-swarm` / `--serial` | `--swarm` | `Swarm-Workers: N` — opt out / explicit alias / override `fixer-*` count (`references/swarm-protocol.md`)
 
 ## Setup (if required context missing)
 
@@ -46,7 +44,8 @@ Verify: git repo exists, clean working tree, no lock files, no detached HEAD. Fa
 
 ## Iteration Loop (until zero errors or max_iterations)
 
-> **Swarm Mode (Mode C Default-ON; opt-out `--no-swarm` / `--serial`):** By default on Swarm-capable hosts (Antigravity `swarm`, Claude Code Agent Teams, DSH `dsh-agent-team`), unless `--no-swarm`/`--serial` or `--dry-run` is passed (`--swarm` accepted as explicit alias; `--dry-run` prints planned topology without spawning), run `Target` once to collect the baseline error list and check the **Auto-Scale Guard**: if there are `< 3` errors total OR all errors reside in a single file / single shared root symbol, print `[swarm] auto-serial: <reason>` and run the sequential Iteration Loop below. Otherwise follow **Mode C (Disjoint Error-Shard Swarm)** in `references/swarm-protocol.md`: initialize `node <skill_dir>/scripts/swarm-ctl.mjs init --run-dir <run_dir> --mode pipeline --incumbent-sha <head_sha> --budget <N> --critique-cap 1`, partition errors by disjoint file/module `write_scopes`, spawn parallel `fixer-*` workers in isolated worktrees (`workspace:"share"` / `isolation:"worktree"` / `git worktree`) claiming shards via `propose --channel pipeline --write-scopes ...` (`scope_conflict` mutex enforced), run targeted checks per shard and `swarm-ctl.mjs submit`, and funnel candidate SHAs through Coordinator's serial `next-eval` -> `git merge --squash <sha>` -> full `Target` + `Guard` (Verify-before-Commit, confirming strict error-count reduction and handling `STALE_BASE` rebases if needed). If `--no-swarm`/`--serial` is passed or the host lacks native swarm/team tools, fall back silently to the sequential Iteration Loop below.
+> **Swarm Mode (Mode C Default-ON; `references/swarm-protocol.md`):** Unless `--no-swarm`/`--serial`/`--dry-run` or unavailable, run `Target` once and check Auto-Scale: if `< 3` errors total OR single file / single shared root symbol, print `[swarm] auto-serial: <reason>` and run serially below.
+> Otherwise run `swarm-ctl.mjs init --mode pipeline --critique-cap 1`: partition errors into disjoint `write_scopes` claimed via `propose --slim --channel pipeline` (`scope_conflict` write-lock enforced) across isolated `fixer-*` worktrees (`workspace:"share"` / `isolation:"worktree"` / `git worktree`), and funnel `submit --slim` SHAs through Coordinator serial `next-eval` -> `git merge --squash <sha>` -> `Target` + `Guard` (Verify-before-Commit).
 
 ### Phase 1: Review
 - Read results TSV + recent `git log --oneline -20`
@@ -82,24 +81,13 @@ Verify: git repo exists, clean working tree, no lock files, no detached HEAD. Fa
 ### Phase 7: Log
 Append row: iteration, timestamp, error_type, error_fixed, commit/-, metric (error count), delta, guard, status, description
 
-### Eval Checkpoint
-If --evals: check if current_iteration % interval == 0 → run checkpoint analysis.
-
-### Bounded Check
-If bounded: current_iteration >= max_iterations → exit loop, print summary.
+### Eval Checkpoint & Bounded Check
+- If `--evals` and `current_iteration % interval == 0` → run `SKILL.md` Eval Checkpoint (metrics: `Errors: {start} -> {end}`).
+- If bounded and `current_iteration >= max_iterations` → exit loop, print summary.
 
 ## Summary
 
-Print: total errors fixed, remaining errors, error types distribution, fix success rate.
-
-## Eval Checkpoint (--evals flag)
-
-If --evals present:
-- Compute interval: floor(max_iterations / 3), min 1. Fixed 10 if unbounded. Override: --evals-interval N.
-- Every {interval} iterations, pause and analyze current results TSV.
-- Print: `--- Eval Checkpoint (iterations {X}-{Y}) ---\nErrors: {start} → {end} ({delta}) | Kept: {n}/{total} | Trend: {up/flat/down}\n{one-line recommendation}\n---`
-- If plateau 3+ checkpoints → recommend early stop.
-- At loop end → full evals summary to evals-summary.md in output directory.
+Print: total errors fixed, remaining errors, error types distribution, fix success rate. If `--evals`, write `evals-summary.md`.
 
 ## Chain Handoff
 

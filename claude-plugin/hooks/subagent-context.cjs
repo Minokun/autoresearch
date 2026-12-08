@@ -77,10 +77,7 @@ try {
 
   const lines = [
     '## Autoresearch context (for subagent)',
-    `- Project: ${stdin.cwd ? cwd : (state.projectRoot || cwd)}`,
     `- Branch: ${state.gitBranch || (openManifest && openManifest.branch) || 'unknown'}`,
-    `- Plans: ${state.plansPath || path.join(cwd, 'plans')}`,
-    `- Reports: ${state.reportsPath || path.join(cwd, 'plans', 'reports')}`,
     `- Active TSV: ${relTsv}`,
     `- Iteration: ${state.iterationCount || 0}`,
     `- Latest: ${latestSummary}`

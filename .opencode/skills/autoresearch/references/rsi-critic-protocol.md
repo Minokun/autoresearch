@@ -30,33 +30,7 @@ Before entering any autonomous improvement loop, score the target module against
 Evaluators SHOULD emit a single-line JSON object on the final line of stdout (while `rsi-gate.mjs` also accepts plain scalar numbers as a fallback):
 
 ```json
-{
-  "metric": 0.8420,
-  "guard_passed": true,
-  "guard_metrics": {
-    "latency_ms_p95": 182.4,
-    "avg_boxes_per_img": 13.4,
-    "floor_margin": 0.145
-  },
-  "diagnostics": {
-    "top_error_buckets": [
-      {
-        "bucket": "oversize_container",
-        "count": 41,
-        "share": 0.55,
-        "samples": ["dev_q012: missed 2nd-hop doc", "dev_q089: over-merged L10-L95"]
-      },
-      {"bucket": "partial_crop_shift", "count": 12, "share": 0.16}
-    ],
-    "case_outcomes": {
-      "case_low_light_01": "pass",
-      "case_occluded_04": "fail"
-    },
-    "sample_count": 250,
-    "active_branch_coverage": 0.94,
-    "notes": "False negatives concentrate in low-light clipped corners, not confidence threshold."
-  }
-}
+{"metric":0.842,"guard_passed":true,"guard_metrics":{"latency_ms_p95":182.4,"avg_boxes_per_img":13.4,"floor_margin":0.145},"diagnostics":{"top_error_buckets":[{"bucket":"oversize_container","count":41,"share":0.55,"samples":["dev_q012: missed 2nd-hop doc"]}],"case_outcomes":{"case_low_light_01":"pass","case_occluded_04":"fail"},"sample_count":250,"active_branch_coverage":0.94,"notes":"False negatives in low-light clipped corners."}}
 ```
 
 ### Diagnostics Isolation & Holdout Validity Rules
