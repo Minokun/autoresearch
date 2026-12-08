@@ -5,7 +5,7 @@ argument-hint: "[Goal: <text>] [Scope: <glob>] [Metric: <text>] [Verify: <cmd>] 
 disable-model-invocation: true
 ---
 
-EXECUTE IMMEDIATELY — do not deliberate before reading this protocol and `references/rsi-critic-protocol.md`.
+EXECUTE IMMEDIATELY — do not deliberate before reading this protocol, `references/rsi-critic-protocol.md`, and (unless `--no-swarm`/`--serial` is passed) `references/swarm-protocol.md`.
 
 All `scripts/...`, `references/...`, and `workflows/...` paths below resolve relative to the `autoresearch` skill directory (`<skill_dir>`), never the caller's working directory.
 
@@ -44,9 +44,10 @@ Extract from `$ARGUMENTS` (any missing required items are derived in Phases 0–
    - `references/algorithm-experiment-protocol.md` if the goal targets ML, clustering, ranking, retrieval, prompts, or heuristics;
    - `references/behavior-preserving-optimization.md` if the goal targets latency, throughput, memory, or runtime.
 2. Inspect the target codebase and existing tests/evals to evaluate **Gate 0 (Upstream Input Sanity)** + **Gates 1–4**:
+   - **Safe Auto-Discovery**: run `bash <skill_dir>/scripts/orchestrate.sh screen-cmd "<cmd>"` BEFORE probing/executing any auto-discovered repository test or benchmark command; check `baseline < 100%` headroom ONLY for pass-rate metrics (never reject 100%-passing test suites on latency, throughput, memory, or other behavior-preserving goals).
    - Gate 0 (Upstream Sanity): spot-check 10–20 real failure samples before looping to confirm the bottleneck actually lies inside `Scope` rather than broken upstream inputs/crops/labels or an ill-posed task definition.
    - Gate 1: Mechanical Verifiability
-   - Gate 2: Split & Leakage Firewall (`search_dev` vs `confirm_dev` vs `sealed_holdout`; verify `sealed_holdout` sample size and `active_branch_coverage` ensure the new algorithm branch actually triggers on holdout rather than silently falling back to baseline)
+   - Gate 2: Split & Leakage Firewall (`search_dev` vs `confirm_dev` vs `sealed_holdout`; verify `sealed_holdout` sample size and `active_branch_coverage` in Phase 3/4 so the new algorithm branch actually triggers on holdout rather than silently falling back to baseline)
    - Gate 3: Multi-Metric Guardrails (`Guard` / `Guard-Metric` / trivial floor)
    - Gate 4: Cheap & Reversible Rollback (git-revertable, no irreversible side effects)
 3. Assign **Autonomy Tier**: `L1_AUTO`, `L2_GATED`, or `L3_BLOCKED`.
@@ -54,7 +55,7 @@ Extract from `$ARGUMENTS` (any missing required items are derived in Phases 0–
 
 ## Phase 1: Verifier Scaffolding, Safety Screen & Immutable Lock
 
-1. Derive or scaffold clean, read-only verifier scripts (preferring the Diagnostics JSON contract in `references/rsi-critic-protocol.md`: `{metric, guard_passed, guard_metrics, diagnostics}`) if the user only provided a natural-language goal. Never place evaluators inside `Scope`.
+1. Derive or scaffold clean, read-only verifier scripts (preferring the Diagnostics JSON contract in `references/rsi-critic-protocol.md`: `{metric, guard_passed, guard_metrics, diagnostics}`) if the user only provided a natural-language goal. When wrapping regex, JSONPath, or numeric assertions, prefer `<skill_dir>/scripts/assert-eval.mjs` (`stdin`-only via pipe, `--config <rules.json>`, emits exit-0 Diagnostics JSON unless `--strict-exit` is passed for `Guard`). Never place evaluators inside `Scope`.
 2. **Safety Screen**: run `bash <skill_dir>/scripts/orchestrate.sh screen-cmd "<cmd>"` on every derived `Verify`, `Confirm`, and `Guard` command. Refuse on `refuse`.
 3. **Single Upfront Confirmation (`ask_question`)**: check whether `autoresearch/sim/<module>.json` (or an overlapping-`Scope` persistent SIM) exists (or explicit `Carry-SIM:`), then present the proposed RSI config in one concise batch for confirmation:
    - Autonomy Tier (`L1_AUTO` / `L2_GATED`)
@@ -64,6 +65,7 @@ Extract from `$ARGUMENTS` (any missing required items are derived in Phases 0–
    - SHA256-locked `Protect:` files, `Holdout:` patterns, & optional one-shot `Holdout-Cmd:`
    - SIM / CRSI lineage (`Carry-SIM:` status + `Dataset:` + `Policy:` provenance)
    - `Iterations:` budget (default 20)
+   - `Execution Topology`: `Mode A-RSI Swarm` (default, with `Swarm-Workers: N`), `Multi-Track Mode C Sharded` (for 2+ disjoint tracks), or `Auto-Serial` (`[swarm] auto-serial: <reason>`)
 4. Create an isolated experiment branch (never run RSI directly on `main`/`master`):
    `git checkout -b rsi/<module>-{YYMMDD}-{HHMM}`
 5. Initialize the immutable control plane (`run_dir = autoresearch/rsi-{YYMMDD}-{HHMM}`):
@@ -78,9 +80,10 @@ Extract from `$ARGUMENTS` (any missing required items are derived in Phases 0–
      [--protect "<paths>"] [--holdout "<patterns>"] [--holdout-cmd "<cmd>"] [--allow-dirty] \
      [--no-fork | --fork-after "<N>"] [--early-stop-after "<N>"] [--post-fork-stop-after "<N>"] \
      [--dataset "<dataset>"] [--policy "<policy>"] [--carry-sim "<auto|none|path>"] \
+     [--execution-mode "<swarm|auto-serial|user-serial|host-fallback|multi-track-sharded>"] [--serial-reason "<reason>"] \
      --timeout "<sec>" --iterations "<N>"
    ```
-   (If verifier scripts were newly scaffolded, commit or `--protect` them before `init` so `protected_hashes` pins their exact SHA256. Note: `hooks/eval-guard.cjs` enforces at runtime that `read_file` on holdout paths is `deny`, `write_file`/`edit_file` on `rsi-manifest.json`/`rsi-results.tsv`/`sim-memory.json`/verifiers/`autoresearch/sim/` is `deny`, and writes outside `Scope` trigger `ask`.)
+   (If verifier scripts were newly scaffolded, commit or `--protect` them before `init` so dual-domain locking pins their exact SHA256: `protected_hashes` pins repo-relative evaluator/fixture paths, while `external_tool_hashes` pins out-of-repo scripts/configs referenced by commands or `--protect`; `rsi-gate.mjs` verifies both domains on `evaluate`, `critic-packet`, and `finalize`. Note: `hooks/eval-guard.cjs` enforces at runtime that `read_file` on holdout paths is `deny`, `write_file`/`edit_file` on `rsi-manifest.json`/`rsi-results.tsv`/`sim-memory.json`/`swarm-state.json`/`swarm-board.jsonl`/verifiers/`autoresearch/sim/` is `deny`, and writes outside `Scope` trigger `ask`.)
 6. Run Iteration 0 Baseline:
    ```bash
    node <skill_dir>/scripts/rsi-gate.mjs evaluate --manifest <run_dir>/rsi-manifest.json --baseline
@@ -91,6 +94,35 @@ Extract from `$ARGUMENTS` (any missing required items are derived in Phases 0–
 
 Before Iteration 1, recall prior lessons (`references/knowledge-loop.md`):
 `node <skill_dir>/scripts/learnings.mjs query autoresearch/LEARNINGS.md --query "<goal>" --limit 5`
+
+### Phase 2.0: Execution Mode Decision Gate (MANDATORY before Iteration 1)
+
+**Never silently inject `--no-swarm` or `--serial`.** Evaluate in strict order (first match wins):
+
+1. **Multi-Track / Multi-Milestone Goal (2+ independent tracks with disjoint scopes):**
+   - Fan out independent tracks concurrently via **Mode C** (`swarm-ctl.mjs init --mode pipeline`, scheduling dependent waves in DAG order after shared setup).
+   - Apply rules 2–5 independently inside each track (`--execution-mode multi-track-sharded` on per-track `rsi-gate.mjs init`).
+2. **User Opt-Out (`--no-swarm` or `--serial` passed):**
+   - Record `--execution-mode user-serial` in `rsi-gate.mjs init` and run **Phase 2B (Sequential RSI Loop)**.
+3. **Host Lacks Native Swarm/Team Primitives:**
+   - Record `--execution-mode host-fallback` and fall back gracefully to **Phase 2B**.
+4. **Auto-Scale Guard (Automatic Serial Downgrade):**
+   - Triggers ONLY when `Iterations <= 5`, OR (**single-file `Scope`** with no multi-file glob AND `Iterations <= 8` AND single `Verify < 60s`), OR trivial single-parameter sweep.
+   - Print `[swarm] auto-serial: <reason>`, record `--execution-mode auto-serial --serial-reason "<reason>"` in `rsi-gate.mjs init`, and run **Phase 2B** (tip: if 3+ consecutive `discard` iterations occur in a small serial track, run a single lightweight zero-history `wildcard` / `fork-and-flush` branch to escape local parameter tuning).
+5. **Default (Swarm-Capable Host — Mode A-RSI Swarm ON by Default):**
+   - Record `--execution-mode swarm` in `rsi-gate.mjs init` and execute **Phase 2A** immediately (`--swarm` accepted as explicit alias; if `--dry-run`, print planned topology without spawning).
+   - Reading this skill explicitly authorizes invoking Antigravity's native `swarm` tool (or Claude Code Agent Teams / DSH `dsh-agent-team`).
+
+### Phase 2A: Mode A-RSI Swarm (Default on Swarm-Capable Hosts)
+
+Follow **Mode A-RSI** in `references/swarm-protocol.md` (Phases 0, 1, 3, and 4 remain identical):
+- After `rsi-gate.mjs init` and baseline evaluation, initialize `node <skill_dir>/scripts/swarm-ctl.mjs init --run-dir <run_dir> --mode experiment ...` and prepare per-worker worktrees via `node <skill_dir>/scripts/rsi-gate.mjs worktree-prep --manifest <run_dir>/rsi-manifest.json --name <worker_slug>`.
+- Spawn `diagnostician`, `explorer-1..M` (`Swarm-Workers: N`), a `#debate`-excluded `wildcard` (`board --exclude-channel debate`), `live-critic` (`critique_cap = 1`), and optional `evaluator` (when `--shared-resource` is set). On Antigravity, use the native `swarm` tool (`workspace:"share"`, `swarm_monitor`, `swarm.model` failover).
+- Before submitting candidate work, compute deterministic scope hash via `node <skill_dir>/scripts/swarm-ctl.mjs hash-files --root <worktree_root> --globs "<scope>"` and pass `--scope-hash <sha256>` to `swarm-ctl.mjs submit` to deduplicate identical `(base_sha, scope_hash)` submissions before consuming evaluation budget.
+- Only `coordinator` calls `swarm-ctl.mjs next-eval`, `node <skill_dir>/scripts/rsi-gate.mjs evaluate --manifest <run_dir>/rsi-manifest.json --iteration <iter> --from-sha <candidate_sha> ...`, and `swarm-ctl.mjs resolve`; handle `STALE_BASE` runner-ups via `git cherry-pick` stacking and run periodic Wildcard Flush.
+- On completion, run `swarm-ctl.mjs close` and `node <skill_dir>/scripts/rsi-gate.mjs worktree-clean --manifest <run_dir>/rsi-manifest.json --all`, then proceed directly to mandatory Phase 3 (`workflows/rsi-critic.py` in isolated `#blind` context) and Phase 4 (`rsi-gate.mjs finalize` + `promotion-brief.md`).
+
+### Phase 2B: Sequential RSI Loop (Fallback / Auto-Serial / `--no-swarm`)
 
 For `iteration = 1 .. max_iterations`:
 1. **Fresh-Context Review**: inspect:
@@ -125,14 +157,6 @@ For `iteration = 1 .. max_iterations`:
    - When `recommended_action === "trigger_fork"` (default after 5 consecutive non-`keep` iterations, or at 33%/66% checkpoints), run `node <skill_dir>/scripts/rsi-gate.mjs fork-prep --manifest <run_dir>/rsi-manifest.json --record-round` (or pass `--shared-resource`) to generate ready-to-run `fork_args` (including `sim_memory_path`, `origin_repo`, and `symlink_paths`), then execute `workflows/fork-and-flush.py` (`references/fork-and-flush.md`). To promote a winning branch safely without triggering `history-tampered`, bring its changes in via `git merge --squash <winner_sha>` and run `node <skill_dir>/scripts/rsi-gate.mjs evaluate --manifest <run_dir>/rsi-manifest.json --iteration <next_iter> --problem-id <P_k|new> --action <add|revise|replace|remove> [--predict-buckets "<b1,b2>"] --description "fork winner: ..."` so Confirm + Guard + SHA256 integrity + SIM recording are enforced identically.
    - When `recommended_action === "early_stop"` (plateau persists after fork rounds or `--early-stop-after`), stop the search loop cleanly and proceed to Phase 3 (Critic Audit).
 
-## Swarm Mode (Mode A-RSI Default-ON; opt-out `--no-swarm` / `--serial`)
-
-By default on Swarm-capable hosts (Antigravity `swarm`, Claude Code Agent Teams, DSH `dsh-agent-team`), unless `--no-swarm` or `--serial` is passed (`--swarm` accepted as an explicit alias; `--dry-run` prints planned topology without spawning), check the **Auto-Scale Guard** first: if `Iterations <= 5` or the goal is a trivial single-parameter sweep, print `[swarm] auto-serial: <reason>` and run the sequential Phase 2 loop above. Otherwise replace sequential Phase 2 with **Mode A-RSI** of `references/swarm-protocol.md` (while keeping Phases 0, 1, 3, and 4 identical); if `--no-swarm`/`--serial` is set or the host lacks native swarm/team primitives, fall back silently and gracefully to the sequential Phase 2 loop above:
-- After `rsi-gate.mjs init` and baseline evaluation, initialize `node <skill_dir>/scripts/swarm-ctl.mjs init --run-dir <run_dir> --mode experiment ...` and prepare per-worker worktrees via `node <skill_dir>/scripts/rsi-gate.mjs worktree-prep --manifest <run_dir>/rsi-manifest.json --name <worker_slug>`.
-- Spawn `diagnostician`, `explorer-1..M` (`Swarm-Workers: N`), a `#debate`-excluded `wildcard` (`board --exclude-channel debate`), `live-critic` (`critique_cap = 1`), and optional `evaluator` (when `--shared-resource` is set). On Antigravity, use the native `swarm` tool (`workspace:"share"`, `swarm_monitor`, `swarm.model` failover).
-- Only `coordinator` calls `swarm-ctl.mjs next-eval`, `node <skill_dir>/scripts/rsi-gate.mjs evaluate --manifest <run_dir>/rsi-manifest.json --iteration <iter> --from-sha <candidate_sha> ...`, and `swarm-ctl.mjs resolve`; handle `STALE_BASE` runner-ups via `git cherry-pick` stacking and run periodic Wildcard Flush.
-- On completion, run `swarm-ctl.mjs close` and `node <skill_dir>/scripts/rsi-gate.mjs worktree-clean --manifest <run_dir>/rsi-manifest.json --all`, then proceed directly to mandatory Phase 3 (`workflows/rsi-critic.py` in isolated `#blind` context) and Phase 4 (`rsi-gate.mjs finalize` + `promotion-brief.md`).
-
 ## Phase 3: Independent Adversarial Critic Audit
 
 When the loop finishes, if `incumbent.sha != baseline.sha`:
@@ -140,11 +164,11 @@ When the loop finishes, if `incumbent.sha != baseline.sha`:
   `run_workflow(ScriptPath="<skill_dir>/workflows/rsi-critic.py", Args={"manifest_path": "<run_dir>/rsi-manifest.json"})`
 - If `run_workflow` is unavailable in the host (or for single-critic audits), generate the deterministic audit packet via:
   `node <skill_dir>/scripts/rsi-gate.mjs critic-packet --manifest <run_dir>/rsi-manifest.json`
-  and pass that packet to a fresh `research` subagent (`invoke_subagent`) with the 7-Point Anti-Goodhart & SIM Integrity Checklist (`causal_and_sim_consistency` included) from `references/rsi-critic-protocol.md`, writing `<run_dir>/critic-report.json`.
+  and pass that packet to a fresh `research` subagent (`invoke_subagent`) with the 7-Point Anti-Goodhart & SIM Integrity Checklist (`causal_and_sim_consistency`, `active_branch_coverage`, and `anti_gaming_warnings` included) from `references/rsi-critic-protocol.md`, writing `<run_dir>/critic-report.json`.
 
 ## Phase 4: Paired Sealed Holdout, Promotion Brief & CRSI Compounding
 
-1. **Finalize & Paired Baseline-vs-Incumbent Sealed Holdout**: close the RSI run via the control plane BEFORE publishing SIM (if `critic-report.json` has `verdict: "REJECT_CHEAT"`, `finalize` automatically blocks running `holdout_cmd` so the sealed split is not burned; otherwise it executes `holdout_cmd` on both incumbent and baseline-restored scope files without leaking raw holdout items, removes `.ar-active`, sets `status: "closed"`, regenerates `promotion-brief.md` with the holdout Baseline-vs-Incumbent table, and syncs the run ledger back to the origin repo if in a linked worktree):
+1. **Finalize & Paired Baseline-vs-Incumbent Sealed Holdout**: close the RSI run via the control plane BEFORE publishing SIM (if `critic-report.json` has `verdict: "REJECT_CHEAT"`, `finalize` automatically blocks running `holdout_cmd` so the sealed split is not burned; otherwise it executes `holdout_cmd` on both incumbent and baseline-restored scope files without leaking raw holdout items, verifies `active_branch_coverage` when reported, removes `.ar-active`, sets `status: "closed"`, regenerates `promotion-brief.md` with the holdout Baseline-vs-Incumbent table, and syncs the run ledger back to the origin repo if in a linked worktree):
    ```bash
    node <skill_dir>/scripts/rsi-gate.mjs finalize --manifest <run_dir>/rsi-manifest.json [--holdout-cmd "<cmd>"] [--skip-baseline-holdout] [--publish-sim]
    ```

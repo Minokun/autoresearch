@@ -61,6 +61,32 @@ const TERMINAL_CANDIDATE_STATES = new Set([
 
 const BOOLEAN_FLAGS = new Set(['shared-resource', 'force', 'help']);
 
+const HASH_SKIP_DIRS = new Set([
+  '.git',
+  'node_modules',
+  '.autoresearch-worktrees',
+  'autoresearch',
+  '.venv',
+  'venv',
+  '__pycache__',
+]);
+
+const DEDUP_CANDIDATE_STATES = new Set([
+  'QUEUED_FOR_GATE',
+  'GATE_VERIFY',
+  'PROMOTED',
+  'DISCARDED_NOISE',
+  'REJECTED_CHEAT',
+  'DISCARDED',
+]);
+
+const DEDUP_OUTCOMES = new Set([
+  'promoted',
+  'discarded_noise',
+  'rejected_cheat',
+  'discarded',
+]);
+
 class CliError extends Error {
   constructor(message, { exitCode = 2, reason = 'invalid_args', extra = {} } = {}) {
     super(message);
@@ -96,7 +122,7 @@ function emit(obj, exitCode = 0) {
 function parseArgs(argv) {
   if (argv.length === 0 || argv[0] === '--help' || argv[0] === '-h') {
     throw new CliError(
-      'Usage: swarm-ctl.mjs <init|propose|critique|revise|submit|next-eval|resolve|board|status|close> [flags]',
+      'Usage: swarm-ctl.mjs <init|propose|critique|revise|submit|next-eval|resolve|board|status|close|hash-files> [flags]',
       { exitCode: 2, reason: 'usage' }
     );
   }
@@ -649,6 +675,10 @@ async function cmdSubmit(flags) {
   const fastMetric = parseFiniteNumber(flags['fast-metric'], 'fast-metric');
   const predictBuckets = parseCsvList(optionalString(flags, 'predict-buckets', ''));
   const description = optionalString(flags, 'description', '');
+  const rawScopeHash = optionalString(flags, 'scope-hash', undefined);
+  const scopeHash =
+    rawScopeHash !== undefined && rawScopeHash.trim() !== '' ? rawScopeHash.trim() : undefined;
+  const force = Boolean(flags.force);
 
   await withLock(runDir, () => {
     const state = readState(statePath);
@@ -680,6 +710,24 @@ async function cmdSubmit(flags) {
       });
     }
 
+    if (scopeHash && !force) {
+      const dup = state.candidates.find((c) => {
+        if (c.base_sha !== baseSha || c.scope_hash !== scopeHash) return false;
+        if (c.state === 'STALE_BASE' || c.outcome === 'stale_base') return false;
+        return DEDUP_CANDIDATE_STATES.has(c.state) || DEDUP_OUTCOMES.has(c.outcome);
+      });
+      if (dup) {
+        reject3({
+          ok: false,
+          reason: 'duplicate_scope_hash',
+          duplicate_of: dup.id,
+          scope_hash: scopeHash,
+          evaluations_used: state.evaluations_used,
+          budget: state.budget,
+        });
+      }
+    }
+
     const nowIso = new Date().toISOString();
     const id = formatId('C', state.candidates.length + 1);
     state.evaluations_used += 1;
@@ -692,6 +740,7 @@ async function cmdSubmit(flags) {
       worker,
       sha,
       base_sha: baseSha,
+      ...(scopeHash ? { scope_hash: scopeHash } : {}),
       fast_metric: fastMetric,
       predict_buckets: predictBuckets,
       description,
@@ -710,6 +759,7 @@ async function cmdSubmit(flags) {
       worker,
       sha,
       base_sha: baseSha,
+      ...(scopeHash ? { scope_hash: scopeHash } : {}),
       fast_metric: fastMetric,
       predict_buckets: predictBuckets,
       description,
@@ -838,6 +888,7 @@ async function cmdResolve(flags) {
     const terminalState = outcomeToState(outcome);
     const nowIso = new Date().toISOString();
     candidate.state = terminalState;
+    candidate.outcome = outcome;
     if (notes) candidate.notes = notes;
     candidate.resolved_at = nowIso;
     candidate.updated_at = nowIso;
@@ -1056,6 +1107,95 @@ async function cmdClose(flags) {
   });
 }
 
+function globToRegex(globPattern) {
+  const normalized = globPattern.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  let regexStr = '^';
+  for (let i = 0; i < normalized.length; i += 1) {
+    const ch = normalized[i];
+    if (ch === '*') {
+      if (normalized[i + 1] === '*') {
+        if (normalized[i + 2] === '/') {
+          regexStr += '(?:.*/)?';
+          i += 2;
+        } else {
+          regexStr += '.*';
+          i += 1;
+        }
+      } else {
+        regexStr += '[^/]*';
+      }
+    } else if (ch === '?') {
+      regexStr += '[^/]';
+    } else if ('.+^$()[]{}|\\'.includes(ch)) {
+      regexStr += `\\${ch}`;
+    } else {
+      regexStr += ch;
+    }
+  }
+  regexStr += '$';
+  return new RegExp(regexStr);
+}
+
+function collectFiles(rootDir, currentDir, relPrefix, out) {
+  const entries = fs.readdirSync(currentDir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.isDirectory()) {
+      if (HASH_SKIP_DIRS.has(entry.name)) continue;
+      const nextRel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      collectFiles(rootDir, path.join(currentDir, entry.name), nextRel, out);
+    } else if (entry.isFile()) {
+      const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      out.push(relPath);
+    }
+  }
+}
+
+async function cmdHashFiles(flags) {
+  const rootDir = path.resolve(requireString(flags, 'root'));
+  let rootStat;
+  try {
+    rootStat = fs.statSync(rootDir);
+  } catch {
+    throw new CliError(`Root directory not found: ${rootDir}`, {
+      exitCode: 2,
+      reason: 'root_not_found',
+    });
+  }
+  if (!rootStat.isDirectory()) {
+    throw new CliError(`--root must be a directory: ${rootDir}`, {
+      exitCode: 2,
+      reason: 'invalid_root',
+    });
+  }
+
+  const globs = parseCsvList(optionalString(flags, 'globs', ''));
+  const globRegexes = globs.map((g) => globToRegex(g));
+
+  const allFiles = [];
+  collectFiles(rootDir, rootDir, '', allFiles);
+
+  const matched =
+    globRegexes.length > 0
+      ? allFiles.filter((relPath) => globRegexes.some((re) => re.test(relPath)))
+      : allFiles;
+
+  matched.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  const hash = crypto.createHash('sha256');
+  for (const relPath of matched) {
+    const absPath = path.join(rootDir, ...relPath.split('/'));
+    const buf = fs.readFileSync(absPath);
+    hash.update(`${relPath}\0${buf.length}\0`);
+    hash.update(buf);
+  }
+
+  emit({
+    ok: true,
+    scope_hash: hash.digest('hex'),
+    file_count: matched.length,
+  });
+}
+
 async function main() {
   try {
     const { subcommand, flags } = parseArgs(process.argv.slice(2));
@@ -1089,6 +1229,9 @@ async function main() {
         break;
       case 'close':
         await cmdClose(flags);
+        break;
+      case 'hash-files':
+        await cmdHashFiles(flags);
         break;
       default:
         throw new CliError(`Unknown subcommand: ${subcommand}`);

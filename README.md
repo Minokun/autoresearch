@@ -15,7 +15,7 @@ Actively maintained fork of [uditgoenka/autoresearch](https://github.com/uditgoe
 [![OpenCode](https://img.shields.io/badge/OpenCode-Skill-purple)](https://opencode.ai)
 [![Codex](https://img.shields.io/badge/Codex-Skill-green?logo=openai&logoColor=white)](https://developers.openai.com/codex)
 [![pi](https://img.shields.io/badge/pi-Extension-teal)](https://github.com/earendil-works/pi-coding-agent)
-[![Version](https://img.shields.io/badge/version-2.3.05-blue.svg)](https://github.com/Minokun/autoresearch/releases)
+[![Version](https://img.shields.io/badge/version-2.3.06-blue.svg)](https://github.com/Minokun/autoresearch/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Based on](https://img.shields.io/badge/Based_on-Karpathy's_Autoresearch-orange)](https://github.com/karpathy/autoresearch)
 
@@ -27,7 +27,7 @@ Actively maintained fork of [uditgoenka/autoresearch](https://github.com/uditgoe
 
 **Supports Google Antigravity, Claude Code, DeepSeek Harness (DSH), Devin, OpenCode, OpenAI Codex, pi, and Muse across the core 15-command skill, deterministic tooling, and verification surface. Native runtime guardrails ship for Antigravity, Claude Code, DSH, Devin, and pi; native Tri-Mode Swarm orchestration ships for Antigravity, Claude Code Agent Teams, and DSH.**
 
-> **v2.3.05 — Tri-Mode Default-ON Swarm Engine + Three-Host Native Teams + DSH & Devin Plugins:** Adds the Default-ON **Tri-Mode Swarm Engine** (`references/swarm-protocol.md`, `scripts/swarm-ctl.mjs`) across Mode A (Competition Evolution: Mode A-RSI & Mode A-Classic), Mode B (Adversarial Debate), and Mode C (Sharded Pipeline & Race-to-Repro) with Auto-Scale Guard (`[swarm] auto-serial: <reason>`), native multi-agent adapters + linked-worktree guardrails for **Antigravity**, **Claude Code Agent Teams**, and **DeepSeek Harness (DSH)** (including the 0-LLM-tool `dsh-autoresearch-guard` Cordis plugin), plus native **Devin** support (`devin-plugin/`) and `v2.3.04` paired sealed holdout & `rsi-gate.mjs` worktree gating.
+> **v2.3.06 — `--scope-hash` Deduplication, Self-Metabolizing Memory + Permanent `[CORRECTION]` Rules, `stdin`-Only Assertion Runner & 4-Host `eval-guard` Parity:** Adds git-free pre-submit & serial `--scope-hash` deduplication (`swarm-ctl.mjs hash-files`, `submit --scope-hash`, `rsi-gate.mjs` `seen-hashes.json`), self-metabolizing memory with `[CORRECTION]` / `[scope:<glob>]` / `[L-xxx]` / CJK-aware `<=800`-token BM25 + `<=320`-token pinned slot / Coordinator `--resolve-origin` / `supersede` / human-gated `consolidate --apply` (`scripts/learnings.mjs`), standalone ReDoS-safe `stdin`-only `scripts/assert-eval.mjs`, hardened `rsi-gate.mjs` (`cmdInit` command screening, dual-domain `protected_hashes` + `external_tool_hashes`, static anti-gaming diff probes), safe Phase 0 auto-discovery (`plan.md` / `rsi.md`), and full 4-host `eval-guard` parity across Antigravity, Claude Code, DSH, and Devin — building on the Default-ON **Tri-Mode Swarm Engine** (`Auto-Scale Guard` & `Multi-Track Mode C Sharding`), 0-LLM-tool `dsh-autoresearch-guard`, and `v2.3.04` paired sealed holdout & `rsi-gate.mjs` worktree gating.
 
 > **Fork-and-flush:** metric and RSI loops escape plateaus the way [Cai et al. (arXiv:2610.07447)](https://arxiv.org/abs/2610.07447) do. At 33% and 66% of the budget, or after 5 iterations with no `keep`, the loop forks fresh-context branches from the best commit so far, runs each briefly, and keeps the winner. Half the branches pick their own ideas (randomness); the other half each get a distinct experiment from a stateless Advisor that reads the results log ([Zhang et al., arXiv:2610.07625](https://arxiv.org/abs/2610.07625)); `Guided: R` sets the split. See [guide/autoresearch.md](guide/autoresearch.md#getting-unstuck-fork-and-flush).
 
@@ -35,7 +35,7 @@ Actively maintained fork of [uditgoenka/autoresearch](https://github.com/uditgoe
 
 <br>
 
-[What's New](#whats-new-in-this-fork-v2305) · [How It Works](#how-it-works) · [Commands](#commands) · [Quick Start](#quick-start) · [RSI & CRSI](#autoresearchrsi--rsi--crsi-module-improvement) · [Guides](guide/) · [FAQ](#faq)
+[What's New](#whats-new-in-this-fork-v2306) · [How It Works](#how-it-works) · [Commands](#commands) · [Quick Start](#quick-start) · [RSI & CRSI](#autoresearchrsi--rsi--crsi-module-improvement) · [Guides](guide/) · [FAQ](#faq)
 
 </div>
 
@@ -70,27 +70,37 @@ Actively maintained fork of [uditgoenka/autoresearch](https://github.com/uditgoe
 
 ---
 
-## What's New in This Fork (`v2.3.05`)
+## What's New in This Fork (`v2.3.06`)
 
-This fork (`main` branch on `Minokun/autoresearch`; upstream reference tracked on `upstream-master`) extends upstream `autoresearch` with a Default-ON Tri-Mode Swarm engine, three-host native swarm + linked-worktree guardrails, production RSI/CRSI control-plane guarantees, and continual cross-session learning:
+This fork (`main` branch on `Minokun/autoresearch`; upstream reference tracked on `upstream-master`) extends upstream `autoresearch` with `v2.3.06` pre-submit/serial deduplication, self-metabolizing memory with permanent `[CORRECTION]` rules, hardened verification (`assert-eval.mjs`, command screening, dual-domain hashes, static anti-gaming probes), and full 4-host `eval-guard` parity on top of the Default-ON Tri-Mode Swarm engine and production RSI/CRSI control plane:
 
-1. **Tri-Mode Default-ON Swarm Engine (`references/swarm-protocol.md`, `scripts/swarm-ctl.mjs`)**
-   - **Default-ON with Graceful Opt-Out & Auto-Scale Guard**: Swarm Mode is **ON by default** on Swarm-capable hosts (Antigravity native `swarm`, Claude Code Agent Teams, DSH `dsh-agent-team`), with opt-out via `--no-swarm` / `--serial` (`--swarm` accepted as explicit alias, `--dry-run` previews topology without spawning), automatic graceful fallback when team primitives are unavailable, and **Auto-Scale Guard** (`[swarm] auto-serial: <reason>`) to downgrade small/single-file tasks to serial automatically.
+1. **Pre-Submit & Serial `--scope-hash` Deduplication (`scripts/swarm-ctl.mjs`, `scripts/rsi-gate.mjs`)**
+   - **Git-Free Pre-Submit Hash Dedup**: `swarm-ctl.mjs hash-files` computes deterministic SHA-256 digests over candidate files; `swarm-ctl.mjs submit --scope-hash` rejects already-seen hashes before merge with zero budget loss on duplicates (excluding `stale_base`).
+   - **Serial Rollback Dedup (`seen-hashes.json`)**: `rsi-gate.mjs` records full-`Scope` SHA-256 hashes in `<run_dir>/seen-hashes.json` across evaluations and rollbacks so duplicate candidate states are caught immediately before re-running expensive evaluations.
+2. **Self-Metabolizing Memory + Permanent Corrections (`scripts/learnings.mjs`)**
+   - **First-Class `[CORRECTION]` Entries & Scoped IDs**: Adds `[CORRECTION]` as a first-class entry type alongside `[scope:<glob>]` scoping and monotonic `[L-xxx]` IDs, serialized with an `os.tmpdir()` exclusive lock.
+   - **Budgeted CJK-Aware Retrieval & Lifecycle Metabolism**: Read-only CJK-aware `<=800`-token BM25 recall with a `<=320`-token pinned slot for active `[CORRECTION]` rules, Coordinator-only `--resolve-origin` sync back to the origin repository, `supersede` lineage replacement, and human-gated `consolidate --apply`.
+3. **Hardened Verification, `stdin`-Only Assertion Runner & 4-Host `eval-guard` Parity**
+   - **`stdin`-Only ReDoS-Safe Assertion Runner (`scripts/assert-eval.mjs`)**: Standalone `stdin`-only evaluator (rejects `--cmd`, guards against catastrophic backtracking, emits exit-0 Diagnostics JSON for structured verify checks).
+   - **Control-Plane & Anti-Gaming Hardening (`scripts/rsi-gate.mjs`, `plan.md`, `rsi.md`)**: In-process JS command screening in `rsi-gate.mjs cmdInit` (`$VAR`-safe), dual-domain `protected_hashes` + `external_tool_hashes`, static anti-gaming diff probes, and safe Phase 0 auto-discovery (`plan.md` / `rsi.md`).
+   - **Full 4-Host `eval-guard` Parity**: Unifies linked-worktree resolution, swarm control-plane protection (`swarm-state.json`, `swarm-board.jsonl`), and `origin_repo_root` `LEARNINGS.md` allowlist across **Antigravity** (`antigravity-plugin/`), **Claude Code** (`claude-plugin/`), **DSH** (`dsh-plugin/`), and **Devin** (`devin-plugin/`).
+4. **Tri-Mode Default-ON Swarm Engine (`references/swarm-protocol.md`, `scripts/swarm-ctl.mjs`)**
+   - **Default-ON with Graceful Opt-Out, Auto-Scale Guard & Multi-Track Sharding**: Swarm Mode is **ON by default** on Swarm-capable hosts (Antigravity native `swarm`, Claude Code Agent Teams, DSH `dsh-agent-team`), with opt-out via `--no-swarm` / `--serial` (`--swarm` accepted as explicit alias, `--dry-run` previews topology without spawning), automatic graceful fallback when team primitives are unavailable, **Auto-Scale Guard** (`[swarm] auto-serial: <reason>`) to downgrade small/single-file fast tracks (`Iterations <= 5`, or single-file `Scope` + `Iterations <= 8` + `Verify < 60s`) with auditable `--execution-mode` / `--serial-reason` tracking (no silent `--no-swarm` overrides), and **Multi-Track Mode C Sharding** for 2+ independent tracks with disjoint scopes.
    - **Mode A — Competition Evolution**:
      - **Mode A-RSI (`rsi`)**: single-writer `coordinator` with `rsi-gate.mjs`, read-only `diagnostician`, `#debate`-excluded `wildcard` (`board --exclude-channel debate`) for Fork-and-Flush basin escape, `live-critic` (`critique_cap = 1`), `STALE_BASE` runner-up `git cherry-pick` stacking onto new `incumbent_sha`, and zero-history `#blind` evaluation (`workflows/rsi-critic.py` / `rsi-gate.mjs critic-packet`).
      - **Mode A-Classic (metric loops without `rsi-manifest.json`)**: lightweight explorer/wildcard/live-critic swarm with Coordinator `git merge --squash <sha>` + `Verify`/`Confirm`/`Guard` arbitration.
    - **Mode B — Adversarial Debate**: `predict`, `reason` (strict zero-history non-swarm `#blind` judge panels via `scripts/blind-judge.mjs`), `probe --mode autonomous`, and `improve` Pre-mortem.
    - **Mode C — Sharded Pipeline & Race-to-Repro**: `security` (attack-surface shards → `verify-poc` → `fix`), `debug` (Race-to-Repro `[FOUND_REPRO]` early halt via `swarm-ctl.mjs close --reason found_repro`), `fix` (disjoint error shards → serial Coordinator gate), and `improve` (5-category parallel research + parallel PRDs).
-2. **Three-Host Native Swarm + Linked-Worktree Guardrails + Devin & `v2.3.04` Parity**
-   - **Google Antigravity (`antigravity-plugin/`)**: native `swarm` (`title`/`add`/`kill`/`model`) + `workspace:"share"` + `swarm_monitor` + `run_workflow` `#blind` (`workflows/rsi-critic.py`) + linked-worktree `eval-guard.cjs`.
+5. **Four-Host Native Guardrails + Three-Host Swarm + `v2.3.04` Paired Holdout / Worktree Gate**
+   - **Google Antigravity (`antigravity-plugin/`)**: native `swarm` (`title`/`add`/`kill`/`model`) + `workspace:"share"` + `swarm_monitor` + `run_workflow` `#blind` (`workflows/rsi-critic.py`) + linked-worktree & `origin_repo_root` `eval-guard.cjs`.
    - **Claude Code (`claude-plugin/`)**: Agent Teams (`TeamCreate` / `SendMessage` / `TaskCreate` / `isolation: "worktree"`, non-team `Agent` isolation for `wildcard` and `#blind` judges) + linked-worktree `eval-guard.cjs` + Swarm-aware `subagent-context.cjs`.
    - **DeepSeek Harness (`dsh-plugin/`)**: `transform.sh --dsh`, `install.sh --dsh`, `subagent(cwd=worktree)` + `team_task_*` (`dsh-agent-team`) + native `workflow` `#blind` + **0-LLM-tool Cordis Guard plugin** (`dsh-autoresearch-guard`, `ctx.tools.guard` + `tools/pre-execute`).
-   - **Devin (`devin-plugin/`) & `v2.3.04` Paired Holdout / Worktree Gate**: native Devin CLI / Desktop plugin (`transform.sh --devin`, `install.sh --devin`, `PreToolUse` + `UserPromptSubmit` hooks) alongside `v2.3.04` paired baseline-vs-incumbent sealed holdout comparison and `rsi-gate.mjs` (`worktree-prep`, `evaluate --from-sha`, `worktree-clean`).
-3. **`/autoresearch:rsi` — RSI & CRSI Module-Improvement Control Plane**
+   - **Devin (`devin-plugin/`) & `v2.3.04` Paired Holdout / Worktree Gate**: native Devin CLI / Desktop plugin (`transform.sh --devin`, `install.sh --devin`, `PreToolUse` + `UserPromptSubmit` hooks with full linked-worktree & swarm control-plane protection) alongside `v2.3.04` paired baseline-vs-incumbent sealed holdout comparison and `rsi-gate.mjs` (`worktree-prep`, `evaluate --from-sha`, `worktree-clean`).
+6. **`/autoresearch:rsi` — RSI & CRSI Module-Improvement Control Plane**
    - **4-Gate Readiness Audit** (`L1_AUTO` / `L2_GATED` / `L3_BLOCKED`), **SHA256 Immutable Verifier & Holdout Lock** (`scripts/rsi-gate.mjs`), **Self-Improvement Memory (SIM / CRSI)** (`autoresearch/sim/<module>.json`), and **7-Point Anti-Goodhart Critic & Human Promotion Brief** (**never auto-merges or deploys**).
-4. **Deterministic Tooling & Algorithm Experiment Protocol**
-   - Node CLI utilities: `scripts/swarm-ctl.mjs`, `scripts/rsi-gate.mjs`, `scripts/eval-tsv.mjs`, `scripts/blind-judge.mjs`, `scripts/fork-select.mjs`, and `scripts/learnings.mjs`, paired with `references/algorithm-experiment-protocol.md` (`dev / confirm / sealed_holdout`, `Confirm-Seeds:`, `1.5σ` confirmation).
-5. **Cross-Session Knowledge Compounding & Bilingual Product Optimization**
+7. **Deterministic Tooling & Algorithm Experiment Protocol**
+   - Node CLI utilities: `scripts/swarm-ctl.mjs`, `scripts/rsi-gate.mjs`, `scripts/assert-eval.mjs`, `scripts/eval-tsv.mjs`, `scripts/blind-judge.mjs`, `scripts/fork-select.mjs`, and `scripts/learnings.mjs`, paired with `references/algorithm-experiment-protocol.md` (`dev / confirm / sealed_holdout`, `Confirm-Seeds:`, `1.5σ` confirmation).
+8. **Cross-Session Knowledge Compounding & Bilingual Product Optimization**
    - Two-tier memory (`autoresearch/LEARNINGS.md` + `autoresearch/sim/<module>.json` + optional Wiki/Memory MCP via `references/knowledge-loop.md`) and `references/product-optimization-zh.md` (grounding, bilingual outputs, RICE scoring, and `improve → plan` handoff).
 
 ---
@@ -101,7 +111,7 @@ This fork (`main` branch on `Minokun/autoresearch`; upstream reference tracked o
 
 **Autoresearch generalizes these principles to ANY domain** — code, algorithms, ML/prompts, content, marketing, sales, security, DevOps, or anything with a mechanical verifier.
 
-**Architecture (`v2.1+` → `v2.3.05`):** A thin routing `SKILL.md` dispatches to **15 self-contained command protocols** (95% token reduction vs monolithic prompts), backed by deterministic shell/Node control-plane scripts (`orchestrate.sh`, `swarm-ctl.mjs`, `rsi-gate.mjs`, `eval-tsv.mjs`, `blind-judge.mjs`, `fork-select.mjs`, `learnings.mjs`) and runtime safety hooks.
+**Architecture (`v2.1+` → `v2.3.06`):** A thin routing `SKILL.md` dispatches to **15 self-contained command protocols** (95% token reduction vs monolithic prompts), backed by deterministic shell/Node control-plane scripts (`orchestrate.sh`, `swarm-ctl.mjs`, `rsi-gate.mjs`, `assert-eval.mjs`, `eval-tsv.mjs`, `blind-judge.mjs`, `fork-select.mjs`, `learnings.mjs`) and runtime safety hooks.
 
 ---
 
@@ -272,7 +282,7 @@ ln -sfn "$(pwd)/autoresearch/antigravity-plugin" ~/.gemini/config/plugins/autore
 agy plugin list
 ```
 
-You should see `autoresearch (enabled, 2.3.05-agy.1)` with 1 skill and 1 hook group (`eval-guard`, `dangerous-cmd-block`, `privacy-block`, `iteration-context`) plus native `swarm` and `run_workflow` support. Because it is symlinked to your clone, `git pull` updates Antigravity immediately.
+You should see `autoresearch (enabled, 2.3.06-agy.1)` with 1 skill and 1 hook group (`eval-guard`, `dangerous-cmd-block`, `privacy-block`, `iteration-context`) plus native `swarm` and `run_workflow` support. Because it is symlinked to your clone, `git pull` updates Antigravity immediately.
 
 ### DeepSeek Harness (DSH) Quick Start
 
@@ -836,12 +846,13 @@ autoresearch/
 │   ├── install.sh                                 ← Guided installer (Claude Code + OpenCode + Codex + pi + Muse + Devin + DSH)
 │   ├── transform.sh                               ← Syncs .claude/ → claude-plugin/ + antigravity-plugin/ + devin-plugin/ + dsh-plugin/ + .opencode/ + .agents/ + .muse/ + pi-extension/ + plugins/
 │   ├── orchestrate.sh                             ← Deterministic orchestrator router & safety screen
-│   ├── swarm-ctl.mjs                              ← Deterministic Tri-Mode Swarm state & board controller (locked JSONL + STALE_BASE/budget/scope)
-│   ├── rsi-gate.mjs                               ← Immutable RSI/CRSI control plane, SHA256 lock, worktree-prep/clean, SIM & Promotion Brief
+│   ├── swarm-ctl.mjs                              ← Deterministic Tri-Mode Swarm state & board controller (locked JSONL + --scope-hash dedup + STALE_BASE/budget/scope)
+│   ├── rsi-gate.mjs                               ← Immutable RSI/CRSI control plane, SHA256/dual-domain lock, seen-hashes dedup, worktree-prep/clean, SIM & Promotion Brief
+│   ├── assert-eval.mjs                            ← Standalone stdin-only, ReDoS-safe assertion runner (exit-0 Diagnostics JSON)
 │   ├── eval-tsv.mjs                               ← Deterministic TSV analyzer & cross-run comparator
 │   ├── blind-judge.mjs                            ← Deterministic label randomizer & vote tally for reason
 │   ├── fork-select.mjs                            ← Fork-and-Flush selector & 1.5σ multi-seed confirmer
-│   ├── learnings.mjs                              ← Cross-session LEARNINGS.md recall & append helper
+│   ├── learnings.mjs                              ← Self-metabolizing LEARNINGS.md recall ([CORRECTION], [L-xxx], CJK BM25, --resolve-origin, supersede, consolidate)
 │   ├── antigravity-workflows/                     ← Parallel run_workflow scripts (fork-and-flush.py, multi-seed-confirm.py, rsi-critic.py)
 │   ├── score-debug-fix.sh / score-regression.sh   ← Deterministic scoring helpers
 │   ├── release.sh / release.md                    ← Release automation & checklist
@@ -891,7 +902,7 @@ autoresearch/
 ├── .muse/                                         ← Muse port
 ├── pi-extension/                                  ← pi extension + 15 prompt templates + event hooks
 ├── plugins/autoresearch/                          ← Codex plugin metadata & skill bundle
-├── tests/                                         ← Test suites (orchestrator, rsi, swarm-ctl, antigravity, claude-swarm, dsh, devin, hooks, maintenance, pi, regression)
+├── tests/                                         ← Test suites (orchestrator, rsi, swarm-ctl, learnings, assert-eval, antigravity, claude-swarm, dsh, devin, hooks, maintenance, regression)
 └── LICENSE
 ```
 
@@ -900,7 +911,7 @@ autoresearch/
 ## FAQ
 
 **Q: How does this fork differ from `uditgoenka/autoresearch`?**
-A: `main` on `Minokun/autoresearch` adds the Default-ON **Tri-Mode Swarm Engine** (`references/swarm-protocol.md`, `scripts/swarm-ctl.mjs`), `/autoresearch:rsi` (4-Gate readiness audit, SHA256 verifier/holdout lock, paired sealed holdout comparison, SIM/CRSI memory, 7-point Anti-Goodhart Critic, and Promotion Brief), native plugins and runtime guardrails for **Google Antigravity** (`antigravity-plugin/`), **DeepSeek Harness** (`dsh-plugin/`), and **Devin** (`devin-plugin/`) alongside linked-worktree **Claude Code Agent Teams**, deterministic CLI helpers (`swarm-ctl.mjs`, `rsi-gate.mjs`, `eval-tsv.mjs`, `blind-judge.mjs`, `fork-select.mjs`, `learnings.mjs`), `Confirm-Seeds:` multi-seed confirmation, and Chinese product optimization (`product-optimization-zh.md`). The untouched upstream reference is mirrored on `upstream-master`.
+A: `main` on `Minokun/autoresearch` adds the Default-ON **Tri-Mode Swarm Engine** (`references/swarm-protocol.md`, `scripts/swarm-ctl.mjs`), `/autoresearch:rsi` (4-Gate readiness audit, SHA256 verifier/holdout lock, paired sealed holdout comparison, SIM/CRSI memory, 7-point Anti-Goodhart Critic, and Promotion Brief), native plugins and runtime guardrails for **Google Antigravity** (`antigravity-plugin/`), **DeepSeek Harness** (`dsh-plugin/`), and **Devin** (`devin-plugin/`) alongside linked-worktree **Claude Code Agent Teams** (full 4-host `eval-guard` parity), deterministic CLI helpers (`swarm-ctl.mjs`, `rsi-gate.mjs`, `assert-eval.mjs`, `eval-tsv.mjs`, `blind-judge.mjs`, `fork-select.mjs`, `learnings.mjs` with `[CORRECTION]` & BM25 metabolism), `Confirm-Seeds:` multi-seed confirmation, and Chinese product optimization (`product-optimization-zh.md`). The untouched upstream reference is mirrored on `upstream-master`.
 
 **Q: How do I sync updates from upstream if I clone this repo?**
 A: `main` is the maintained default branch. `upstream-master` mirrors `uditgoenka/autoresearch` `master` for easy diffing (`git diff upstream-master..main`) or cherry-picking upstream fixes.

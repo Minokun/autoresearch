@@ -33,7 +33,7 @@ for f in SKILL.md autoresearch.md rsi.md plan.md debug.md fix.md security.md shi
   references/knowledge-loop.md references/rsi-critic-protocol.md references/swarm-protocol.md \
   workflows/fork-and-flush.py workflows/multi-seed-confirm.py workflows/rsi-critic.py \
   scripts/orchestrate.sh scripts/score-regression.sh scripts/eval-tsv.mjs scripts/blind-judge.mjs \
-  scripts/fork-select.mjs scripts/learnings.mjs scripts/rsi-gate.mjs scripts/swarm-ctl.mjs; do
+  scripts/fork-select.mjs scripts/learnings.mjs scripts/rsi-gate.mjs scripts/swarm-ctl.mjs scripts/assert-eval.mjs; do
   [[ -f "$SKILL_DIR/$f" ]] && pass "skill file exists: $f" || fail "missing skill file: $f"
 done
 
@@ -172,6 +172,40 @@ assert_contains '"decision":"deny"' "$OUT" "eval-guard linked-worktree: denies w
 
 OUT=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$WT_WORKER\",\"toolCall\":{\"name\":\"write_file\",\"args\":{\"Path\":\"$TMP_WT_REPO/autoresearch/rsi-wt1/swarm-board.jsonl\"}}}")
 assert_contains '"decision":"deny"' "$OUT" "eval-guard linked-worktree: denies write to swarm-board.jsonl"
+
+# Worktree-initialized RSI run sets origin_repo_root: LEARNINGS.md allowed, holdout/sim denied
+TMP_ORIGIN_REPO=$(mktemp -d /tmp/agy-hook-origin-XXXXXX)
+mkdir -p "$TMP_ORIGIN_REPO/src" "$TMP_ORIGIN_REPO/eval" "$TMP_ORIGIN_REPO/holdout" "$TMP_ORIGIN_REPO/autoresearch/sim"
+git -C "$TMP_ORIGIN_REPO" init -q
+git -C "$TMP_ORIGIN_REPO" config user.email "hook-test@example.com"
+git -C "$TMP_ORIGIN_REPO" config user.name "Hook Test"
+printf '{"score":0.5}\n' > "$TMP_ORIGIN_REPO/src/mod.json"
+printf 'console.log(JSON.stringify({metric:0.5,guard_passed:true}));\n' > "$TMP_ORIGIN_REPO/eval/verify.mjs"
+printf '{"secret":true}\n' > "$TMP_ORIGIN_REPO/holdout/sealed.json"
+git -C "$TMP_ORIGIN_REPO" add -A
+git -C "$TMP_ORIGIN_REPO" commit -q -m "init"
+TMP_OWN_WT=$(mktemp -d /tmp/agy-hook-ownwt-XXXXXX)
+rmdir "$TMP_OWN_WT"
+git -C "$TMP_ORIGIN_REPO" worktree add -q -b agy-own-wt "$TMP_OWN_WT" HEAD
+(cd "$TMP_OWN_WT" && node "$REPO_ROOT/scripts/rsi-gate.mjs" init \
+  --run-dir autoresearch/rsi-wt-own \
+  --goal "Worktree-origin LEARNINGS test" \
+  --scope "src/**" \
+  --metric score \
+  --verify "node eval/verify.mjs" \
+  --holdout "holdout/**" >/dev/null)
+
+OUT=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$TMP_OWN_WT\",\"toolCall\":{\"name\":\"write_file\",\"args\":{\"Path\":\"$TMP_ORIGIN_REPO/autoresearch/LEARNINGS.md\"}}}")
+assert_eq '{"decision":"allow"}' "$OUT" "eval-guard origin_repo_root: allows write_file to origin autoresearch/LEARNINGS.md"
+
+OUT=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$TMP_OWN_WT\",\"toolCall\":{\"name\":\"write_file\",\"args\":{\"Path\":\"$TMP_ORIGIN_REPO/holdout/sealed.json\"}}}")
+assert_contains '"decision":"deny"' "$OUT" "eval-guard origin_repo_root: denies write_file to origin holdout"
+
+OUT=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$TMP_OWN_WT\",\"toolCall\":{\"name\":\"write_file\",\"args\":{\"Path\":\"$TMP_ORIGIN_REPO/autoresearch/sim/mod.json\"}}}")
+assert_contains '"decision":"deny"' "$OUT" "eval-guard origin_repo_root: denies write_file to origin autoresearch/sim/"
+
+git -C "$TMP_ORIGIN_REPO" worktree remove --force "$TMP_OWN_WT" >/dev/null 2>&1 || true
+rm -rf "$TMP_ORIGIN_REPO" "$TMP_OWN_WT"
 
 git -C "$TMP_WT_REPO" worktree remove --force "$WT_WORKER" >/dev/null 2>&1 || true
 rm -rf "$TMP_WT_REPO"
@@ -385,6 +419,29 @@ if (q.matched !== 1 || !q.entries[0].summary.includes("BM25+reranker")) process.
 ' "$APP1" "$APP_DUP" "$APP2" "$Q_HIT" \
   && pass "M4: learnings.mjs append, deduplication, and keyword-ranked query work" \
   || fail "M4: learnings.mjs append/query failed"
+
+# Antigravity RSI + Swarm Protocol flow & authorization checks
+grep -q 'references/swarm-protocol.md' "$SKILL_DIR/rsi.md" \
+  && head -n 12 "$SKILL_DIR/rsi.md" | grep -q 'references/swarm-protocol.md' \
+  && pass "antigravity rsi.md includes references/swarm-protocol.md in upfront read directive" \
+  || fail "antigravity rsi.md missing upfront references/swarm-protocol.md directive"
+
+node -e '
+const fs = require("fs");
+const rsi = fs.readFileSync(process.argv[1], "utf8");
+const i20 = rsi.indexOf("### Phase 2.0: Execution Mode Decision Gate");
+const i2a = rsi.indexOf("### Phase 2A: Mode A-RSI Swarm");
+const i2b = rsi.indexOf("### Phase 2B: Sequential RSI Loop");
+if (i20 < 0 || i2a < 0 || i2b < 0 || !(i20 < i2a && i2a < i2b)) process.exit(1);
+if (!rsi.includes("Iterations <= 8") || !rsi.includes("Multi-Track")) process.exit(1);
+' "$SKILL_DIR/rsi.md" \
+  && pass "antigravity rsi.md places Phase 2.0 -> Phase 2A before Phase 2B with single-file <=8 & Multi-Track rules" \
+  || fail "antigravity rsi.md Phase 2 ordering or Auto-Scale/Multi-Track rules missing"
+
+grep -q 'Explicit Skill Authorization' "$SKILL_DIR/references/swarm-protocol.md" \
+  && grep -q 'Multi-Track / Multi-Milestone Parallelism' "$SKILL_DIR/references/swarm-protocol.md" \
+  && pass "antigravity swarm-protocol.md includes Explicit Skill Authorization and Multi-Track Parallelism" \
+  || fail "antigravity swarm-protocol.md missing Explicit Skill Authorization or Multi-Track Parallelism"
 
 rm -rf "$TMP_SCRIPTS"
 

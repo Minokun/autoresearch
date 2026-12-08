@@ -347,17 +347,29 @@ function checkRsiManifestGuard(activeDir, cwd, mode, targetPath) {
   if (!manifest) return null;
 
   const manifestRepoRoot = realpathSafe(manifest.repo_root || cwd);
+  const originRepoRoot = manifest.origin_repo_root ? realpathSafe(manifest.origin_repo_root) : null;
+  const absActiveDir = realpathSafe(activeDir);
   const wtCtx = resolveGitWorktreeContext(cwd);
   const absTarget = path.isAbsolute(targetPath)
     ? realpathSafe(targetPath)
     : realpathSafe(path.resolve(cwd, targetPath));
 
+  // Protect control-plane files under the active run directory even if effectiveRoot differs.
+  if (mode === 'write' && isInsideDir(absTarget, absActiveDir)) {
+    const base = path.basename(absTarget);
+    if (CONTROL_PLANE_FILES.has(base)) {
+      return {
+        decision: 'deny',
+        reason: `Autoresearch RSI control-plane guard: '${base}' is managed exclusively by rsi-gate.mjs / swarm-ctl.mjs and cannot be hand-edited.`,
+      };
+    }
+  }
+
   const wtMatchesOrigin = Boolean(
     wtCtx &&
       wtCtx.isLinkedWorktree &&
       (wtCtx.originRepoRoot === manifestRepoRoot ||
-        (manifest.origin_repo_root &&
-          wtCtx.originRepoRoot === realpathSafe(manifest.origin_repo_root)))
+        (originRepoRoot && wtCtx.originRepoRoot === originRepoRoot))
   );
 
   // Check linked worktree root before manifestRepoRoot because swarm worktrees
@@ -367,6 +379,8 @@ function checkRsiManifestGuard(activeDir, cwd, mode, targetPath) {
     effectiveRoot = wtCtx.worktreeRoot;
   } else if (isInsideDir(absTarget, manifestRepoRoot)) {
     effectiveRoot = manifestRepoRoot;
+  } else if (originRepoRoot && isInsideDir(absTarget, originRepoRoot)) {
+    effectiveRoot = originRepoRoot;
   } else {
     return { decision: 'allow' };
   }
@@ -416,7 +430,10 @@ function checkRsiManifestGuard(activeDir, cwd, mode, targetPath) {
       reason: `Autoresearch RSI SIM-guard: '${relTarget}' is managed exclusively by 'rsi-gate.mjs sim publish' and cannot be hand-edited during an active RSI run.`,
     };
   }
-  if (relTarget === 'autoresearch/LEARNINGS.md') {
+  if (
+    relTarget === 'autoresearch/LEARNINGS.md' ||
+    (originRepoRoot && absTarget === path.join(originRepoRoot, 'autoresearch', 'LEARNINGS.md'))
+  ) {
     return { decision: 'allow' };
   }
 

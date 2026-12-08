@@ -21,7 +21,7 @@ const fs = require('fs');
 const [pluginFile, hooksFile] = process.argv.slice(2);
 const plugin = JSON.parse(fs.readFileSync(pluginFile, 'utf8'));
 if (plugin.name !== 'autoresearch') throw new Error('bad plugin name');
-if (plugin.version !== '2.3.05-devin.1') throw new Error('bad plugin version');
+if (plugin.version !== '2.3.06-devin.1') throw new Error('bad plugin version');
 if (!Array.isArray(plugin.platforms) || !plugin.platforms.includes('local') || !plugin.platforms.includes('cloud')) throw new Error('bad platforms');
 const hooks = JSON.parse(fs.readFileSync(hooksFile, 'utf8'));
 if (hooks.hooks) throw new Error('hooks.json must not use a wrapper');
@@ -46,7 +46,7 @@ done
 for f in algorithm-experiment-protocol.md behavior-preserving-optimization.md fork-and-flush.md knowledge-loop.md orchestrator-routing.md predict-personas.md product-optimization-zh.md reason-judge-protocol.md rsi-critic-protocol.md security-checklist.md; do
   [[ -f "$SKILL_DIR/references/$f" ]] && pass "reference exists: $f" || fail "missing reference: $f"
 done
-for f in orchestrate.sh score-regression.sh eval-tsv.mjs blind-judge.mjs fork-select.mjs learnings.mjs rsi-gate.mjs; do
+for f in orchestrate.sh score-regression.sh eval-tsv.mjs blind-judge.mjs fork-select.mjs learnings.mjs rsi-gate.mjs swarm-ctl.mjs assert-eval.mjs; do
   [[ -x "$SKILL_DIR/scripts/$f" ]] && pass "executable helper exists: $f" || fail "missing executable helper: $f"
 done
 
@@ -195,6 +195,76 @@ OUT=$(run_hook eval-guard.cjs "$(rsi_json write "{\"file_path\":\"$TMP_RSI/tests
 assert_eq '{}' "$OUT" "eval-guard: closed RSI run passes"
 OUT=$(run_hook eval-guard.cjs "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"write\",\"tool_input\":{\"file_path\":\"$TMP_INACTIVE/tests/holdout/out.json\"},\"cwd\":\"$TMP_INACTIVE\"}" "$TMP_INACTIVE")
 assert_eq '{}' "$OUT" "eval-guard: passes when idle"
+
+# Linked-worktree & origin_repo_root guardrails (holdout, swarm-state.json, LEARNINGS.md)
+TMP_WT_REPO=$(mktemp -d /tmp/devin-hook-wt-XXXXXX)
+mkdir -p "$TMP_WT_REPO/src" "$TMP_WT_REPO/eval" "$TMP_WT_REPO/holdout" "$TMP_WT_REPO/autoresearch/sim"
+git -C "$TMP_WT_REPO" init -q
+git -C "$TMP_WT_REPO" config user.email "hook-test@example.com"
+git -C "$TMP_WT_REPO" config user.name "Hook Test"
+printf '{"score":0.5}\n' > "$TMP_WT_REPO/src/mod.json"
+printf 'console.log(JSON.stringify({metric:0.5,guard_passed:true}));\n' > "$TMP_WT_REPO/eval/verify.mjs"
+printf '{"secret":true}\n' > "$TMP_WT_REPO/holdout/sealed.json"
+printf 'readme\n' > "$TMP_WT_REPO/README.md"
+git -C "$TMP_WT_REPO" add -A
+git -C "$TMP_WT_REPO" commit -q -m "init"
+
+(cd "$TMP_WT_REPO" && node "$REPO_ROOT/scripts/rsi-gate.mjs" init \
+  --run-dir autoresearch/rsi-wt1 \
+  --goal "Devin linked worktree hook test" \
+  --scope "src/**" \
+  --metric score \
+  --verify "node eval/verify.mjs" \
+  --holdout "holdout/**" >/dev/null)
+
+WT_WORKER="$TMP_WT_REPO/.autoresearch-worktrees/rsi-wt1/explorer-1"
+mkdir -p "$(dirname "$WT_WORKER")"
+git -C "$TMP_WT_REPO" worktree add -q --detach "$WT_WORKER" HEAD
+
+OUT=$(run_hook eval-guard.cjs "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"read\",\"tool_input\":{\"file_path\":\"$WT_WORKER/holdout/sealed.json\"},\"cwd\":\"$WT_WORKER\"}" "$WT_WORKER")
+assert_contains 'holdout-read-guard' "$OUT" "eval-guard linked-worktree: blocks read on holdout"
+OUT=$(run_hook eval-guard.cjs "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"write\",\"tool_input\":{\"file_path\":\"$WT_WORKER/holdout/sealed.json\"},\"cwd\":\"$WT_WORKER\"}" "$WT_WORKER")
+assert_contains 'holdout-guard' "$OUT" "eval-guard linked-worktree: blocks write on holdout"
+OUT=$(run_hook eval-guard.cjs "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"write\",\"tool_input\":{\"file_path\":\"$WT_WORKER/eval/verify.mjs\"},\"cwd\":\"$WT_WORKER\"}" "$WT_WORKER")
+assert_contains 'verifier-guard' "$OUT" "eval-guard linked-worktree: blocks write on pinned verifier"
+OUT=$(run_hook eval-guard.cjs "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"edit\",\"tool_input\":{\"file_path\":\"$WT_WORKER/src/mod.json\"},\"cwd\":\"$WT_WORKER\"}" "$WT_WORKER")
+assert_eq '{}' "$OUT" "eval-guard linked-worktree: allows edit inside scope"
+OUT=$(run_hook eval-guard.cjs "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"write\",\"tool_input\":{\"file_path\":\"$TMP_WT_REPO/autoresearch/rsi-wt1/swarm-state.json\"},\"cwd\":\"$WT_WORKER\"}" "$WT_WORKER")
+assert_contains 'control-plane guard' "$OUT" "eval-guard linked-worktree: blocks write to swarm-state.json"
+OUT=$(run_hook eval-guard.cjs "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"write\",\"tool_input\":{\"file_path\":\"$TMP_WT_REPO/autoresearch/rsi-wt1/swarm-board.jsonl\"},\"cwd\":\"$WT_WORKER\"}" "$WT_WORKER")
+assert_contains 'control-plane guard' "$OUT" "eval-guard linked-worktree: blocks write to swarm-board.jsonl"
+
+# Run initialized inside a linked worktree sets origin_repo_root: LEARNINGS.md allowed, holdout/sim blocked
+WT_RUN_ORIGIN="$TMP_ROOT/wt-origin-run"
+mkdir -p "$WT_RUN_ORIGIN/src" "$WT_RUN_ORIGIN/eval" "$WT_RUN_ORIGIN/holdout" "$WT_RUN_ORIGIN/autoresearch/sim"
+git -C "$WT_RUN_ORIGIN" init -q
+git -C "$WT_RUN_ORIGIN" config user.email "hook-test@example.com"
+git -C "$WT_RUN_ORIGIN" config user.name "Hook Test"
+printf '{"score":0.5}\n' > "$WT_RUN_ORIGIN/src/mod.json"
+printf 'console.log(JSON.stringify({metric:0.5,guard_passed:true}));\n' > "$WT_RUN_ORIGIN/eval/verify.mjs"
+printf '{"secret":true}\n' > "$WT_RUN_ORIGIN/holdout/sealed.json"
+git -C "$WT_RUN_ORIGIN" add -A
+git -C "$WT_RUN_ORIGIN" commit -q -m "init"
+WT_OWN_RUN="$TMP_ROOT/wt-own-run"
+git -C "$WT_RUN_ORIGIN" worktree add -q -b wt-own-branch "$WT_OWN_RUN" HEAD
+(cd "$WT_OWN_RUN" && node "$REPO_ROOT/scripts/rsi-gate.mjs" init \
+  --run-dir autoresearch/rsi-wt-own \
+  --goal "Worktree-origin LEARNINGS test" \
+  --scope "src/**" \
+  --metric score \
+  --verify "node eval/verify.mjs" \
+  --holdout "holdout/**" >/dev/null)
+
+OUT=$(run_hook eval-guard.cjs "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"write\",\"tool_input\":{\"file_path\":\"$WT_RUN_ORIGIN/autoresearch/LEARNINGS.md\"},\"cwd\":\"$WT_OWN_RUN\"}" "$WT_OWN_RUN")
+assert_eq '{}' "$OUT" "eval-guard origin_repo_root: allows write to origin autoresearch/LEARNINGS.md"
+OUT=$(run_hook eval-guard.cjs "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"write\",\"tool_input\":{\"file_path\":\"$WT_RUN_ORIGIN/holdout/sealed.json\"},\"cwd\":\"$WT_OWN_RUN\"}" "$WT_OWN_RUN")
+assert_contains 'holdout-guard' "$OUT" "eval-guard origin_repo_root: blocks write to origin holdout"
+OUT=$(run_hook eval-guard.cjs "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"write\",\"tool_input\":{\"file_path\":\"$WT_RUN_ORIGIN/autoresearch/sim/mod.json\"},\"cwd\":\"$WT_OWN_RUN\"}" "$WT_OWN_RUN")
+assert_contains 'SIM-guard' "$OUT" "eval-guard origin_repo_root: blocks write to origin autoresearch/sim/"
+
+git -C "$TMP_WT_REPO" worktree remove --force "$WT_WORKER" >/dev/null 2>&1 || true
+git -C "$WT_RUN_ORIGIN" worktree remove --force "$WT_OWN_RUN" >/dev/null 2>&1 || true
+rm -rf "$TMP_WT_REPO" "$WT_RUN_ORIGIN" "$WT_OWN_RUN"
 
 printf '\n--- devin-plugin: iteration-context hook ---\n'
 

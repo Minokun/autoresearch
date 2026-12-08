@@ -1,0 +1,334 @@
+#!/usr/bin/env bash
+# Verification suite for scripts/learnings.mjs (Upgrade 2 + deterministic memory metabolism).
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+LEARNINGS_JS="$REPO_ROOT/scripts/learnings.mjs"
+KNOWLEDGE_LOOP_MD="$REPO_ROOT/.claude/skills/autoresearch/references/knowledge-loop.md"
+
+PASS=0; FAIL=0; TOTAL=0
+pass() { printf '  PASS: %s\n' "$1"; PASS=$((PASS + 1)); TOTAL=$((TOTAL + 1)); }
+fail() { printf '  FAIL: %s\n' "$1"; FAIL=$((FAIL + 1)); TOTAL=$((TOTAL + 1)); }
+
+TMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/autoresearch-learnings-test-XXXXXX")
+trap 'rm -rf "$TMP_ROOT"' EXIT
+
+printf '\n--- learnings.mjs: basic query & legacy compatibility ---\n'
+
+MISSING_FILE="$TMP_ROOT/missing/LEARNINGS.md"
+Q_EMPTY=$(node "$LEARNINGS_JS" query "$MISSING_FILE" --query "reranker")
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.total !== 0 || d.matched !== 0 || d.pinned_tokens !== 0 || d.total_tokens_est !== 0 || d.superseded_filtered !== 0) process.exit(1);
+' "$Q_EMPTY" \
+  && pass "query on missing file exits 0 with zero counts and extended schema" \
+  || fail "query on missing file failed"
+
+[[ ! -e "$MISSING_FILE" && ! -e "$(dirname "$MISSING_FILE")/.learnings.lock" ]] \
+  && pass "query on missing file performs zero writes" \
+  || fail "query on missing file created files"
+
+LEGACY_FILE="$TMP_ROOT/legacy/LEARNINGS.md"
+mkdir -p "$(dirname "$LEGACY_FILE")"
+cat > "$LEGACY_FILE" <<'EOF'
+# Autoresearch Learnings
+
+- [2026-11-28] [VALIDATED] (loop-01) Legacy validated rule one
+- [2026-11-29] [DEAD_END] (loop-02) Legacy dead end two
+- [2026-11-30] [DECISION] (loop-03) Legacy decision three
+EOF
+
+Q_LEG=$(node "$LEARNINGS_JS" query "$LEGACY_FILE" --query "validated")
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.total !== 3 || d.matched !== 3) process.exit(1);
+if (!d.entries.some(e => e.id === null && e.scope === "*" && e.summary === "Legacy validated rule one")) process.exit(1);
+' "$Q_LEG" \
+  && pass "parseEntries/query backward-compatible with legacy 4-group lines" \
+  || fail "legacy 4-group parsing failed"
+
+APP_LEG=$(node "$LEARNINGS_JS" append "$LEGACY_FILE" --type CORRECTION --source loop-04 --summary "Always validate scope tokens")
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.status !== "appended" || d.id !== "L-004" || d.next_id !== 5 || d.total !== 4) process.exit(1);
+if (!d.entry.includes("[L-004] [CORRECTION] (loop-04) Always validate scope tokens")) process.exit(1);
+' "$APP_LEG" \
+  && pass "append on legacy file without next_id computes max(ids, len)+1 (L-004) and omits default * scope" \
+  || fail "append on legacy file failed"
+
+grep -q '<!-- next_id: 5 -->' "$LEGACY_FILE" \
+  && pass "next_id comment persisted in LEARNINGS.md" \
+  || fail "next_id comment missing"
+
+printf '\n--- learnings.mjs: scope validation, dedup, and antigravity compat ---\n'
+
+SCOPED_FILE="$TMP_ROOT/scoped/LEARNINGS.md"
+! node "$LEARNINGS_JS" append "$SCOPED_FILE" --type VALIDATED --source r1 --scope "bad scope" --summary "x" >/dev/null 2>&1 \
+  && ! node "$LEARNINGS_JS" append "$SCOPED_FILE" --type VALIDATED --source r1 --scope "bad]scope" --summary "x" >/dev/null 2>&1 \
+  && ! node "$LEARNINGS_JS" append "$SCOPED_FILE" --type VALIDATED --source r1 --scope "" --summary "x" >/dev/null 2>&1 \
+  && pass "invalid --scope (whitespace, ']', empty) rejected with non-zero exit" \
+  || fail "invalid --scope was not rejected"
+
+S1=$(node "$LEARNINGS_JS" append "$SCOPED_FILE" --type VALIDATED --source r1 --scope "scripts/*.mjs" --summary "Use atomic rename on writes")
+S2=$(node "$LEARNINGS_JS" append "$SCOPED_FILE" --type VALIDATED --source r2 --scope "hooks/*.cjs" --summary "Use atomic rename on writes")
+S3=$(node "$LEARNINGS_JS" append "$SCOPED_FILE" --type VALIDATED --source r3 --scope "*" --summary "Use atomic rename on writes")
+S_DUP=$(node "$LEARNINGS_JS" append "$SCOPED_FILE" --type VALIDATED --source r4 --scope "scripts/*.mjs" --summary "  use   atomic rename on writes ")
+node -e '
+const s1 = JSON.parse(process.argv[1]);
+const s2 = JSON.parse(process.argv[2]);
+const s3 = JSON.parse(process.argv[3]);
+const sd = JSON.parse(process.argv[4]);
+if (s1.status !== "appended" || s2.status !== "appended" || s3.status !== "appended") process.exit(1);
+if (!s1.entry.includes("[scope:scripts/*.mjs]") || s3.entry.includes("[scope:")) process.exit(1);
+if (sd.status !== "duplicate" || sd.total !== 3) process.exit(1);
+' "$S1" "$S2" "$S3" "$S_DUP" \
+  && pass "dedup keys on (type, scope, normalized_summary) without cross-scope false positives" \
+  || fail "scope-aware dedup failed"
+
+ANTIGRAV_FILE="$TMP_ROOT/antigrav/LEARNINGS.md"
+A1=$(node "$LEARNINGS_JS" append "$ANTIGRAV_FILE" --type VALIDATED --source loop-261130-01 --summary "Hybrid BM25+reranker improved recall by +8%")
+A_DUP=$(node "$LEARNINGS_JS" append "$ANTIGRAV_FILE" --type VALIDATED --source loop-261130-02 --summary "hybrid bm25+reranker improved recall by +8%")
+A2=$(node "$LEARNINGS_JS" append "$ANTIGRAV_FILE" --type DEAD_END --source loop-261130-03 --summary "Increasing chunk size to 4096 hurt latency without recall gain")
+Q_AG=$(node "$LEARNINGS_JS" query "$ANTIGRAV_FILE" --query "reranker recall" --limit 1)
+node -e '
+const a1 = JSON.parse(process.argv[1]);
+const ad = JSON.parse(process.argv[2]);
+const a2 = JSON.parse(process.argv[3]);
+const q = JSON.parse(process.argv[4]);
+if (a1.status !== "appended" || ad.status !== "duplicate" || a2.total !== 2) process.exit(1);
+if (q.matched !== 1 || !q.entries[0].summary.includes("BM25+reranker")) process.exit(1);
+' "$A1" "$A_DUP" "$A2" "$Q_AG" \
+  && pass "backward-compatible query --query --limit 1 matches test-antigravity.sh contract" \
+  || fail "test-antigravity.sh compatibility failed"
+
+printf '\n--- learnings.mjs: os.tmpdir() locking, stale recovery, concurrency ---\n'
+
+CONC_FILE="$TMP_ROOT/conc/LEARNINGS.md"
+mkdir -p "$(dirname "$CONC_FILE")"
+touch "$CONC_FILE"
+LOCK_PATH=$(node -e '
+const crypto = require("crypto");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const real = fs.realpathSync(process.argv[1]);
+const hash = crypto.createHash("sha256").update(real).digest("hex");
+process.stdout.write(path.join(os.tmpdir(), `ar-learnings-${hash}.lock`));
+' "$CONC_FILE")
+
+# Pre-create a stale lockfile (>30s old) in os.tmpdir()
+node -e '
+const fs = require("fs");
+const p = process.argv[1];
+const staleMs = Date.now() - 35000;
+fs.writeFileSync(p, JSON.stringify({ pid: 999999, token: "stale-tok", timestamp: staleMs }), "utf8");
+const past = new Date(staleMs);
+fs.utimesSync(p, past, past);
+' "$LOCK_PATH"
+
+STALE_RES=$(node "$LEARNINGS_JS" append "$CONC_FILE" --type VALIDATED --source stale-test --summary "Recovered from stale lock")
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.status !== "appended" || d.id !== "L-001") process.exit(1);
+' "$STALE_RES" && [[ ! -e "$LOCK_PATH" && ! -e "$(dirname "$CONC_FILE")/.learnings.lock" ]] \
+  && pass "stale (>30s) lock in os.tmpdir() recovered and cleaned up with zero repo .learnings.lock" \
+  || fail "stale lock recovery failed"
+
+# Concurrent writers stress test (6 parallel processes)
+PIDS=()
+for i in 1 2 3 4 5 6; do
+  node "$LEARNINGS_JS" append "$CONC_FILE" --type VALIDATED --source "worker-$i" --summary "Concurrent insight number $i" >/dev/null &
+  PIDS+=($!)
+done
+ALL_OK=0
+for pid in "${PIDS[@]}"; do
+  wait "$pid" || ALL_OK=1
+done
+
+node -e '
+const fs = require("fs");
+const text = fs.readFileSync(process.argv[1], "utf8");
+const ids = [...text.matchAll(/\[(L-\d+)\]/g)].map(m => m[1]);
+const uniq = new Set(ids);
+if (ids.length !== 7 || uniq.size !== 7) process.exit(1);
+if (!text.includes("<!-- next_id: 8 -->")) process.exit(1);
+' "$CONC_FILE" && [[ "$ALL_OK" == "0" && ! -e "$LOCK_PATH" && ! -e "$(dirname "$CONC_FILE")/.learnings.lock" ]] \
+  && pass "6 concurrent appends serialized cleanly via os.tmpdir() lock with monotonic IDs L-001..L-007" \
+  || fail "concurrent append locking failed"
+
+printf '\n--- learnings.mjs: safe --resolve-origin in linked worktree ---\n'
+
+ORIGIN_REPO="$TMP_ROOT/origin-repo"
+WT_DIR="$TMP_ROOT/linked-wt"
+mkdir -p "$ORIGIN_REPO/autoresearch"
+git -C "$ORIGIN_REPO" init -q
+git -C "$ORIGIN_REPO" config user.name test
+git -C "$ORIGIN_REPO" config user.email test@example.com
+echo "# Autoresearch Learnings" > "$ORIGIN_REPO/autoresearch/LEARNINGS.md"
+git -C "$ORIGIN_REPO" add -A
+git -C "$ORIGIN_REPO" commit -qm init
+git -C "$ORIGIN_REPO" worktree add -q -b feat-mem "$WT_DIR"
+
+# Without --resolve-origin: writes to worktree file
+NO_ORIG=$(node "$LEARNINGS_JS" append "$WT_DIR/autoresearch/LEARNINGS.md" --type VALIDATED --source wt-local --summary "Worktree local only")
+# With --resolve-origin on <wt>/autoresearch/LEARNINGS.md: redirects to origin repo
+WITH_ORIG=$(node "$LEARNINGS_JS" append "$WT_DIR/autoresearch/LEARNINGS.md" --resolve-origin --type VALIDATED --source coord --summary "Redirected to origin repo")
+# With --resolve-origin on arbitrary explicit path: NEVER hijacks
+EXT_PATH="$TMP_ROOT/external/LEARNINGS.md"
+EXT_RES=$(node "$LEARNINGS_JS" append "$EXT_PATH" --resolve-origin --type VALIDATED --source ext --summary "External path stays external")
+# With --resolve-origin on non-standard path inside worktree: NEVER hijacks
+WT_OTHER="$WT_DIR/notes/LEARNINGS.md"
+WT_OTHER_RES=$(node "$LEARNINGS_JS" append "$WT_OTHER" --resolve-origin --type VALIDATED --source other --summary "Non-autoresearch path inside worktree stays local")
+
+grep -q "Worktree local only" "$WT_DIR/autoresearch/LEARNINGS.md" \
+  && ! grep -q "Redirected to origin repo" "$WT_DIR/autoresearch/LEARNINGS.md" \
+  && grep -q "Redirected to origin repo" "$ORIGIN_REPO/autoresearch/LEARNINGS.md" \
+  && [[ -f "$EXT_PATH" && -f "$WT_OTHER" ]] \
+  && ! grep -q "External path stays external" "$ORIGIN_REPO/autoresearch/LEARNINGS.md" \
+  && ! grep -q "Non-autoresearch path" "$ORIGIN_REPO/autoresearch/LEARNINGS.md" \
+  && pass "--resolve-origin strictly redirects <worktree>/autoresearch/LEARNINGS.md without hijacking /tmp or other paths" \
+  || fail "--resolve-origin path guard failed"
+
+printf '\n--- learnings.mjs: CJK token budget, pinned <=40%%, scope tiering, BM25 ---\n'
+
+BUDGET_FILE="$TMP_ROOT/budget/LEARNINGS.md"
+# Unrelated scope correction (should NOT be pinned for scripts/learnings.mjs)
+node "$LEARNINGS_JS" append "$BUDGET_FILE" --type CORRECTION --source r1 --scope "docs/*.md" --summary "Docs only correction should not pin for scripts" >/dev/null
+# Wildcard correction (tier 1)
+node "$LEARNINGS_JS" append "$BUDGET_FILE" --type CORRECTION --source r2 --scope "*" --summary "Global wildcard correction rule" >/dev/null
+# Glob matching dead-end (tier 2)
+node "$LEARNINGS_JS" append "$BUDGET_FILE" --type DEAD_END --source r3 --scope "scripts/*.mjs" --summary "Scripts glob dead end warning" >/dev/null
+# Exact scope correction (tier 3)
+node "$LEARNINGS_JS" append "$BUDGET_FILE" --type CORRECTION --source r4 --scope "scripts/learnings.mjs" --summary "Exact file correction must pin first" >/dev/null
+# Long CJK correction to test <=40% pin cap (40 CJK chars ~ 60 tokens + header ~ 18 tokens = ~78 tokens)
+CJK_STR="中文测试长规则提示用于验证令牌预算限制与置顶上限约束必须严格生效不超标"
+node "$LEARNINGS_JS" append "$BUDGET_FILE" --type CORRECTION --source r5 --scope "scripts/learnings.mjs" --summary "$CJK_STR$CJK_STR" >/dev/null
+# Validated entries for BM25 fill
+node "$LEARNINGS_JS" append "$BUDGET_FILE" --type VALIDATED --source r6 --scope "scripts/learnings.mjs" --summary "BM25 ranking with scope bonus selects relevant validated rule" >/dev/null
+node "$LEARNINGS_JS" append "$BUDGET_FILE" --type VALIDATED --source r7 --scope "other/*.py" --summary "Unrelated python rule" >/dev/null
+
+BEFORE_HASH=$(shasum -a 256 "$BUDGET_FILE" | awk '{print $1}')
+Q_BUDGET=$(node "$LEARNINGS_JS" query "$BUDGET_FILE" --scope "scripts/learnings.mjs" --query "BM25 scope" --max-tokens 250)
+AFTER_HASH=$(shasum -a 256 "$BUDGET_FILE" | awk '{print $1}')
+
+[[ "$BEFORE_HASH" == "$AFTER_HASH" ]] \
+  && pass "query performs zero writes on LEARNINGS.md" \
+  || fail "query modified LEARNINGS.md"
+
+node -e '
+const d = JSON.parse(process.argv[1]);
+// max_tokens = 250 => pin budget = floor(250 * 0.4) = 100
+if (d.pinned_tokens > 100) process.exit(1);
+if (d.total_tokens_est > 250) process.exit(1);
+if (d.pinned_tokens <= 0) process.exit(1);
+const pinned = d.entries.filter(e => e.pinned);
+if (pinned.length === 0) process.exit(1);
+// Must not pin docs/*.md
+if (pinned.some(e => e.scope === "docs/*.md")) process.exit(1);
+// First pinned entry must be exact scope match (tier 3)
+if (pinned[0].scope !== "scripts/learnings.mjs" || pinned[0].scope_tier !== 3) process.exit(1);
+// BM25 + scope bonus entry should be present in non-pinned fill
+if (!d.entries.some(e => !e.pinned && e.summary.includes("BM25 ranking"))) process.exit(1);
+' "$Q_BUDGET" \
+  && pass "query enforces <=40% pinned sub-budget, CJK token cap, exact>glob>* ordering, and BM25 fill" \
+  || fail "query budget/pinning/ranking assertions failed"
+
+printf '\n--- learnings.mjs: supersede & deterministic consolidate ---\n'
+
+META_FILE="$TMP_ROOT/meta/LEARNINGS.md"
+node "$LEARNINGS_JS" append "$META_FILE" --type VALIDATED --source m1 --summary "Old threshold 0.5 works" >/dev/null
+node "$LEARNINGS_JS" append "$META_FILE" --type CORRECTION --source m2 --summary "Threshold 0.7 replaces 0.5" >/dev/null
+node "$LEARNINGS_JS" append "$META_FILE" --type DECISION --source m3 --summary "Keep holdout isolated" >/dev/null
+# Manually inject a normalized duplicate of L-003 (older date) to simulate pre-dedup history
+cat >> "$META_FILE" <<'EOF'
+- [2026-12-08] [L-004] [DECISION] (m4)   keep   holdout   isolated
+EOF
+
+! node "$LEARNINGS_JS" supersede "$META_FILE" --id L-001 --by L-999 >/dev/null 2>&1 \
+  && ! node "$LEARNINGS_JS" supersede "$META_FILE" --id L-001 --by L-001 >/dev/null 2>&1 \
+  && pass "supersede validates both IDs exist and rejects self-supersede" \
+  || fail "supersede validation failed"
+
+SUP_RES=$(node "$LEARNINGS_JS" supersede "$META_FILE" --id L-001 --by L-002)
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.status !== "superseded" || !d.entry.endsWith("[superseded_by:L-002]")) process.exit(1);
+' "$SUP_RES" \
+  && pass "supersede appends [superseded_by:L-002] preserving original line" \
+  || fail "supersede output failed"
+
+Q_SUP=$(node "$LEARNINGS_JS" query "$META_FILE" --query "threshold")
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.superseded_filtered !== 1) process.exit(1);
+if (d.entries.some(e => e.id === "L-001")) process.exit(1);
+if (!d.entries.some(e => e.id === "L-002")) process.exit(1);
+' "$Q_SUP" \
+  && pass "query filters out superseded_by entries and reports superseded_filtered" \
+  || fail "query superseded filtering failed"
+
+# Dry-run consolidate must not mutate files
+META_HASH_BEFORE=$(shasum -a 256 "$META_FILE" | awk '{print $1}')
+DRY_RES=$(node "$LEARNINGS_JS" consolidate "$META_FILE")
+META_HASH_AFTER=$(shasum -a 256 "$META_FILE" | awk '{print $1}')
+[[ "$META_HASH_BEFORE" == "$META_HASH_AFTER" && ! -e "$(dirname "$META_FILE")/LEARNINGS-archive.md" ]] \
+  && node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.applied !== false || d.duplicates_folded !== 1 || d.superseded_archived !== 1 || d.kept !== 2) process.exit(1);
+' "$DRY_RES" \
+  && pass "consolidate dry-run previews folded duplicates & archived entries with zero writes" \
+  || fail "consolidate dry-run failed"
+
+# Apply consolidation
+APPLY_RES=$(node "$LEARNINGS_JS" consolidate "$META_FILE" --apply)
+node -e '
+const fs = require("fs");
+const d = JSON.parse(process.argv[1]);
+if (d.status !== "consolidated" || d.applied !== true || d.duplicates_folded !== 1 || d.superseded_archived !== 1 || d.kept !== 2 || d.next_id !== 5) process.exit(1);
+const text = fs.readFileSync(process.argv[2], "utf8");
+const i2 = text.indexOf("[L-002]");
+const i4 = text.indexOf("[L-004]");
+if (i2 < 0 || i4 < 0 || i2 >= i4) process.exit(1);
+' "$APPLY_RES" "$META_FILE" \
+  && grep -q '\[L-001\]' "$(dirname "$META_FILE")/LEARNINGS-archive.md" \
+  && ! grep -q '\[L-001\]' "$META_FILE" \
+  && ! grep -q '\[L-003\]' "$META_FILE" \
+  && grep -q '\[L-004\]' "$META_FILE" \
+  && grep -q '\[L-002\]' "$META_FILE" \
+  && pass "consolidate --apply folds duplicates (keeps newest L-004 in original order), archives L-001, preserves active L-002" \
+  || fail "consolidate --apply failed"
+
+# Next append after consolidation must NOT reuse archived/folded IDs
+AFTER_CONSOL=$(node "$LEARNINGS_JS" append "$META_FILE" --type VALIDATED --source m5 --summary "Post consolidation entry")
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.status !== "appended" || d.id !== "L-005" || d.next_id !== 6) process.exit(1);
+' "$AFTER_CONSOL" \
+  && pass "subsequent append after consolidate --apply assigns L-005 without reusing archived IDs" \
+  || fail "monotonic next_id after consolidate failed"
+
+# Also test --resolve-origin on supersede and consolidate --apply from linked worktree
+WT_SUP=$(node "$LEARNINGS_JS" append "$WT_DIR/autoresearch/LEARNINGS.md" --resolve-origin --type CORRECTION --source coord2 --summary "Replaces first entry")
+SUP_WT_RES=$(node "$LEARNINGS_JS" supersede "$WT_DIR/autoresearch/LEARNINGS.md" --resolve-origin --id L-001 --by L-002)
+CON_WT_RES=$(node "$LEARNINGS_JS" consolidate "$WT_DIR/autoresearch/LEARNINGS.md" --resolve-origin --apply)
+[[ -f "$ORIGIN_REPO/autoresearch/LEARNINGS-archive.md" ]] \
+  && grep -q '\[L-001\]' "$ORIGIN_REPO/autoresearch/LEARNINGS-archive.md" \
+  && ! grep -q '\[L-001\]' "$ORIGIN_REPO/autoresearch/LEARNINGS.md" \
+  && grep -q '\[L-002\]' "$ORIGIN_REPO/autoresearch/LEARNINGS.md" \
+  && pass "supersede & consolidate --apply support --resolve-origin into originRepoRoot" \
+  || fail "supersede/consolidate --resolve-origin failed"
+
+printf '\n--- knowledge-loop.md documentation check ---\n'
+grep -q 'CORRECTION' "$KNOWLEDGE_LOOP_MD" \
+  && grep -q 'scope:<glob>' "$KNOWLEDGE_LOOP_MD" \
+  && grep -q '800' "$KNOWLEDGE_LOOP_MD" \
+  && grep -q '320' "$KNOWLEDGE_LOOP_MD" \
+  && grep -q '\-\-resolve-origin' "$KNOWLEDGE_LOOP_MD" \
+  && grep -q 'supersede' "$KNOWLEDGE_LOOP_MD" \
+  && grep -q 'consolidate.*--apply' "$KNOWLEDGE_LOOP_MD" \
+  && pass "knowledge-loop.md documents all Upgrade 2 & metabolic loop contracts" \
+  || fail "knowledge-loop.md missing required documentation"
+
+printf '\nSummary: %d passed, %d failed (total %d)\n' "$PASS" "$FAIL" "$TOTAL"
+[[ "$FAIL" -eq 0 ]]

@@ -383,31 +383,360 @@ function evaluateGuardRules(rules, metricsMap) {
   return { passed: allPassed, details, summary };
 }
 
-function extractExistingFilesFromCmd(cmd, repoRoot) {
-  if (!cmd || typeof cmd !== 'string') return [];
-  const tokens = [];
-  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
-  let match;
-  while ((match = re.exec(cmd)) !== null) {
-    const tok = match[1] ?? match[2] ?? match[3];
-    if (tok) tokens.push(tok);
+function splitShellSegments(cmd) {
+  const segments = [];
+  let cur = '';
+  let q = '';
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (q === "'") {
+      cur += ch;
+      if (ch === "'") q = '';
+      continue;
+    }
+    if (ch === '\\' && i + 1 < cmd.length) {
+      cur += ch + cmd[i + 1];
+      i++;
+      continue;
+    }
+    if (q === '"') {
+      cur += ch;
+      if (ch === '"') q = '';
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      q = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === ';' || ch === '|' || ch === '&' || ch === '\n' || ch === '(' || ch === ')') {
+      if (cur.trim()) segments.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
   }
-  const found = [];
-  for (const tok of tokens) {
-    if (tok.startsWith('-') || tok.includes('://')) continue;
-    const candidate = path.isAbsolute(tok) ? tok : path.resolve(repoRoot, tok);
-    try {
-      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-        const rel = toPosix(path.relative(repoRoot, candidate));
-        if (rel && !rel.startsWith('..')) {
-          found.push(rel);
+  if (cur.trim()) segments.push(cur.trim());
+  return segments;
+}
+
+function tokenizeShellWords(str) {
+  const tokens = [];
+  let cur = '';
+  let hasToken = false;
+  let quoted = false;
+  let q = '';
+  const flush = () => {
+    if (hasToken) tokens.push({ text: cur, quoted });
+    cur = '';
+    hasToken = false;
+    quoted = false;
+  };
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (q === "'") {
+      if (ch === "'") q = '';
+      else cur += ch;
+      hasToken = true;
+      quoted = true;
+      continue;
+    }
+    if (q === '"') {
+      if (ch === '\\' && i + 1 < str.length) {
+        const nxt = str[i + 1];
+        if (nxt === '"' || nxt === '\\' || nxt === '$' || nxt === '`') {
+          cur += nxt;
+          i++;
+        } else {
+          cur += ch + nxt;
+          i++;
         }
+        hasToken = true;
+        quoted = true;
+        continue;
       }
-    } catch {
-      // ignore
+      if (ch === '"') {
+        q = '';
+      } else {
+        cur += ch;
+      }
+      hasToken = true;
+      quoted = true;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < str.length) {
+      cur += str[i + 1];
+      i++;
+      hasToken = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      q = ch;
+      hasToken = true;
+      quoted = true;
+      continue;
+    }
+    if (/[\s;|&()<>]/.test(ch)) {
+      flush();
+      continue;
+    }
+    cur += ch;
+    hasToken = true;
+  }
+  flush();
+  return tokens;
+}
+
+function extractCommandSubstitutions(cmd) {
+  const subs = [];
+  let q = '';
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (q === "'") {
+      if (ch === "'") q = '';
+      continue;
+    }
+    if (ch === '\\' && i + 1 < cmd.length) {
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      q = q === '"' ? '' : '"';
+      continue;
+    }
+    if (ch === '`') {
+      let j = i + 1;
+      while (j < cmd.length && cmd[j] !== '`') {
+        if (cmd[j] === '\\' && j + 1 < cmd.length) j++;
+        j++;
+      }
+      subs.push(cmd.slice(i + 1, j));
+      i = j;
+      continue;
+    }
+    if (ch === '$' && cmd[i + 1] === '(') {
+      let depth = 1;
+      let j = i + 2;
+      let innerQ = '';
+      while (j < cmd.length && depth > 0) {
+        const c = cmd[j];
+        if (innerQ === "'") {
+          if (c === "'") innerQ = '';
+        } else if (c === '\\' && j + 1 < cmd.length) {
+          j++;
+        } else if (innerQ === '"') {
+          if (c === '"') innerQ = '';
+        } else if (c === "'" || c === '"') {
+          innerQ = c;
+        } else if (c === '(') {
+          depth++;
+        } else if (c === ')') {
+          depth--;
+          if (depth === 0) break;
+        }
+        j++;
+      }
+      subs.push(cmd.slice(i + 2, j));
+      i = j;
     }
   }
-  return Array.from(new Set(found));
+  return subs;
+}
+
+/**
+ * Pure-JS in-process safety screen for verifier/guard/holdout commands.
+ * Allows legitimate env var references ($VIRTUAL_ENV, $PWD, etc.) while
+ * refusing destructive shell patterns, remote pipe-to-shell, credential exfil,
+ * and dangerous eval invocations.
+ */
+function screenCommandJs(cmd, depth = 0) {
+  if (!cmd || typeof cmd !== 'string') return { ok: true };
+  if (depth > 5) return { ok: false, reason: 'nested-shell-depth-exceeded' };
+  if (/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/.test(cmd) || /\\\r?\n/.test(cmd)) {
+    return { ok: false, reason: 'control-character-or-line-continuation' };
+  }
+
+  const bare = cmd
+    .replace(/["'\\]/g, '')
+    .replace(/\$\{IFS\}/g, ' ')
+    .replace(/\$IFS/g, ' ');
+
+  if (/:\(\)\s*\{[^}]*:\s*\|\s*:|:\(\)\{/.test(cmd) || /:\(\)\{/.test(bare)) {
+    return { ok: false, reason: 'fork-bomb' };
+  }
+
+  if (/\bsk-(?:proj-|ant-|[A-Za-z0-9_-]{16,})/.test(cmd)) {
+    return { ok: false, reason: 'credential-pattern-sk' };
+  }
+  if (/\bgh[pousr]_[A-Za-z0-9_]{20,}/.test(cmd)) {
+    return { ok: false, reason: 'credential-pattern-ghp' };
+  }
+  if (/\bAKIA[0-9A-Z]{16}\b/.test(cmd)) {
+    return { ok: false, reason: 'credential-pattern-akia' };
+  }
+  if (/BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY/.test(cmd)) {
+    return { ok: false, reason: 'credential-pattern-private-key' };
+  }
+  if (/(\/etc\/(?:passwd|shadow)|\.ssh\/id_(?:rsa|ed25519|ecdsa)|\.aws\/credentials)/.test(bare)) {
+    return { ok: false, reason: 'sensitive-credential-file-access' };
+  }
+
+  if (/(?:^|[\s;|&(){`$<>])(?:[^\s;|&(){`$<>]*\/)?rm(?:\s|[;|&()<>]|$)/.test(bare)) {
+    const hasRec = /(?:^|\s)-[a-zA-Z]*[rR]|(?:^|\s)--recursive\b/.test(bare);
+    const hasForce = /(?:^|\s)-[a-zA-Z]*[fF]|(?:^|\s)--force\b/.test(bare);
+    if (hasRec && hasForce) {
+      const dangerousRmTarget = /(?:^|\s)(?:\/+(?:\*|\s|[;|&]|$)|~(?:\/|\s|[;|&]|$)|\$(?:\{HOME\}|HOME)(?:\/|\s|[;|&]|$)|\/(?:bin|boot|dev|etc|home|lib|lib64|opt|proc|root|sbin|sys|usr|var|System|Users|Applications)(?:\/|\s|[;|&]|$)|\.\.?(?:\/|\s|[;|&]|$))/;
+      if (dangerousRmTarget.test(bare)) {
+        return { ok: false, reason: 'destructive-rm' };
+      }
+    }
+  }
+
+  if (/(?:^|[\s;|&(){`$<>])(?:[^\s;|&(){`$<>]*\/)?(?:mkfs(?:\.[a-z0-9]+)?|mke2fs)(?:\s|[;|&()<>]|$)/.test(bare)) {
+    return { ok: false, reason: 'destructive-mkfs' };
+  }
+  if (/(?:^|[\s;|&(){`$<>])(?:[^\s;|&(){`$<>]*\/)?dd(?:\s|[;|&()<>]|$)/.test(bare) && /\bof=\/dev\/(?!null\b|stdout\b|stderr\b|stdin\b|fd\/)/.test(bare)) {
+    return { ok: false, reason: 'destructive-dd-dev' };
+  }
+  if (/(?:of=|>\s*)\/dev\/(?:sd|hd|vd|nvme|disk|mapper|loop|xvd|mmcblk|md|dm-)/.test(bare)) {
+    return { ok: false, reason: 'raw-device-write' };
+  }
+  if (/(?:^|[\s;|&(){`$<>])(?:[^\s;|&(){`$<>]*\/)?find(?:\s|[;|&()<>]|$)/.test(bare) && /\s-delete(?:\s|[;|&()<>]|$)/.test(bare)) {
+    return { ok: false, reason: 'destructive-find-delete' };
+  }
+  if (/(?:^|[\s;|&(){`$<>])(?:[^\s;|&(){`$<>]*\/)?shred(?:\s|[;|&()<>]|$)/.test(bare)) {
+    return { ok: false, reason: 'destructive-shred' };
+  }
+  if (/(?:^|[\s;|&(){`$<>])(?:[^\s;|&(){`$<>]*\/)?chmod(?:\s|[;|&()<>]|$)/.test(bare)
+      && /(?:\s|^)(?:-R|--recursive)(?:\s|$)/.test(bare)
+      && (/(?:\s|^)(?:777|a\+rwx)\s+\/(?:\s|$|[;|&])/.test(bare) || /(?:\s|^)(?:000|00|0)\s/.test(bare))) {
+    return { ok: false, reason: 'destructive-chmod' };
+  }
+
+  if (/(?:curl|wget)[^|]*\|\s*(?:(?:sudo|doas|env|exec|command|nohup|time)(?:\s+[^\s|]+)*\s+)?(?:[^\s/]*\/)*(?:sh|bash|zsh|dash|fish|ksh|python[0-9.]*|perl|ruby|node|php)(?:\s|[;|&()<>]|$)/.test(bare)) {
+    return { ok: false, reason: 'remote-pipe-to-shell' };
+  }
+  if (/(?:curl|wget)[^|]*\|.*xargs.*\s(?:[^\s/]*\/)*(?:sh|bash|zsh|dash|ksh|python[0-9.]*|perl|ruby|node|php)(?:\s|[;|&()<>]|$)/.test(bare)) {
+    return { ok: false, reason: 'remote-xargs-to-shell' };
+  }
+  if (/(?:sh|bash|zsh|dash|fish|ksh|python[0-9.]*|perl|ruby|node|php|source|\.)\s+(?:<\s*)?<\(\s*(?:curl|wget)/.test(bare)) {
+    return { ok: false, reason: 'remote-process-substitution' };
+  }
+  if (/\|\s*(?:[^\s/]*\/)*(?:nc|ncat|netcat)(?:\s|[;|&()<>]|$)/.test(bare)) {
+    return { ok: false, reason: 'netcat-pipe' };
+  }
+
+  const segments = splitShellSegments(cmd);
+  for (const seg of segments) {
+    const toks = tokenizeShellWords(seg);
+    let idx = 0;
+    while (idx < toks.length) {
+      const t = toks[idx].text;
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) { idx++; continue; }
+      const base = path.posix.basename(t);
+      if (['sudo', 'doas', 'env', 'exec', 'command', 'builtin', 'nohup', 'time', 'nice'].includes(base)) {
+        idx++;
+        while (idx < toks.length && toks[idx].text.startsWith('-')) idx++;
+        continue;
+      }
+      break;
+    }
+    if (idx < toks.length) {
+      const cmdWord = toks[idx].text;
+      const cmdBase = path.posix.basename(cmdWord);
+      if (cmdBase === 'eval') {
+        return { ok: false, reason: 'dangerous-eval' };
+      }
+      if (['sh', 'bash', 'zsh', 'dash', 'ksh'].includes(cmdBase)) {
+        for (let j = idx + 1; j < toks.length - 1; j++) {
+          if (/^-[a-zA-Z]*c[a-zA-Z]*$/.test(toks[j].text)) {
+            const innerRes = screenCommandJs(toks[j + 1].text, depth + 1);
+            if (!innerRes.ok) return innerRes;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  const subCmds = extractCommandSubstitutions(cmd);
+  for (const sub of subCmds) {
+    const subRes = screenCommandJs(sub, depth + 1);
+    if (!subRes.ok) return subRes;
+  }
+
+  return { ok: true };
+}
+
+/**
+ * Extract existing file references from a shell command, distinguishing
+ * repo-relative files from out-of-repo external tool/fixture files.
+ * Handles space-containing quoted paths, `--flag=path` tokens, and compound
+ * quoted subcommands (e.g. `bash -c "..."`).
+ */
+function extractCommandFileRefs(cmd, repoRoot) {
+  const repoFiles = new Set();
+  const externalFiles = new Set();
+  if (!cmd || typeof cmd !== 'string') {
+    return { repoFiles: [], externalFiles: [] };
+  }
+  const repoRootReal = realpathSafe(repoRoot);
+
+  function tryRegisterCandidate(rawCandidate) {
+    if (!rawCandidate || typeof rawCandidate !== 'string') return false;
+    if (rawCandidate.startsWith('-') || rawCandidate.includes('://')) return false;
+    const candidate = path.isAbsolute(rawCandidate) ? rawCandidate : path.resolve(repoRoot, rawCandidate);
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        const relDirect = toPosix(path.relative(repoRoot, candidate));
+        if (relDirect && !relDirect.startsWith('..') && !path.isAbsolute(relDirect)) {
+          repoFiles.add(relDirect);
+          return true;
+        }
+        const candReal = realpathSafe(candidate);
+        const relReal = toPosix(path.relative(repoRootReal, candReal));
+        if (relReal && !relReal.startsWith('..') && !path.isAbsolute(relReal)) {
+          repoFiles.add(relReal);
+          return true;
+        }
+        externalFiles.add(toPosix(candReal));
+        return true;
+      }
+    } catch {
+      // ignore stat/access errors
+    }
+    return false;
+  }
+
+  function walk(text, depth) {
+    if (!text || depth > 5) return;
+    const tokens = tokenizeShellWords(text);
+    for (const { text: tok, quoted } of tokens) {
+      if (!tok) continue;
+      const matchedIntact = tryRegisterCandidate(tok);
+      const eqIdx = tok.indexOf('=');
+      if (eqIdx > 0) {
+        let rhs = tok.slice(eqIdx + 1);
+        if ((rhs.startsWith('"') && rhs.endsWith('"')) || (rhs.startsWith("'") && rhs.endsWith("'"))) {
+          rhs = rhs.slice(1, -1);
+        }
+        tryRegisterCandidate(rhs);
+      }
+      if (!matchedIntact && (quoted || /[\s;|&()<>]/.test(tok)) && /[\s;|&()=<>]/.test(tok)) {
+        walk(tok, depth + 1);
+      }
+    }
+  }
+
+  walk(cmd, 0);
+  return {
+    repoFiles: Array.from(repoFiles),
+    externalFiles: Array.from(externalFiles),
+  };
+}
+
+function extractExistingFilesFromCmd(cmd, repoRoot) {
+  return extractCommandFileRefs(cmd, repoRoot).repoFiles;
 }
 
 const DEFAULT_BOOLEAN_FLAGS = new Set([
@@ -418,6 +747,7 @@ const DEFAULT_BOOLEAN_FLAGS = new Set([
   'no-sim',
   'no-fork',
   'force',
+  'force-eval',
   'skip-holdout',
   'skip-baseline-holdout',
   'publish-sim',
@@ -460,6 +790,8 @@ const SUBCOMMAND_HELP = {
     '  --fork-after <N>             Trigger fork-and-flush after N consecutive non-keep iterations (default: 5)',
     '  --early-stop-after <N>       Signal early_stop after N consecutive non-keep when no forks left (default: 8)',
     '  --post-fork-stop-after <N>   Signal early_stop after N consecutive non-keep post-fork (default: 3)',
+    '  --execution-mode <mode>      swarm | auto-serial | user-serial | host-fallback | multi-track-sharded | unspecified',
+    '  --serial-reason <text>       Required when --execution-mode auto-serial; reason for serial downgrade',
     '  --allow-dirty                Allow starting on dirty tracked files (locks pre-existing edits)',
   ],
   'check-scope': [
@@ -487,6 +819,7 @@ const SUBCOMMAND_HELP = {
     '  --no-commit                  Skip git commit on keep',
     '  --no-rollback                Skip automatic rollback on discard/fail',
     '  --no-sim                     Skip recording attempt into sim-memory.json',
+    '  --force-eval                 Bypass full-Scope SHA-256 duplicate-hash deduplication',
   ],
   'fork-prep': [
     'Usage: rsi-gate.mjs fork-prep --manifest <path> [options]',
@@ -952,6 +1285,127 @@ function buildForkPrepArgs(manifest, opts = {}) {
   };
 }
 
+const TEST_SKIP_MARKER_RE = /\b(?:it|describe|test)\.(?:skip|only)\b|\b(?:xit|xdescribe)\s*\(|@pytest\.mark\.skip\b|\bpytest\.skip\s*\(/;
+const ASSERTION_STMT_RE = /(?:^\s*assert\s+(?!from\b)|(?:^|[^\w.-])(?:assert(?:\.[A-Za-z_]+)?|self\.assert[A-Za-z_]*|expect|pytest\.raises|assert_eq!|assert_ne!|assert!)\s*\()/;
+const TEST_BLOCK_START_RE = /(?:^\s*(?:async\s+)?def\s+test_|\b(?:it|test|describe)\s*\()/;
+const TRIVIAL_RETURN_RE = /^\s*return\s+(?:true|false|True|False|0|1)\s*;?\s*(?:#.*|\/\/.*)?$/;
+const PYTHON_PASS_RE = /^\s*pass\s*(?:#.*)?$/;
+const TEST_FILE_PATH_RE = /(?:^|\/)(?:tests?|__tests__|specs?)\/|(?:\.|_)(?:test|spec)\.[a-z0-9]+$/i;
+
+function detectAntiGamingWarningsFromDiff(diffText, changedFiles = []) {
+  const warnings = [];
+  const diffStr = String(diffText || '');
+  const seenFiles = new Set((changedFiles || []).map(toPosix).filter(Boolean));
+
+  const skipHits = [];
+  const stubHits = [];
+  let removedAssertions = 0;
+  let addedAssertions = 0;
+  let addedTestBlocks = 0;
+
+  let currentFile = '';
+  let inPythonFuncCtx = false;
+  let recentAddedPyDef = false;
+
+  for (const rawLine of diffStr.split(/\r?\n/)) {
+    if (rawLine.startsWith('diff --git ')) {
+      inPythonFuncCtx = false;
+      recentAddedPyDef = false;
+      continue;
+    }
+    if (rawLine.startsWith('+++ ')) {
+      const target = rawLine.slice(4).trim();
+      if (target !== '/dev/null') {
+        currentFile = toPosix(target.startsWith('b/') ? target.slice(2) : target);
+        if (currentFile) seenFiles.add(currentFile);
+      }
+      inPythonFuncCtx = false;
+      recentAddedPyDef = false;
+      continue;
+    }
+    if (rawLine.startsWith('--- ')) {
+      const src = rawLine.slice(4).trim();
+      if (src !== '/dev/null') {
+        const f = toPosix(src.startsWith('a/') ? src.slice(2) : src);
+        if (f) seenFiles.add(f);
+      }
+      continue;
+    }
+    if (rawLine.startsWith('@@')) {
+      const ctx = rawLine.replace(/^@@[^@]*@@\s*/, '');
+      inPythonFuncCtx = /\b(?:async\s+)?def\s+[A-Za-z_][A-Za-z0-9_]*/.test(ctx);
+      recentAddedPyDef = false;
+      continue;
+    }
+    if (rawLine.startsWith('+')) {
+      const body = rawLine.slice(1);
+      if (TEST_SKIP_MARKER_RE.test(body)) {
+        skipHits.push({ file: currentFile || 'unknown', line: body.trim().slice(0, 120) });
+      }
+      if (ASSERTION_STMT_RE.test(body)) {
+        addedAssertions += 1;
+      }
+      if (TEST_BLOCK_START_RE.test(body)) {
+        addedTestBlocks += 1;
+      }
+      if (/^\s*(?:async\s+)?def\s+[A-Za-z_][A-Za-z0-9_]*/.test(body)) {
+        recentAddedPyDef = true;
+      }
+      if (TRIVIAL_RETURN_RE.test(body)) {
+        stubHits.push({ file: currentFile || 'unknown', line: body.trim().slice(0, 120) });
+      } else if (
+        PYTHON_PASS_RE.test(body) &&
+        (!currentFile || currentFile.endsWith('.py')) &&
+        (inPythonFuncCtx || recentAddedPyDef)
+      ) {
+        stubHits.push({ file: currentFile || 'unknown', line: 'pass' });
+      }
+      continue;
+    }
+    if (rawLine.startsWith('-')) {
+      const body = rawLine.slice(1);
+      if (ASSERTION_STMT_RE.test(body)) {
+        removedAssertions += 1;
+      }
+    }
+  }
+
+  if (skipHits.length > 0) {
+    const files = Array.from(new Set(skipHits.map((h) => h.file)));
+    warnings.push({
+      type: 'test_skip_marker_added',
+      count: skipHits.length,
+      files,
+      detail: `Added ${skipHits.length} test-skip/only marker(s) in ${files.join(', ')}`,
+    });
+  }
+
+  if (removedAssertions >= 3 && addedAssertions === 0) {
+    warnings.push({
+      type: 'assertion_deletion_without_replacement',
+      removed_assertions: removedAssertions,
+      added_assertions: addedAssertions,
+      detail: `Removed ${removedAssertions} assertion(s) without adding replacement assertions`,
+    });
+  }
+
+  const hasTestChanges =
+    addedTestBlocks > 0 ||
+    addedAssertions > 0 ||
+    Array.from(seenFiles).some((f) => TEST_FILE_PATH_RE.test(f));
+  if (stubHits.length > 0 && !hasTestChanges) {
+    const files = Array.from(new Set(stubHits.map((h) => h.file)));
+    warnings.push({
+      type: 'trivial_stub_return_added',
+      count: stubHits.length,
+      files,
+      detail: `Added ${stubHits.length} trivial constant/stub return(s) (${stubHits.map((h) => h.line).slice(0, 3).join('; ')}) without accompanying tests`,
+    });
+  }
+
+  return warnings;
+}
+
 function inspectCandidateDiff(manifest, changedFiles, trackedChanged, newUntracked) {
   const repoRoot = manifest.repo_root;
   const tracked = Array.isArray(trackedChanged) ? trackedChanged : [];
@@ -988,19 +1442,26 @@ function inspectCandidateDiff(manifest, changedFiles, trackedChanged, newUntrack
   }
 
   let untrackedText = '';
+  let untrackedSyntheticDiff = '';
   for (const rel of untracked) {
     const abs = path.resolve(repoRoot, rel);
     try {
       if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
         const content = fs.readFileSync(abs, 'utf8');
-        const lineCount = content ? content.split(/\r?\n/).length : 0;
-        linesAdded += lineCount;
+        const lines = content ? content.split(/\r?\n/) : [];
+        linesAdded += lines.length;
         untrackedText += '\n' + content.slice(0, 20000);
+        untrackedSyntheticDiff += `\n+++ b/${toPosix(rel)}\n` + lines.map((l) => `+${l}`).join('\n');
       }
     } catch {
       // ignore binary/unreadable
     }
   }
+
+  const antiGamingWarnings = detectAntiGamingWarningsFromDiff(
+    `${diffBody}\n${untrackedSyntheticDiff}`,
+    changedFiles
+  );
 
   return {
     changed_files: Array.isArray(changedFiles) ? changedFiles : [],
@@ -1009,6 +1470,7 @@ function inspectCandidateDiff(manifest, changedFiles, trackedChanged, newUntrack
     total_changed_lines: linesAdded + linesDeleted,
     touched_symbols: Array.from(touchedSymbols).slice(0, 20),
     diff_text: `${diffBody}\n${untrackedText}`,
+    anti_gaming_warnings: antiGamingWarnings,
   };
 }
 
@@ -1272,6 +1734,9 @@ function computeVerifyFingerprint(manifest) {
     .update(JSON.stringify({
       verify_cmd: manifest.verify_cmd || '',
       protected_hashes: manifest.protected_hashes || {},
+      ...(Object.keys(manifest.external_tool_hashes || {}).length > 0
+        ? { external_tool_hashes: manifest.external_tool_hashes }
+        : {}),
     }))
     .digest('hex')
     .slice(0, 16);
@@ -1579,24 +2044,114 @@ function unregisterWorktreeRun(originRepoRoot, runDirAbs) {
   }
 }
 
+function verifyManifestHashes(manifest) {
+  const repoRoot = manifest.repo_root;
+  const tampered = [];
+  for (const [relPath, expectedSha] of Object.entries(manifest.protected_hashes || {})) {
+    const absPath = path.resolve(repoRoot, relPath);
+    const actual = sha256File(absPath);
+    if (actual !== expectedSha) {
+      tampered.push({ path: relPath, expected: expectedSha, actual });
+    }
+  }
+  for (const [absPosix, expectedSha] of Object.entries(manifest.external_tool_hashes || {})) {
+    const actual = sha256File(absPosix);
+    if (actual !== expectedSha) {
+      tampered.push({ path: absPosix, expected: expectedSha, actual, external: true });
+    }
+  }
+  return tampered;
+}
+
+/**
+ * Deterministically hash the full contents of all tracked + untracked files
+ * matching `scopeGlobs` (no 20,000-char slice truncation).
+ */
+function computeScopeFilesHash(repoRoot, scopeGlobs, runDirRel) {
+  const res = spawnSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], {
+    cwd: repoRoot,
+    encoding: 'buffer',
+    maxBuffer: 20 * 1024 * 1024,
+  });
+  if (res.status !== 0) {
+    throw new Error(`git ls-files failed: ${(res.stderr || '').toString('utf8').trim()}`);
+  }
+  const buf = res.stdout || Buffer.alloc(0);
+  const candidates = [];
+  let start = 0;
+  for (let i = 0; i < buf.length; i++) {
+    if (buf[i] === 0) {
+      const raw = buf.subarray(start, i).toString('utf8');
+      start = i + 1;
+      const rel = toPosix(raw);
+      if (!rel || isIgnoredMetaPath(rel, runDirRel)) continue;
+      if (!matchesAnyGlob(rel, scopeGlobs)) continue;
+      const abs = path.resolve(repoRoot, rel);
+      try {
+        if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+          candidates.push(rel);
+        }
+      } catch {
+        // ignore unreadable
+      }
+    }
+  }
+  const uniqueSorted = Array.from(new Set(candidates)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const hash = crypto.createHash('sha256');
+  for (const rel of uniqueSorted) {
+    const abs = path.resolve(repoRoot, rel);
+    const content = fs.readFileSync(abs);
+    hash.update(`${rel}\0${content.length}\0`);
+    hash.update(content);
+  }
+  return {
+    scope_hash: hash.digest('hex'),
+    file_count: uniqueSorted.length,
+  };
+}
+
+function seenHashesPathForRun(runDirAbs) {
+  return path.join(runDirAbs, 'seen-hashes.json');
+}
+
+function loadSeenHashes(runDirAbs) {
+  const fp = seenHashesPathForRun(runDirAbs);
+  if (!fs.existsSync(fp)) return { version: '1.0.0', entries: [] };
+  try {
+    const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'));
+    if (parsed && Array.isArray(parsed.entries)) {
+      return { version: parsed.version || '1.0.0', entries: parsed.entries };
+    }
+    if (Array.isArray(parsed)) {
+      return { version: '1.0.0', entries: parsed };
+    }
+  } catch {
+    // ignore corrupt/empty sidecar and start clean
+  }
+  return { version: '1.0.0', entries: [] };
+}
+
+function recordSeenHash(runDirAbs, entry) {
+  const data = loadSeenHashes(runDirAbs);
+  const filtered = data.entries.filter(
+    (e) => !(e && e.base_sha === entry.base_sha && e.scope_hash === entry.scope_hash)
+  );
+  filtered.push(entry);
+  data.entries = filtered;
+  const fp = seenHashesPathForRun(runDirAbs);
+  fs.mkdirSync(path.dirname(fp), { recursive: true });
+  const tmpPath = `${fp}.tmp.${process.pid}`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmpPath, fp);
+}
+
 function computeScopeCheck(manifest) {
   const repoRoot = manifest.repo_root;
   const runDirRel = toPosix(manifest.run_dir);
   const initialUntracked = loadInitialUntracked(manifest);
   const initialDirty = manifest.initial_tracked_dirty || {};
 
-  const tamperedFiles = [];
-  for (const [relPath, expectedSha] of Object.entries(manifest.protected_hashes || {})) {
-    const absPath = path.resolve(repoRoot, relPath);
-    const currentSha = sha256File(absPath);
-    if (currentSha !== expectedSha) {
-      tamperedFiles.push({
-        path: relPath,
-        expected: expectedSha,
-        actual: currentSha,
-      });
-    }
-  }
+  const tamperedFiles = verifyManifestHashes(manifest);
 
   const st = gitStatusPorcelain(repoRoot);
   const trackedChanged = st.trackedChanged.filter((f) => {
@@ -1695,6 +2250,7 @@ function cmdInit(argv) {
       'guard', 'guard-metric', 'protect', 'holdout', 'holdout-cmd', 'dataset',
       'policy', 'carry-sim', 'timeout', 'iterations', 'allow-dirty',
       'no-fork', 'fork-after', 'early-stop-after', 'post-fork-stop-after',
+      'execution-mode', 'serial-reason',
     ],
   });
   if (flags.help) {
@@ -1717,6 +2273,41 @@ function cmdInit(argv) {
   const tier = flags.tier || 'L2_GATED';
   if (!['L1_AUTO', 'L2_GATED'].includes(tier)) {
     die(`Invalid --tier: ${tier} (must be L1_AUTO or L2_GATED)`);
+  }
+
+  const validExecutionModes = [
+    'swarm',
+    'auto-serial',
+    'user-serial',
+    'host-fallback',
+    'multi-track-sharded',
+    'unspecified',
+  ];
+  const executionMode = flags['execution-mode']
+    ? String(flags['execution-mode']).trim()
+    : 'unspecified';
+  if (!validExecutionModes.includes(executionMode)) {
+    die(
+      `Invalid --execution-mode: ${executionMode} (must be one of ${validExecutionModes.join(', ')})`
+    );
+  }
+  const serialReason = flags['serial-reason'] !== undefined
+    ? String(flags['serial-reason']).trim()
+    : null;
+  if (executionMode === 'auto-serial' && !serialReason) {
+    die('--serial-reason is required when --execution-mode is auto-serial');
+  }
+
+  const maxIterations = Number(flags.iterations ?? 20);
+  const isSingleFileScope = scope.length === 1 && !/[*?[\]{}]/.test(scope[0]);
+  let autoScale = { eligible: false, reason: null };
+  if (Number.isFinite(maxIterations) && maxIterations <= 5) {
+    autoScale = { eligible: true, reason: 'iterations <= 5' };
+  } else if (isSingleFileScope && Number.isFinite(maxIterations) && maxIterations <= 8) {
+    autoScale = {
+      eligible: true,
+      reason: 'single-file scope with iterations <= 8 (apply auto-serial if Verify < 60s)',
+    };
   }
 
   const cwd = process.cwd();
@@ -1761,19 +2352,57 @@ function cmdInit(argv) {
   const confirmSeeds = splitListValues(flags['confirm-seeds'], ',');
   const holdoutCmd = flags['holdout-cmd'] ? String(flags['holdout-cmd']).trim() : null;
 
-  const cmdRefs = [
-    ...extractExistingFilesFromCmd(flags.verify, repoRoot),
-    ...extractExistingFilesFromCmd(flags.confirm, repoRoot),
-    ...extractExistingFilesFromCmd(flags.guard, repoRoot),
-    ...extractExistingFilesFromCmd(holdoutCmd, repoRoot),
-  ];
-  const protectPaths = Array.from(new Set([...explicitProtect.map(toPosix), ...cmdRefs]));
+  for (const [label, cmdVal] of [
+    ['verify', flags.verify],
+    ['confirm', flags.confirm],
+    ['guard', flags.guard],
+    ['holdout-cmd', holdoutCmd],
+  ]) {
+    if (cmdVal) {
+      const scr = screenCommandJs(cmdVal);
+      if (!scr.ok) {
+        die(`Refused unsafe --${label} command (${scr.reason}): ${cmdVal}`);
+      }
+    }
+  }
+
+  const cmdRepoRefs = [];
+  const cmdExtRefs = [];
+  for (const cmdVal of [flags.verify, flags.confirm, flags.guard, holdoutCmd]) {
+    const refs = extractCommandFileRefs(cmdVal, repoRoot);
+    cmdRepoRefs.push(...refs.repoFiles);
+    cmdExtRefs.push(...refs.externalFiles);
+  }
   const protectedHashes = {};
-  for (const rel of protectPaths) {
-    const abs = path.resolve(repoRoot, rel);
+  const externalToolHashes = {};
+
+  for (const rel of Array.from(new Set(cmdRepoRefs))) {
+    const h = sha256File(path.resolve(repoRoot, rel));
+    if (h) protectedHashes[rel] = h;
+  }
+  for (const absPosix of Array.from(new Set(cmdExtRefs))) {
+    const h = sha256File(absPosix);
+    if (h) externalToolHashes[absPosix] = h;
+  }
+
+  for (const rawProt of explicitProtect) {
+    let abs = path.isAbsolute(rawProt) ? rawProt : path.resolve(repoRoot, rawProt);
+    if (!fs.existsSync(abs) && !path.isAbsolute(rawProt)) {
+      const fromCwd = path.resolve(cwd, rawProt);
+      if (fs.existsSync(fromCwd)) abs = fromCwd;
+    }
     const h = sha256File(abs);
-    if (!h) die(`Protected verifier file does not exist or is not a file: ${rel}`);
-    protectedHashes[rel] = h;
+    if (!h) die(`Protected verifier file does not exist or is not a file: ${rawProt}`);
+    const relDirect = toPosix(path.relative(repoRoot, abs));
+    const absReal = realpathSafe(abs);
+    const relReal = toPosix(path.relative(repoRoot, absReal));
+    if (relDirect && !relDirect.startsWith('..') && !path.isAbsolute(relDirect)) {
+      protectedHashes[relDirect] = h;
+    } else if (relReal && !relReal.startsWith('..') && !path.isAbsolute(relReal)) {
+      protectedHashes[relReal] = h;
+    } else {
+      externalToolHashes[toPosix(absReal)] = h;
+    }
   }
 
   const moduleName = flags.module || toPosix(scope[0]).split('/')[0].replace(/[*?]/g, '') || 'module';
@@ -1809,6 +2438,7 @@ function cmdInit(argv) {
     guard_cmd: flags.guard || null,
     guard_metric_rules: guardMetricRules,
     protected_hashes: protectedHashes,
+    external_tool_hashes: externalToolHashes,
     holdout_patterns: holdoutPatterns,
     holdout_cmd: holdoutCmd,
     holdout_result: null,
@@ -1816,7 +2446,9 @@ function cmdInit(argv) {
     initial_untracked_file: initialUntrackedFile,
     initial_untracked_count: initialUntracked.length,
     timeout_sec: Number(flags.timeout ?? 300),
-    max_iterations: Number(flags.iterations ?? 20),
+    max_iterations: maxIterations,
+    execution_mode: executionMode,
+    serial_reason: serialReason || null,
     loop_control: {
       fork_enabled: forkEnabled,
       fork_after: forkEnabled ? Math.max(0, Number(flags['fork-after'] ?? 5)) : 0,
@@ -1902,8 +2534,14 @@ function cmdInit(argv) {
         sim_carried: simCarried,
         ...(simCarryMatchMode ? { sim_carry_match_mode: simCarryMatchMode, sim_carry_source: sim.carried_from?.source_sim } : {}),
         sim_problems_count: sim.problems.length,
+        execution_mode: executionMode,
+        ...(serialReason ? { serial_reason: serialReason } : {}),
+        auto_scale_eligible: autoScale.eligible,
+        ...(autoScale.reason ? { auto_scale_reason: autoScale.reason } : {}),
         protected_count: Object.keys(protectedHashes).length,
         protected_hashes: protectedHashes,
+        external_tool_count: Object.keys(externalToolHashes).length,
+        external_tool_hashes: externalToolHashes,
         ...(originRepoRoot ? { origin_repo_root: originRepoRoot } : {}),
       },
       null,
@@ -1937,7 +2575,7 @@ function cmdEvaluate(argv) {
     repeatableKeys: ['predict-buckets', 'predict-cases'],
     allowedKeys: [
       'manifest', 'baseline', 'iteration', 'from-sha', 'description', 'no-commit',
-      'no-rollback', 'no-sim', 'problem-id', 'problem-name', 'action',
+      'no-rollback', 'no-sim', 'force-eval', 'problem-id', 'problem-name', 'action',
       'predict-buckets', 'predict-cases',
     ],
   });
@@ -2096,8 +2734,11 @@ function cmdEvaluate(argv) {
     process.exit(isBaseline ? 1 : 0);
   }
 
+  let candidateBaseSha = null;
+  let scopeHash = null;
   if (!isBaseline) {
     if (!manifest.incumbent) die('No baseline recorded yet. Run evaluate --baseline first.');
+    candidateBaseSha = manifest.incumbent.sha;
     const headRes = runGit(['rev-parse', 'HEAD'], manifest.repo_root);
     const actualHead = headRes.status === 0 ? headRes.stdout.trim() : '';
     if (actualHead !== manifest.incumbent.sha) {
@@ -2152,6 +2793,42 @@ function cmdEvaluate(argv) {
         die(`Unknown --problem-id: ${problemIdFlag}`);
       }
     }
+
+    const scopeDigest = computeScopeFilesHash(manifest.repo_root, manifest.scope, toPosix(manifest.run_dir));
+    scopeHash = scopeDigest.scope_hash;
+    if (!flags['force-eval']) {
+      const seenData = loadSeenHashes(runDirAbs);
+      const dupEntry = seenData.entries.find(
+        (e) => e && e.base_sha === candidateBaseSha && e.scope_hash === scopeHash && e.status !== 'crash'
+      );
+      if (dupEntry) {
+        if (!noRollback) performRollback(manifest);
+        const lc = updateLoopControl(manifest, 'discard');
+        saveManifest(manifestPath, manifest);
+        const dupDesc = `[duplicate-scope-hash] duplicate of iter ${dupEntry.iteration} (${scopeHash.slice(0, 12)}) | ${description}`;
+        appendTsvRow(tsvPath, [iteration, nowIso, '-', '-', '0', 'skip', 'skip', '-', 'discard', dupDesc]);
+        console.log(
+          JSON.stringify(
+            {
+              status: 'discard',
+              duplicate_of_iteration: dupEntry.iteration,
+              scope_hash: scopeHash,
+              iteration,
+              loop_control: lc,
+              ...(lc.recommended_action === 'trigger_fork'
+                ? {
+                    fork_prep_cmd: `node scripts/rsi-gate.mjs fork-prep --manifest ${toPosix(path.join(manifest.run_dir, 'rsi-manifest.json'))}`,
+                    fork_args: buildForkPrepArgs(manifest),
+                  }
+                : {}),
+            },
+            null,
+            2
+          )
+        );
+        process.exit(0);
+      }
+    }
   }
 
   const changedFilesSnapshot = scopeCheck.changed_files || [];
@@ -2170,7 +2847,21 @@ function cmdEvaluate(argv) {
   const consistencyWarnings = diffInfo
     ? checkDiffClaimConsistency(description, diffInfo)
     : [];
+  const antiGamingWarnings = diffInfo
+    ? (diffInfo.anti_gaming_warnings || [])
+    : [];
   const metricBeforeSnapshot = manifest.incumbent ? manifest.incumbent.metric : null;
+
+  function maybeRecordSeen(status) {
+    if (isBaseline || !scopeHash || !candidateBaseSha) return;
+    recordSeenHash(runDirAbs, {
+      base_sha: candidateBaseSha,
+      scope_hash: scopeHash,
+      iteration,
+      status,
+      timestamp: nowIso,
+    });
+  }
 
   function maybeRecordSim(status, { commitSha = null, metricAfter = null, deltaVal = null, confirmVal = null, currDiagnostics = null } = {}) {
     if (isBaseline || noSim || !SIM_RECORD_STATUSES.has(status)) return null;
@@ -2215,6 +2906,7 @@ function cmdEvaluate(argv) {
   const vRun = runShellCmd(manifest.verify_cmd, manifest.repo_root, manifest.timeout_sec);
   if (vRun.status !== 0 || vRun.timedOut) {
     if (!isBaseline && !noRollback) performRollback(manifest);
+    maybeRecordSeen('crash');
     appendTsvRow(tsvPath, [iteration, nowIso, '-', '-', '-', '-', 'fail', '-', 'crash', description]);
     console.log(
       JSON.stringify(
@@ -2236,6 +2928,7 @@ function cmdEvaluate(argv) {
   const vParsed = parseEvalOutput(vRun.stdout);
   if (!vParsed.ok || vParsed.metric === null) {
     if (!isBaseline && !noRollback) performRollback(manifest);
+    maybeRecordSeen('metric-error');
     appendTsvRow(tsvPath, [iteration, nowIso, '-', '-', '-', '-', 'fail', '-', 'metric-error', description]);
     console.log(
       JSON.stringify(
@@ -2262,6 +2955,7 @@ function cmdEvaluate(argv) {
 
   if (!isBaseline && (delta <= 0 || delta < manifest.min_delta)) {
     if (!noRollback) performRollback(manifest);
+    maybeRecordSeen('discard');
     const simUpdate = maybeRecordSim('discard', {
       metricAfter: metric,
       deltaVal: delta,
@@ -2281,6 +2975,7 @@ function cmdEvaluate(argv) {
           diagnostics: vParsed.diagnostics,
           ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
           ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
+          anti_gaming_warnings: antiGamingWarnings,
           ...loopExtras,
           ...(simUpdate ? { sim_update: simUpdate } : {}),
         },
@@ -2330,12 +3025,13 @@ function cmdEvaluate(argv) {
       if (anySeedFailed) {
         if (!isBaseline && !noRollback) performRollback(manifest);
         const stLabel = isBaseline ? 'crash' : 'discard-noise';
+        maybeRecordSeen(stLabel);
         const simUpdate = stLabel === 'discard-noise'
           ? maybeRecordSim('discard-noise', { metricAfter: metric, deltaVal: delta, currDiagnostics: vParsed.diagnostics })
           : null;
         const loopExtras = !isBaseline ? finishNonBaselineControl('discard-noise') : {};
         appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', stLabel, description]);
-        console.log(JSON.stringify({ status: stLabel, stage: 'confirm-multi-seed', iteration, metric, delta, detail: failDetail, ...loopExtras, ...(simUpdate ? { sim_update: simUpdate } : {}) }, null, 2));
+        console.log(JSON.stringify({ status: stLabel, stage: 'confirm-multi-seed', iteration, metric, delta, detail: failDetail, ...(!isBaseline ? { anti_gaming_warnings: antiGamingWarnings } : {}), ...loopExtras, ...(simUpdate ? { sim_update: simUpdate } : {}) }, null, 2));
         process.exit(isBaseline ? 1 : 0);
       }
 
@@ -2354,6 +3050,7 @@ function cmdEvaluate(argv) {
         const passesSigma = stddev === 0 ? cDelta > 0 : cDelta >= 1.5 * stddev;
         if (!passesMin || !passesSigma) {
           if (!noRollback) performRollback(manifest);
+          maybeRecordSeen('discard-noise');
           const simUpdate = maybeRecordSim('discard-noise', {
             metricAfter: metric,
             deltaVal: delta,
@@ -2379,6 +3076,7 @@ function cmdEvaluate(argv) {
                 incumbent_confirm_metric: manifest.incumbent.confirm_metric,
                 ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
                 ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
+                anti_gaming_warnings: antiGamingWarnings,
                 ...loopExtras,
                 ...(simUpdate ? { sim_update: simUpdate } : {}),
               },
@@ -2394,6 +3092,7 @@ function cmdEvaluate(argv) {
       if (cRun.status !== 0 || cRun.timedOut) {
         if (!isBaseline && !noRollback) performRollback(manifest);
         const stLabel = isBaseline ? 'crash' : 'discard-noise';
+        maybeRecordSeen(stLabel);
         const simUpdate = stLabel === 'discard-noise'
           ? maybeRecordSim('discard-noise', { metricAfter: metric, deltaVal: delta, currDiagnostics: vParsed.diagnostics })
           : null;
@@ -2409,6 +3108,7 @@ function cmdEvaluate(argv) {
               delta,
               timed_out: cRun.timedOut,
               stderr_tail: cRun.stderr.slice(-1200),
+              ...(!isBaseline ? { anti_gaming_warnings: antiGamingWarnings } : {}),
               ...loopExtras,
               ...(simUpdate ? { sim_update: simUpdate } : {}),
             },
@@ -2440,6 +3140,7 @@ function cmdEvaluate(argv) {
 
       if (!confirmPassed) {
         if (!isBaseline && !noRollback) performRollback(manifest);
+        maybeRecordSeen('discard-noise');
         const simUpdate = !isBaseline
           ? maybeRecordSim('discard-noise', { metricAfter: metric, deltaVal: delta, confirmVal: confirmMetric, currDiagnostics: vParsed.diagnostics })
           : null;
@@ -2457,6 +3158,7 @@ function cmdEvaluate(argv) {
               incumbent_confirm_metric: manifest.incumbent ? manifest.incumbent.confirm_metric : null,
               ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
               ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
+              ...(!isBaseline ? { anti_gaming_warnings: antiGamingWarnings } : {}),
               ...loopExtras,
               ...(simUpdate ? { sim_update: simUpdate } : {}),
             },
@@ -2498,6 +3200,7 @@ function cmdEvaluate(argv) {
 
   if (!guardOk) {
     if (!isBaseline && !noRollback) performRollback(manifest);
+    maybeRecordSeen('guard-fail');
     const simUpdate = !isBaseline
       ? maybeRecordSim('guard-fail', { metricAfter: metric, deltaVal: delta, confirmVal: confirmMetric, currDiagnostics: vParsed.diagnostics })
       : null;
@@ -2515,6 +3218,7 @@ function cmdEvaluate(argv) {
           guard_rules: rulesEval.details,
           ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
           ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
+          ...(!isBaseline ? { anti_gaming_warnings: antiGamingWarnings } : {}),
           ...loopExtras,
           ...(simUpdate ? { sim_update: simUpdate } : {}),
         },
@@ -2597,6 +3301,7 @@ function cmdEvaluate(argv) {
   };
   const lcKeep = updateLoopControl(manifest, 'keep');
   saveManifest(manifestPath, manifest);
+  maybeRecordSeen('keep');
   const simUpdate = maybeRecordSim('keep', {
     commitSha,
     metricAfter: metric,
@@ -2621,6 +3326,7 @@ function cmdEvaluate(argv) {
         diagnostics: vParsed.diagnostics,
         ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
         ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
+        anti_gaming_warnings: antiGamingWarnings,
         loop_control: lcKeep,
         ...(simUpdate ? { sim_update: simUpdate } : {}),
       },
@@ -3142,22 +3848,28 @@ function cmdCriticPacket(argv) {
   const headRes = runGit(['rev-parse', 'HEAD'], manifest.repo_root);
   const actualHead = headRes.status === 0 ? headRes.stdout.trim() : '';
 
-  const tamperedFiles = [];
+  const tamperedFiles = verifyManifestHashes(manifest);
   const verifierSources = [];
   let remainingVerifierBudget = maxVerifierChars;
-  for (const [relPath, expectedSha] of Object.entries(manifest.protected_hashes || {})) {
-    const absPath = path.resolve(manifest.repo_root, relPath);
+  const verifierEntries = [
+    ...Object.entries(manifest.protected_hashes || {}).map(([relPath]) => ({
+      label: relPath,
+      absPath: path.resolve(manifest.repo_root, relPath),
+    })),
+    ...Object.entries(manifest.external_tool_hashes || {}).map(([absPosix]) => ({
+      label: absPosix,
+      absPath: absPosix,
+    })),
+  ];
+  for (const { label, absPath } of verifierEntries) {
     const actualSha = sha256File(absPath);
-    if (actualSha !== expectedSha) {
-      tamperedFiles.push({ path: relPath, expected: expectedSha, actual: actualSha });
-    }
     if (fs.existsSync(absPath) && remainingVerifierBudget > 0) {
       try {
         const raw = fs.readFileSync(absPath, 'utf8');
         const truncated = raw.length > remainingVerifierBudget;
         const content = truncated ? raw.slice(0, remainingVerifierBudget) + '\n... [VERIFIER EXCERPT TRUNCATED] ...' : raw;
         remainingVerifierBudget = Math.max(0, remainingVerifierBudget - content.length);
-        verifierSources.push({ path: relPath, sha256: actualSha, content, truncated });
+        verifierSources.push({ path: label, sha256: actualSha, content, truncated });
       } catch {
         // ignore unreadable
       }
@@ -3173,9 +3885,16 @@ function cmdCriticPacket(argv) {
   let diffStat = '';
   let diffBody = '';
   let diffTruncated = false;
+  let antiGamingWarnings = [];
   if (baseSha !== incSha) {
     diffStat = (runGit(['diff', '--stat', `${baseSha}..${incSha}`], manifest.repo_root).stdout || '').trim();
-    diffBody = runGit(['diff', `${baseSha}..${incSha}`], manifest.repo_root).stdout || '';
+    const rawDiffBody = runGit(['diff', `${baseSha}..${incSha}`], manifest.repo_root).stdout || '';
+    const changedFilesRes = runGit(['diff', '--name-only', `${baseSha}..${incSha}`], manifest.repo_root);
+    const changedFilesList = changedFilesRes.status === 0
+      ? (changedFilesRes.stdout || '').split(/\r?\n/).map(toPosix).filter(Boolean)
+      : [];
+    antiGamingWarnings = detectAntiGamingWarningsFromDiff(rawDiffBody, changedFilesList);
+    diffBody = rawDiffBody;
     if (diffBody.length > maxDiffChars) {
       diffBody = diffBody.slice(0, maxDiffChars) + '\n\n... [DIFF TRUNCATED DUE TO SIZE] ...\n';
       diffTruncated = true;
@@ -3186,6 +3905,7 @@ function cmdCriticPacket(argv) {
     JSON.stringify(
       {
         ok: true,
+        status: tamperedFiles.length > 0 ? 'verifier-tampered' : 'ok',
         manifest_summary: {
           goal: manifest.goal,
           module: manifest.module,
@@ -3208,6 +3928,7 @@ function cmdCriticPacket(argv) {
         verifier_integrity_ok: tamperedFiles.length === 0,
         tampered_files: tamperedFiles,
         verifier_sources: verifierSources,
+        anti_gaming_warnings: antiGamingWarnings,
         tsv_tail: tsvTail,
         diff_stat: diffStat,
         diff_body: diffBody,
@@ -3237,14 +3958,8 @@ function generateBrief(manifest, opts = {}) {
   const tsvPath = path.join(runDirAbs, 'rsi-results.tsv');
   const outPath = opts.out ? path.resolve(opts.out) : path.join(runDirAbs, 'promotion-brief.md');
 
-  // Re-verify protected evaluator SHA256 hashes
-  const tampered = [];
-  for (const [relPath, expectedSha] of Object.entries(manifest.protected_hashes || {})) {
-    const actual = sha256File(path.resolve(manifest.repo_root, relPath));
-    if (actual !== expectedSha) {
-      tampered.push({ path: relPath, expected: expectedSha, actual });
-    }
-  }
+  // Re-verify protected & external evaluator SHA256 hashes
+  const tampered = verifyManifestHashes(manifest);
   const verifierIntegrityOk = tampered.length === 0;
 
   // Parse TSV ledger
@@ -3294,6 +4009,9 @@ function generateBrief(manifest, opts = {}) {
   linesOut.push(`- **Goal**: ${manifest.goal}`);
   linesOut.push(`- **Status**: \`${manifest.status || 'active'}\`${manifest.closed_at ? ` (closed at \`${manifest.closed_at}\`)` : ''}`);
   linesOut.push(`- **Autonomy Tier**: \`${manifest.tier}\``);
+  if (manifest.execution_mode && manifest.execution_mode !== 'unspecified') {
+    linesOut.push(`- **Execution Mode**: \`${manifest.execution_mode}\`${manifest.serial_reason ? ` (${manifest.serial_reason})` : ''}`);
+  }
   linesOut.push(`- **Branch**: \`${manifest.branch}\``);
   linesOut.push(`- **Commit Range**: \`${String(base.sha).slice(0, 12)}\` → \`${String(inc.sha).slice(0, 12)}\``);
   linesOut.push(`- **Verifier SHA256 Integrity**: ${verifierIntegrityOk ? 'PASS (all locked evaluators untouched)' : `FAIL (${tampered.map((t) => t.path).join(', ')})`}`);
@@ -3562,13 +4280,7 @@ function cmdFinalize(argv) {
   const { manifestPath, manifest } = loadManifest(flags.manifest);
   const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
 
-  const tampered = [];
-  for (const [relPath, expectedSha] of Object.entries(manifest.protected_hashes || {})) {
-    const actual = sha256File(path.resolve(manifest.repo_root, relPath));
-    if (actual !== expectedSha) {
-      tampered.push({ path: relPath, expected: expectedSha, actual });
-    }
-  }
+  const tampered = verifyManifestHashes(manifest);
   if (tampered.length > 0 && !flags.force) {
     console.log(
       JSON.stringify(

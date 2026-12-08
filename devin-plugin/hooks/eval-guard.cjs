@@ -11,6 +11,8 @@ const {
   isEnabled,
   readStdinJson,
   getProjectDir,
+  realpathSafe,
+  resolveGitWorktreeContext,
   findActiveRun,
   extractToolPaths,
   emitPass,
@@ -18,6 +20,14 @@ const {
 } = require('./lib/devin-hook-utils.cjs');
 
 const HOOK_NAME = 'eval-guard';
+const CONTROL_PLANE_FILES = new Set([
+  'rsi-manifest.json',
+  'rsi-results.tsv',
+  'sim-memory.json',
+  'initial-untracked.json',
+  'swarm-state.json',
+  'swarm-board.jsonl'
+]);
 const DEFAULT_PROTECTED_RE = /(^|[\/_-])(holdout|heldout|ground[-_]?truth|golden|eval[-_]?set|test[-_]?labels)([\/._-]|$)/i;
 const READ_TOOLS = new Set(['read', 'notebook_read', 'grep', 'glob', 'find_file_by_name']);
 const WRITE_TOOLS = new Set(['write', 'edit', 'notebook_edit', 'apply_patch']);
@@ -84,6 +94,10 @@ function matchesHoldout(relPath, patterns) {
   for (const raw of patterns || []) {
     const p = toPosix(raw);
     if (!p) continue;
+    if (p.endsWith('/**')) {
+      const prefix = p.slice(0, -3);
+      if (norm === prefix || norm.startsWith(prefix + '/')) return true;
+    }
     if (p.includes('*') || p.includes('?')) {
       if (globToRegExp(p).test(norm)) return true;
     } else if (norm === p || lower.includes(p.toLowerCase())) {
@@ -110,17 +124,9 @@ function isProtectedEvalPath(filePath) {
   return false;
 }
 
-function realpathSafe(p) {
-  const abs = path.resolve(p);
-  try {
-    return fs.realpathSync(abs);
-  } catch {
-    const parent = path.dirname(abs);
-    if (parent && parent !== abs) {
-      return path.join(realpathSafe(parent), path.basename(abs));
-    }
-    return abs;
-  }
+function isInsideDir(absTarget, absRoot) {
+  const rel = toPosix(path.relative(absRoot, absTarget));
+  return Boolean(rel && rel !== '..' && !rel.startsWith('../') && !path.isAbsolute(rel));
 }
 
 function normalizeRunDirRel(manifest, repoRoot) {
@@ -147,11 +153,46 @@ function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
     return null;
   }
 
-  const repoRoot = realpathSafe(manifest.repo_root || cwd);
+  const manifestRepoRoot = realpathSafe(manifest.repo_root || cwd);
+  const originRepoRoot = manifest.origin_repo_root ? realpathSafe(manifest.origin_repo_root) : null;
+  const absActiveDir = realpathSafe(activeDir);
+  const wtCtx = resolveGitWorktreeContext(cwd);
   const absTarget = path.isAbsolute(targetPath)
     ? realpathSafe(targetPath)
     : realpathSafe(path.resolve(cwd, targetPath));
-  const relTarget = toPosix(path.relative(repoRoot, absTarget));
+
+  // Protect control-plane files under the active run directory even if effectiveRoot differs.
+  if (WRITE_TOOLS.has(toolName) && isInsideDir(absTarget, absActiveDir)) {
+    const base = path.basename(absTarget);
+    if (CONTROL_PLANE_FILES.has(base)) {
+      return {
+        action: 'block',
+        reason: `Autoresearch RSI control-plane guard: '${base}' is managed exclusively by rsi-gate.mjs / swarm-ctl.mjs and cannot be hand-edited. Set AR_DISABLE_EVAL_GUARD=1 to override.`
+      };
+    }
+  }
+
+  const wtMatchesOrigin = Boolean(
+    wtCtx &&
+      wtCtx.isLinkedWorktree &&
+      (wtCtx.originRepoRoot === manifestRepoRoot ||
+        (originRepoRoot && wtCtx.originRepoRoot === originRepoRoot))
+  );
+
+  // Check linked worktree root before manifestRepoRoot because swarm worktrees
+  // reside under <manifestRepoRoot>/.autoresearch-worktrees/<run>/<worker>.
+  let effectiveRoot = null;
+  if (wtMatchesOrigin && isInsideDir(absTarget, wtCtx.worktreeRoot)) {
+    effectiveRoot = wtCtx.worktreeRoot;
+  } else if (isInsideDir(absTarget, manifestRepoRoot)) {
+    effectiveRoot = manifestRepoRoot;
+  } else if (originRepoRoot && isInsideDir(absTarget, originRepoRoot)) {
+    effectiveRoot = originRepoRoot;
+  } else {
+    return { action: 'pass' };
+  }
+
+  const relTarget = toPosix(path.relative(effectiveRoot, absTarget));
   if (!relTarget || relTarget.startsWith('..')) {
     return { action: 'pass' };
   }
@@ -159,7 +200,7 @@ function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
   const protectedHashes = manifest.protected_hashes || {};
   const isPinnedVerifier = Object.prototype.hasOwnProperty.call(protectedHashes, relTarget);
 
-  const runDirRel = normalizeRunDirRel(manifest, repoRoot);
+  const runDirRel = normalizeRunDirRel(manifest, manifestRepoRoot);
   const isRunSim = runDirRel && relTarget === `${runDirRel}/sim-memory.json`;
   const isPersistentSim = relTarget === 'autoresearch/sim' || relTarget.startsWith('autoresearch/sim/');
 
@@ -178,15 +219,10 @@ function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
 
   if (runDirRel && (relTarget === runDirRel || relTarget.startsWith(runDirRel + '/'))) {
     const base = path.posix.basename(relTarget);
-    if (
-      base === 'rsi-manifest.json' ||
-      base === 'rsi-results.tsv' ||
-      base === 'sim-memory.json' ||
-      base === 'initial-untracked.json'
-    ) {
+    if (CONTROL_PLANE_FILES.has(base)) {
       return {
         action: 'block',
-        reason: `Autoresearch RSI control-plane guard: '${relTarget}' is managed exclusively by rsi-gate.mjs and cannot be hand-edited. Set AR_DISABLE_EVAL_GUARD=1 to override.`
+        reason: `Autoresearch RSI control-plane guard: '${relTarget}' is managed exclusively by rsi-gate.mjs / swarm-ctl.mjs and cannot be hand-edited. Set AR_DISABLE_EVAL_GUARD=1 to override.`
       };
     }
     return { action: 'pass' };
@@ -197,7 +233,10 @@ function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
       reason: `Autoresearch RSI SIM-guard: '${relTarget}' is managed exclusively by 'rsi-gate.mjs sim publish' and cannot be hand-edited during an active RSI run. Set AR_DISABLE_EVAL_GUARD=1 to override.`
     };
   }
-  if (relTarget === 'autoresearch/LEARNINGS.md') {
+  if (
+    relTarget === 'autoresearch/LEARNINGS.md' ||
+    (originRepoRoot && absTarget === path.join(originRepoRoot, 'autoresearch', 'LEARNINGS.md'))
+  ) {
     return { action: 'pass' };
   }
 

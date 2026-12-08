@@ -125,6 +125,17 @@ try {
   }
 
   if (isRsiRun) {
+    const execMode = rsiManifest?.execution_mode;
+    if (execMode && execMode !== 'unspecified') {
+      const hasSwarmState = fs.existsSync(path.join(active.dir, 'swarm-state.json'));
+      if (execMode === 'swarm' && !hasSwarmState) {
+        parts.push('mode=swarm (WARN: swarm-state.json missing — init swarm-ctl.mjs & spawn native swarm)');
+      } else if (execMode === 'auto-serial' && rsiManifest?.serial_reason) {
+        parts.push(`mode=auto-serial (${String(rsiManifest.serial_reason).slice(0, 60)})`);
+      } else {
+        parts.push(`mode=${execMode}`);
+      }
+    }
     const lc = rsiManifest?.loop_control;
     if (lc && typeof lc === 'object') {
       if (Number(lc.consecutive_non_keep) > 0) {

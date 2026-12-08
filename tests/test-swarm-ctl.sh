@@ -322,5 +322,128 @@ OUT=$(node "$CTL" close --state "$STATE4" --reason nope) || RC=$?
 [[ "$RC" -eq 2 ]] && pass "invalid --reason exits 2" || fail "invalid --reason exits 2 (rc=$RC)"
 assert_js "$OUT" 'data.ok === false && data.error.includes("found_repro")' "invalid --reason error lists found_repro"
 
+printf '\n=== 12. hash-files & pre-submit (base_sha, scope_hash) deduplication ===\n'
+HASH_ROOT="$TMP_ROOT/hash_repo"
+mkdir -p "$HASH_ROOT/src/sub" "$HASH_ROOT/.git" "$HASH_ROOT/node_modules/pkg" \
+  "$HASH_ROOT/.autoresearch-worktrees/wt1" "$HASH_ROOT/autoresearch/run" \
+  "$HASH_ROOT/.venv/lib" "$HASH_ROOT/venv/lib" "$HASH_ROOT/__pycache__"
+printf 'console.log("a");\n' > "$HASH_ROOT/src/a.js"
+printf 'console.log("b");\n' > "$HASH_ROOT/src/sub/b.js"
+printf '# readme\n' > "$HASH_ROOT/README.md"
+printf 'ref: refs/heads/main\n' > "$HASH_ROOT/.git/HEAD"
+printf 'module.exports={};\n' > "$HASH_ROOT/node_modules/pkg/index.js"
+printf 'ignored\n' > "$HASH_ROOT/.autoresearch-worktrees/wt1/foo.js"
+printf '{}\n' > "$HASH_ROOT/autoresearch/run/state.json"
+printf 'x=1\n' > "$HASH_ROOT/.venv/lib/a.py"
+printf 'y=2\n' > "$HASH_ROOT/venv/lib/b.py"
+printf 'pyc\n' > "$HASH_ROOT/__pycache__/c.pyc"
+
+OUT_ALL_1=$(node "$CTL" hash-files --root "$HASH_ROOT")
+RC=$?
+[[ "$RC" -eq 0 ]] && pass "hash-files Mode A-Classic exits 0" || fail "hash-files exits 0 (rc=$RC)"
+assert_js "$OUT_ALL_1" 'data.ok === true && data.file_count === 3 && /^[0-9a-f]{64}$/.test(data.scope_hash)' "hash-files skips all ignored dirs and hashes 3 files"
+
+# Verify exact SHA-256 format (${relPath}\0${bytes.length}\0 + buffer)
+EXPECTED_HASH=$(node -e "
+  const fs = require('fs'), path = require('path'), crypto = require('crypto');
+  const root = '$HASH_ROOT';
+  const h = crypto.createHash('sha256');
+  for (const rel of ['README.md', 'src/a.js', 'src/sub/b.js']) {
+    const buf = fs.readFileSync(path.join(root, rel));
+    h.update(rel + '\0' + buf.length + '\0');
+    h.update(buf);
+  }
+  process.stdout.write(h.digest('hex'));
+")
+assert_js "$OUT_ALL_1" "data.scope_hash === '$EXPECTED_HASH'" "hash-files matches exact lexicographic SHA-256 spec"
+
+# Mutating ignored dirs must not change scope_hash
+printf 'changed\n' > "$HASH_ROOT/.git/HEAD"
+printf 'changed\n' > "$HASH_ROOT/node_modules/pkg/index.js"
+printf 'changed\n' > "$HASH_ROOT/__pycache__/c.pyc"
+OUT_ALL_2=$(node "$CTL" hash-files --root "$HASH_ROOT")
+HASH_1=$(printf '%s' "$OUT_ALL_1" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); process.stdout.write(d.scope_hash)")
+HASH_2=$(printf '%s' "$OUT_ALL_2" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); process.stdout.write(d.scope_hash)")
+[[ "$HASH_1" == "$HASH_2" ]] && pass "mutating ignored directories preserves scope_hash" || fail "mutating ignored directories changed scope_hash"
+
+# Glob filtering (*, **, ?)
+OUT_GLOB_JS=$(node "$CTL" hash-files --root "$HASH_ROOT" --globs "src/**/*.js")
+assert_js "$OUT_GLOB_JS" 'data.ok === true && data.file_count === 2' "hash-files --globs src/**/*.js matches 2 files"
+OUT_GLOB_Q=$(node "$CTL" hash-files --root "$HASH_ROOT" --globs "src/?.js")
+assert_js "$OUT_GLOB_Q" 'data.ok === true && data.file_count === 1' "hash-files --globs src/?.js matches 1 file"
+
+# Mutating src/a.js changes src/**/*.js hash but NOT *.md hash
+OUT_MD_1=$(node "$CTL" hash-files --root "$HASH_ROOT" --globs "*.md")
+printf 'console.log("a2");\n' > "$HASH_ROOT/src/a.js"
+OUT_MD_2=$(node "$CTL" hash-files --root "$HASH_ROOT" --globs "*.md")
+OUT_GLOB_JS_2=$(node "$CTL" hash-files --root "$HASH_ROOT" --globs "src/**/*.js")
+MD_1=$(printf '%s' "$OUT_MD_1" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); process.stdout.write(d.scope_hash)")
+MD_2=$(printf '%s' "$OUT_MD_2" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); process.stdout.write(d.scope_hash)")
+JS_1=$(printf '%s' "$OUT_GLOB_JS" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); process.stdout.write(d.scope_hash)")
+JS_2=$(printf '%s' "$OUT_GLOB_JS_2" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); process.stdout.write(d.scope_hash)")
+[[ "$MD_1" == "$MD_2" ]] && pass "glob-scoped hash ignores edits outside glob" || fail "glob-scoped hash changed on unrelated edit"
+[[ "$JS_1" != "$JS_2" ]] && pass "glob-scoped hash changes on matching file edit" || fail "glob-scoped hash did not change on matching edit"
+
+RC=0
+OUT=$(node "$CTL" hash-files --root "$TMP_ROOT/does-not-exist") || RC=$?
+[[ "$RC" -eq 2 ]] && pass "hash-files missing --root exits 2" || fail "hash-files missing --root exits 2 (rc=$RC)"
+
+# Pre-submit (base_sha, scope_hash) deduplication
+RUN5="$TMP_ROOT/run5"
+STATE5="$RUN5/swarm-state.json"
+BOARD5="$RUN5/swarm-board.jsonl"
+node "$CTL" init --run-dir "$RUN5" --mode experiment --incumbent-sha base0 --budget 10 >/dev/null
+node "$CTL" propose --state "$STATE5" --worker w1 --channel wildcard --problem-id dp1 --hypothesis "h1" --write-scopes "src/a.js" >/dev/null
+node "$CTL" propose --state "$STATE5" --worker w2 --channel wildcard --problem-id dp2 --hypothesis "h2" --write-scopes "src/b.js" >/dev/null
+
+# 1. Submit C-001 with --scope-hash hashA
+OUT=$(node "$CTL" submit --state "$STATE5" --proposal P-001 --worker w1 --sha s1 --base-sha base0 --scope-hash hashA --fast-metric 0.80)
+assert_js "$OUT" 'data.ok === true && data.candidate.id === "C-001" && data.candidate.scope_hash === "hashA" && data.evaluations_used === 1' "submit persists scope_hash on candidate"
+assert_js "$(tail -n 1 "$BOARD5")" 'data.type === "candidate_submitted" && data.scope_hash === "hashA"' "submit persists scope_hash on board event"
+
+# 2. Duplicate while QUEUED_FOR_GATE -> exit 3, evaluations_used unchanged
+RC=0
+OUT=$(node "$CTL" submit --state "$STATE5" --proposal P-002 --worker w2 --sha s2 --base-sha base0 --scope-hash hashA --fast-metric 0.85) || RC=$?
+[[ "$RC" -eq 3 ]] && pass "duplicate QUEUED_FOR_GATE exits 3" || fail "duplicate QUEUED_FOR_GATE exits 3 (rc=$RC)"
+assert_js "$OUT" 'data.ok === false && data.reason === "duplicate_scope_hash" && data.duplicate_of === "C-001" && data.scope_hash === "hashA" && data.evaluations_used === 1 && data.budget === 10' "duplicate QUEUED_FOR_GATE returns duplicate_scope_hash without incrementing evaluations_used"
+
+# 3. Duplicate while GATE_VERIFY -> exit 3
+node "$CTL" next-eval --state "$STATE5" >/dev/null
+RC=0
+OUT=$(node "$CTL" submit --state "$STATE5" --proposal P-002 --worker w2 --sha s2 --base-sha base0 --scope-hash hashA --fast-metric 0.85) || RC=$?
+[[ "$RC" -eq 3 ]] && pass "duplicate GATE_VERIFY exits 3" || fail "duplicate GATE_VERIFY exits 3 (rc=$RC)"
+assert_js "$OUT" 'data.ok === false && data.reason === "duplicate_scope_hash" && data.duplicate_of === "C-001" && data.evaluations_used === 1' "duplicate GATE_VERIFY blocked without incrementing evaluations_used"
+
+# 4. Resolve C-001 as discarded -> still blocks without --force, allowed with --force
+node "$CTL" resolve --state "$STATE5" --candidate C-001 --outcome discarded --notes "no gain" >/dev/null
+RC=0
+OUT=$(node "$CTL" submit --state "$STATE5" --proposal P-002 --worker w2 --sha s2 --base-sha base0 --scope-hash hashA --fast-metric 0.85) || RC=$?
+[[ "$RC" -eq 3 ]] && pass "duplicate discarded without --force exits 3" || fail "duplicate discarded without --force exits 3 (rc=$RC)"
+
+OUT=$(node "$CTL" submit --state "$STATE5" --proposal P-002 --worker w2 --sha s2 --base-sha base0 --scope-hash hashA --fast-metric 0.85 --force)
+assert_js "$OUT" 'data.ok === true && data.candidate.id === "C-002" && data.evaluations_used === 2' "submit --force overrides prior discarded duplicate"
+
+# 5. stale_base (both state STALE_BASE and outcome stale_base) MUST NOT block subsequent submissions
+node "$CTL" propose --state "$STATE5" --worker w3 --channel wildcard --problem-id dp3 --hypothesis "h3" --write-scopes "src/c.js" >/dev/null
+OUT=$(node "$CTL" submit --state "$STATE5" --proposal P-003 --worker w3 --sha s-stale1 --base-sha oldBase --scope-hash hashStale --fast-metric 0.90)
+assert_js "$OUT" 'data.ok === true && data.candidate.state === "STALE_BASE" && data.evaluations_used === 3' "stale submit enters STALE_BASE"
+OUT=$(node "$CTL" submit --state "$STATE5" --proposal P-003 --worker w3 --sha s-stale2 --base-sha oldBase --scope-hash hashStale --fast-metric 0.91)
+assert_js "$OUT" 'data.ok === true && data.candidate.id === "C-004" && data.evaluations_used === 4' "STALE_BASE does not block subsequent submit with same (base_sha, scope_hash)"
+
+# Also resolve a candidate as stale_base and verify (base0, hashB) is never blocked
+node "$CTL" propose --state "$STATE5" --worker w4 --channel wildcard --problem-id dp4 --hypothesis "h4" --write-scopes "src/d.js" >/dev/null
+OUT=$(node "$CTL" submit --state "$STATE5" --proposal P-004 --worker w4 --sha s-b1 --base-sha base0 --scope-hash hashB --fast-metric 0.92)
+node "$CTL" next-eval --state "$STATE5" >/dev/null
+node "$CTL" resolve --state "$STATE5" --candidate C-005 --outcome stale_base --notes "rebased" >/dev/null
+node "$CTL" propose --state "$STATE5" --worker w5 --channel wildcard --problem-id dp5 --hypothesis "h5" --write-scopes "src/e.js" >/dev/null
+OUT=$(node "$CTL" submit --state "$STATE5" --proposal P-005 --worker w5 --sha s-b2 --base-sha base0 --scope-hash hashB --fast-metric 0.83)
+assert_js "$OUT" 'data.ok === true && data.candidate.id === "C-006" && data.evaluations_used === 6' "resolved outcome=stale_base never blocks resubmission"
+
+# 6. Backward compatibility when --scope-hash is omitted
+OUT=$(node "$CTL" submit --state "$STATE5" --proposal P-005 --worker w5 --sha s-nohash1 --base-sha base0 --fast-metric 0.70)
+assert_js "$OUT" 'data.ok === true && data.candidate.scope_hash === undefined && data.evaluations_used === 7' "submit without --scope-hash omits scope_hash"
+OUT=$(node "$CTL" submit --state "$STATE5" --proposal P-005 --worker w5 --sha s-nohash2 --base-sha base0 --fast-metric 0.71)
+assert_js "$OUT" 'data.ok === true && data.evaluations_used === 8' "multiple submits without --scope-hash are never deduplicated"
+
 printf '\n=== Summary: %d/%d passed ===\n' "$PASS" "$TOTAL"
 [[ "$FAIL" -eq 0 ]]

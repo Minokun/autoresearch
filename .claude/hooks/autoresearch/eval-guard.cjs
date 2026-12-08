@@ -145,6 +145,7 @@ function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
   }
 
   const manifestRepoRoot = realpathSafe(manifest.repo_root || cwd);
+  const originRepoRoot = manifest.origin_repo_root ? realpathSafe(manifest.origin_repo_root) : null;
   const absActiveDir = realpathSafe(activeDir);
   const wtCtx = resolveGitWorktreeContext(cwd);
   const absTarget = path.isAbsolute(targetPath)
@@ -167,7 +168,7 @@ function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
     wtCtx &&
       wtCtx.isLinkedWorktree &&
       (wtCtx.originRepoRoot === manifestRepoRoot ||
-        (manifest.origin_repo_root && wtCtx.originRepoRoot === realpathSafe(manifest.origin_repo_root)))
+        (originRepoRoot && wtCtx.originRepoRoot === originRepoRoot))
   );
 
   // Check linked worktree root before manifestRepoRoot because swarm worktrees
@@ -177,6 +178,8 @@ function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
     effectiveRoot = wtCtx.worktreeRoot;
   } else if (isInsideDir(absTarget, manifestRepoRoot)) {
     effectiveRoot = manifestRepoRoot;
+  } else if (originRepoRoot && isInsideDir(absTarget, originRepoRoot)) {
+    effectiveRoot = originRepoRoot;
   } else {
     return { decision: 'allow' };
   }
@@ -227,7 +230,10 @@ function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
     };
   }
 
-  if (relTarget === 'autoresearch/LEARNINGS.md') {
+  if (
+    relTarget === 'autoresearch/LEARNINGS.md' ||
+    (originRepoRoot && absTarget === path.join(originRepoRoot, 'autoresearch', 'LEARNINGS.md'))
+  ) {
     return { decision: 'allow' };
   }
 

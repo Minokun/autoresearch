@@ -5,7 +5,7 @@ argument-hint: "[Goal: <text>] [Scope: <glob>] [Metric: <text>] [Verify: <cmd>] 
 disable-model-invocation: true
 ---
 
-EXECUTE IMMEDIATELY — do not deliberate before reading this protocol.
+EXECUTE IMMEDIATELY — do not deliberate before reading this protocol and (unless `--no-swarm`/`--serial` is passed) `references/swarm-protocol.md`.
 
 ## Parse Arguments
 
@@ -77,6 +77,16 @@ Before first dry-run, screen **all derived/configured commands (`Verify`, `Confi
 
 ## Iteration Loop
 
+### Execution Mode Decision Gate (Swarm Default-ON; opt-out `--no-swarm` / `--serial`)
+
+**Never silently inject `--no-swarm` or `--serial`.** Before starting Iteration 1, evaluate in order:
+1. **Multi-Track / Multi-Milestone Goal (2+ disjoint scopes):** fan out independent tracks concurrently via **Mode C** (`swarm-ctl.mjs init --mode pipeline`), applying rules 2–4 inside each track.
+2. **User Opt-Out (`--no-swarm` / `--serial`) or Host Lacks Native Swarm/Team Primitives:** fall back silently to the serial Iteration Loop + `fork-and-flush` protocol below.
+3. **Auto-Scale Guard:** triggers ONLY when `Iterations <= 5`, OR (**single-file `Scope`** with no multi-file glob AND `Iterations <= 8` AND single `Verify < 60s`), OR trivial single-parameter sweep. Print `[swarm] auto-serial: <reason>` and run the serial Iteration Loop below.
+4. **Default (Swarm-Capable Host — Mode A-Classic):** Reading this skill explicitly authorizes calling Antigravity's native `swarm` tool (`--swarm` accepted as explicit alias; if `--dry-run`, print planned topology without spawning). Follow **Mode A-Classic** in `references/swarm-protocol.md` (**explicitly NO `rsi-gate.mjs`, NO `rsi-manifest.json`, and NO `diagnostician` required**): initialize `node <skill_dir>/scripts/swarm-ctl.mjs init --run-dir <run_dir> --mode experiment ...`, spawn lightweight isolated workers (`explorer-1..2` or `Swarm-Workers: N`, a `#debate`-excluded `wildcard`, optional `live-critic`, and optional `evaluator` if `--shared-resource`) using native `workspace:"share"` / `git worktree add --detach`, and funnel candidate SHAs through Coordinator's serial `git merge --squash <sha>` -> `Verify`/`Confirm`/`Guard` (Verify-before-Commit) -> commit or clean rollback -> `loop-results.tsv` + `STALE_BASE` cherry-pick stacking.
+
+### Serial Fallback Loop (`--no-swarm` / `--serial` / Auto-Scale Guard)
+
 For each iteration (1 to max_iterations, or unbounded):
 
 ### Phase 1: Review (read git history as memory)
@@ -117,9 +127,6 @@ every 20 when unbounded), or the last 5 iterations since the last `keep` or fork
 incumbent before the next iteration. Follow `references/fork-and-flush.md`. An early round replaces the next
 scheduled one. Of the K branches, `floor(K × R)` are guided (a stateless Advisor assigns each one experiment)
 and the rest are random (fresh context, no assignment).
-
-### Swarm Mode (Mode A-Classic Default-ON; opt-out `--no-swarm` / `--serial`)
-By default on Swarm-capable hosts (Antigravity `swarm`, Claude Code Agent Teams, DSH `dsh-agent-team`), unless `--no-swarm` / `--serial` or `--dry-run` is passed (if `--dry-run`, print planned topology without spawning; `--swarm` is accepted as an explicit alias), check the Auto-Scale Guard first: if `Iterations <= 5` or this is a trivial single-parameter sweep, print `[swarm] auto-serial: <reason>` and run the serial Iteration Loop below. Otherwise follow **Mode A-Classic** in `references/swarm-protocol.md` (**explicitly NO `rsi-gate.mjs`, NO `rsi-manifest.json`, and NO `diagnostician` required**): initialize `node <skill_dir>/scripts/swarm-ctl.mjs init --run-dir <run_dir> --mode experiment ...`, spawn lightweight isolated workers (`explorer-1..2` or `Swarm-Workers: N`, a `#debate`-excluded `wildcard`, optional `live-critic`, and optional `evaluator` if `--shared-resource`) using native `workspace:"share"` / `git worktree add --detach`, and funnel candidate SHAs through the Coordinator's serial `git merge --squash <sha>` -> `Verify`/`Confirm`/`Guard` (Verify-before-Commit) -> commit or clean rollback -> `loop-results.tsv` + `STALE_BASE` cherry-pick stacking. If `--no-swarm` / `--serial` is set or the host lacks native swarm/team tools, fall back silently and gracefully to the serial Iteration Loop + `fork-and-flush` protocol above.
 
 ### Eval Checkpoint
 If --evals: check if current_iteration % interval == 0 → run checkpoint analysis.
