@@ -178,7 +178,7 @@ All `scripts/...` paths resolve relative to `<skill_dir>`. Pass `--slim` on writ
      [--new-incumbent-sha <sha>] [--new-metric <num>] [--notes "<text>"]
    ```
 5. **Runner-Up `cherry-pick` Stacking on `STALE_BASE`**:
-   - When `resolve --outcome promoted` advances `incumbent_sha`, any remaining `QUEUED_FOR_GATE` candidates built on the old SHA transition to `STALE_BASE` (returned in `rebase_candidates`).
+   - When `resolve --outcome promoted` advances `incumbent_sha`, sync active worker worktrees cleanly via `node <skill_dir>/scripts/rsi-gate.mjs worktree-sync --manifest <run_dir>/rsi-manifest.json --all` (preserves symlinks/venv caches; avoid manual `git reset --hard` loops). Any remaining `QUEUED_FOR_GATE` candidates built on the old SHA transition to `STALE_BASE` (returned in `rebase_candidates`).
    - For promising `STALE_BASE` runner-ups (e.g., `fast_metric` beating the new incumbent or targeting a disjoint error bucket), refresh a worktree at the new `incumbent_sha` and run `git cherry-pick <candidate_sha>`. If clean, re-verify and re-submit with the new `--base-sha`; if conflicted, `git cherry-pick --abort` and skip/drop.
 6. **Periodic Wildcard Flush**:
    - Every 4–6 gate evaluations (or whenever `wildcard` completes a round or `loop_control.recommended_action === "trigger_fork"`), retire the old `wildcard` and spawn a fresh zero-history `wildcard` anchored at the current `incumbent_sha`, reading only artifacts + `board --exclude-channel debate`.
@@ -307,7 +307,7 @@ Mode C is designed for high-throughput parallel sharding and race-to-repro workf
 
 ### Role-to-Tier Dynamic Routing (M6)
 
-- **Dynamic discovery only:** Coordinator queries `swarm{action:"models"}` (or host model catalog) at runtime — **NEVER hardcode vendor model IDs** in prompts or workflows.
+- **Dynamic discovery & Same-Family Default (prevent cross-vendor 429):** Coordinator queries `swarm{action:"models"}` (or host model catalog) at runtime — **NEVER hardcode vendor model IDs** in prompts or workflows. Unless the user explicitly requests a cross-vendor model, omit `model` (inherit coordinator's own model) for frontier/code-editing workers, and pick lightweight (`monitor`, `evaluator`, read-only scouts) and failover models from the **same model family/vendor** as the coordinator first. Only switch cross-vendor on explicit user request or after same-family options are exhausted.
 - **Lightweight tier allowed ONLY for:** `monitor`, `evaluator`, and read-only collection scouts (`security` initial vector scouts, `improve` Category scouts, `learn` file scouts).
 - **HARD-LOCK frontier/inherited model (omit `model` or pin frontier) for:** `diagnostician`, `wildcard`, `live-critic`, `rsi-critic.py`, `blind-judge`, `pre-mortem` (plus code-editing `explorer-*` / `fixer-*` / `verify-poc` unless explicitly overridden).
 

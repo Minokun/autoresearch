@@ -1033,15 +1033,15 @@ for mirror in .claude claude-plugin .agents .opencode plugins/autoresearch; do
   fi
 done
 
-# Every skill distribution carries the canonical 2.3.07 version stamp.
+# Every skill distribution carries the canonical 2.3.08 version stamp.
 for skill in \
   .claude/skills/autoresearch/SKILL.md \
   claude-plugin/skills/autoresearch/SKILL.md \
   .opencode/skills/autoresearch/SKILL.md \
   .agents/skills/autoresearch/SKILL.md \
   plugins/autoresearch/skills/autoresearch/SKILL.md; do
-  assert_eq "version: 2.3.07" "$(grep -m1 '^version:' "$REPO_ROOT/$skill")" \
-    "parity: $skill version is 2.3.07"
+  assert_eq "version: 2.3.08" "$(grep -m1 '^version:' "$REPO_ROOT/$skill")" \
+    "parity: $skill version is 2.3.08"
 done
 
 VERSION_SURFACES=$(node - "$REPO_ROOT" <<'NODE'
@@ -1055,11 +1055,11 @@ console.log([
 ].join('\n'));
 NODE
 )
-assert_eq $'2.3.07\n2.3.07\n2.3.07\n2.3.07-codex.0' "$VERSION_SURFACES" \
+assert_eq $'2.3.08\n2.3.08\n2.3.08\n2.3.08-codex.0' "$VERSION_SURFACES" \
   "parity: release manifests use canonical and Codex package versions"
 for badge in README.md guide/README.md; do
-  assert_contains "version-2.3.07-blue" "$(grep -m1 'img.shields.io/badge/version-' "$REPO_ROOT/$badge")" \
-    "parity: $badge badge is 2.3.07"
+  assert_contains "version-2.3.08-blue" "$(grep -m1 'img.shields.io/badge/version-' "$REPO_ROOT/$badge")" \
+    "parity: $badge badge is 2.3.08"
 done
 
 # Every routed reference resolves inside its own distribution.
@@ -1198,6 +1198,125 @@ VS_OUT=$(bash "$ORCH" validate-state "$_tmp_bad_state" 2>/dev/null); VS_CODE=$?
 rm -f "$_tmp_bad_state"
 assert_eq "invalid" "$VS_OUT" "validate-state: bad errors_remaining type → invalid"
 assert_eq 2 "$VS_CODE" "validate-state: bad errors_remaining type → exit 2"
+
+# ============================================================================
+printf '\n--- evolve-system classify & read-only triage ---\n'
+# ============================================================================
+
+run_classify "目前做「百万计划」量化系统，已经有了M1-M3，我该怎么继续提升？"
+assert_eq "evolve-system" "$C_OUT" "classify: quant M1-M3 elevation goal → evolve-system"
+run_classify "还有什么提升空间"
+assert_eq "evolve-system" "$C_OUT" "classify: 还有什么提升空间 → evolve-system"
+run_classify "how to improve the pipeline next"
+assert_eq "evolve-system" "$C_OUT" "classify: how to improve next → evolve-system"
+
+TRIAGE_TMP=$(mktemp -d "${TMPDIR:-/tmp}/orch-triage-XXXXXX")
+
+# Fixture 1: Quant M1-M3 git repo
+Q_REPO="$TRIAGE_TMP/quant-repo"
+mkdir -p "$Q_REPO/docs" "$Q_REPO/tests" "$Q_REPO/data"
+printf '# Million Plan Quant\n' > "$Q_REPO/README.md"
+printf '# M1-M3 Roadmap\n' > "$Q_REPO/docs/M1-M3-roadmap.md"
+printf 'def run(): pass\n' > "$Q_REPO/backtest_eval.py"
+printf 'def test_ok(): assert True\n' > "$Q_REPO/tests/test_strategy.py"
+printf 'dt,ret\n2025-01-02,0.01\n' > "$Q_REPO/data/holdout_2025.csv"
+git -C "$Q_REPO" init -q
+git -C "$Q_REPO" -c user.name=Test -c user.email=test@example.com add README.md docs/M1-M3-roadmap.md backtest_eval.py tests/test_strategy.py data/holdout_2025.csv
+git -C "$Q_REPO" -c user.name=Test -c user.email=test@example.com commit -q -m "feat: add M1-M3 backtest"
+
+TR_Q_CODE=0
+TR_Q_OUT=$(bash "$ORCH" triage "目前做「百万计划」量化系统，已经有了M1-M3，我该怎么继续提升？" "$Q_REPO" 2>/dev/null) || TR_Q_CODE=$?
+assert_eq 0 "$TR_Q_CODE" "triage quant M1-M3: exit 0"
+assert_eq 1 "$(printf '%s\n' "$TR_Q_OUT" | wc -l | tr -d ' ')" "triage quant M1-M3: compact single-line JSON"
+TR_Q_CHECK=$(node - "$TR_Q_OUT" <<'NODE'
+const d = JSON.parse(process.argv[2]);
+console.log([
+  d.classify_hint === 'evolve-system',
+  d.rsi_elevation?.recommended === true,
+  d.repo_signals?.is_git_repo === true,
+  d.repo_signals?.has_holdout_or_splits === true,
+  Array.isArray(d.repo_signals?.eval_or_backtest_files) && d.repo_signals.eval_or_backtest_files.includes('backtest_eval.py'),
+  JSON.stringify(d.suggested_pipeline) === JSON.stringify(['improve', 'reason', 'plan', 'rsi']),
+].join(','));
+NODE
+)
+assert_eq "true,true,true,true,true,true" "$TR_Q_CHECK" "triage quant M1-M3: detects evolve-system, holdout, backtest, and RSI elevation pipeline"
+
+# Fixture 2: Simple non-quant repo (non-git)
+S_REPO="$TRIAGE_TMP/simple-repo"
+mkdir -p "$S_REPO/src"
+printf '{"name":"app"}\n' > "$S_REPO/package.json"
+printf 'export const x = 1;\n' > "$S_REPO/src/app.js"
+TR_S_CODE=0
+TR_S_OUT=$(bash "$ORCH" triage "reduce bundle size" "$S_REPO" 2>/dev/null) || TR_S_CODE=$?
+assert_eq 0 "$TR_S_CODE" "triage simple non-git repo: exit 0"
+TR_S_CHECK=$(node - "$TR_S_OUT" <<'NODE'
+const d = JSON.parse(process.argv[2]);
+console.log([
+  d.classify_hint === 'optimize-metric',
+  d.rsi_elevation?.recommended === false,
+  d.repo_signals?.is_git_repo === false,
+  JSON.stringify(d.suggested_pipeline) === JSON.stringify(['plan', 'classic', 'evals']),
+].join(','));
+NODE
+)
+assert_eq "true,true,true,true" "$TR_S_CHECK" "triage simple non-quant repo: stays classic without forced RSI"
+
+# Fixture 3: Prior autoresearch SIM + LEARNINGS repo & --pretty check
+A_REPO="$TRIAGE_TMP/prior-ar-repo"
+mkdir -p "$A_REPO/autoresearch/sim"
+printf '# Learnings\n' > "$A_REPO/autoresearch/LEARNINGS.md"
+printf '{"module":"alpha","problems":[]}\n' > "$A_REPO/autoresearch/sim/alpha.json"
+TR_A_CODE=0
+TR_A_OUT=$(bash "$ORCH" triage "optimize factor score" "$A_REPO" 2>/dev/null) || TR_A_CODE=$?
+assert_eq 0 "$TR_A_CODE" "triage prior-SIM repo: exit 0"
+TR_A_CHECK=$(node - "$TR_A_OUT" <<'NODE'
+const d = JSON.parse(process.argv[2]);
+console.log([
+  d.repo_signals?.prior_autoresearch?.has_learnings === true,
+  Array.isArray(d.repo_signals?.prior_autoresearch?.sim_modules) && d.repo_signals.prior_autoresearch.sim_modules.includes('alpha'),
+  d.rsi_elevation?.recommended === true,
+  JSON.stringify(d.suggested_pipeline) === JSON.stringify(['plan', 'rsi']),
+].join(','));
+NODE
+)
+assert_eq "true,true,true,true" "$TR_A_CHECK" "triage prior-SIM repo: detects LEARNINGS, SIM module alpha, and plan->rsi"
+
+TR_P_OUT=$(bash "$ORCH" triage "reduce bundle size" "$S_REPO" --pretty 2>/dev/null)
+TR_P_LINES=$(printf '%s\n' "$TR_P_OUT" | wc -l | tr -d ' ')
+[[ "$TR_P_LINES" -gt 1 ]] && node -e 'JSON.parse(process.argv[1])' "$TR_P_OUT" 2>/dev/null \
+  && pass "triage --pretty: emits multi-line valid JSON" \
+  || fail "triage --pretty: emits multi-line valid JSON"
+
+rm -rf "$TRIAGE_TMP"
+
+# Protocol & distribution parity assertions for autonomous deep triage & upstream handoffs
+for mirror in .claude claude-plugin .agents .opencode plugins/autoresearch antigravity-plugin; do
+  rfile="$REPO_ROOT/$mirror/skills/autoresearch/references/orchestrator-routing.md"
+  if grep -q 'evolve-system' "$rfile" && grep -q 'Autonomous Deep Triage' "$rfile" && grep -q 'RSI' "$rfile"; then
+    pass "parity: $mirror orchestrator-routing.md contains evolve-system, Autonomous Deep Triage, and RSI rules"
+  else
+    fail "parity: $mirror orchestrator-routing.md missing autonomous triage / RSI elevation rules"
+  fi
+done
+
+for cmd in rsi.md plan.md reason.md; do
+  cfile="$REPO_ROOT/.claude/commands/autoresearch/$cmd"
+  if grep -q 'Upstream Handoff Ingestion' "$cfile"; then
+    pass "handoff: $cmd contains Upstream Handoff Ingestion"
+  else
+    fail "handoff: $cmd missing Upstream Handoff Ingestion"
+  fi
+done
+
+for mirror in .claude claude-plugin .agents .opencode plugins/autoresearch antigravity-plugin; do
+  sfile="$REPO_ROOT/$mirror/skills/autoresearch/references/swarm-protocol.md"
+  if grep -qi 'same-family\|same model family' "$sfile" && grep -q 'worktree-sync' "$sfile"; then
+    pass "parity: $mirror swarm-protocol.md contains Same-Family Default and worktree-sync"
+  else
+    fail "parity: $mirror swarm-protocol.md missing Same-Family Default or worktree-sync"
+  fi
+done
 
 # ============================================================================
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"

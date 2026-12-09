@@ -12,6 +12,7 @@
 //   rsi-gate.mjs evaluate --manifest <path> [--baseline | --iteration <N>] [--from-sha <sha>] [--description <text>] [SIM options]
 //   rsi-gate.mjs fork-prep --manifest <path> [--forks <K>] [--budget <N>] [--shared-resource] [--record-round]
 //   rsi-gate.mjs worktree-prep --manifest <path> --name <worker_slug> [--base-sha <sha>]
+//   rsi-gate.mjs worktree-sync --manifest <path> [--name <worker_slug> | --all] [--base-sha <sha>]
 //   rsi-gate.mjs worktree-clean --manifest <path> [--name <worker_slug> | --all]
 //   rsi-gate.mjs sim <show|merge|consolidate|publish> --manifest <path> [options]
 //   rsi-gate.mjs critic-packet --manifest <path> [--max-diff-chars 40000] [--max-verifier-chars 8000] [--max-sim-chars 12000]
@@ -328,6 +329,7 @@ function parseEvalOutput(stdout) {
 }
 
 function normalizeJsonEval(obj, metricVal) {
+  const raw_json = obj;
   return {
     ok: metricVal !== null || obj.verdict !== undefined || obj.passed !== undefined || obj.guard_passed !== undefined,
     metric: metricVal,
@@ -342,6 +344,25 @@ function normalizeJsonEval(obj, metricVal) {
     passed: typeof obj.passed === 'boolean' ? obj.passed : null,
     raw_json: obj,
   };
+}
+
+function mergeStageGuardMetrics(target, stagePrefix, stageMetrics, stageMetricVal) {
+  if (stageMetrics && typeof stageMetrics === 'object') {
+    for (const [k, v] of Object.entries(stageMetrics)) {
+      target[k] = v;
+      if (!/^(verify|confirm|guard)\./.test(k)) {
+        target[`${stagePrefix}.${k}`] = v;
+      }
+    }
+  }
+  if (typeof stageMetricVal === 'number' && Number.isFinite(stageMetricVal)) {
+    target[`${stagePrefix}.metric`] = stageMetricVal;
+  }
+}
+
+function unknownProblemIdMessage(sim, rawId) {
+  const existing = (sim?.problems || []).map((p) => p.id).filter(Boolean).slice(0, 10).join(', ') || 'none';
+  return `Unknown --problem-id: ${rawId} (existing: ${existing}; to open a new SIM problem pass --problem-id new --problem-name "<root cause>")`;
 }
 
 function evaluateGuardRules(rules, metricsMap) {
@@ -862,6 +883,17 @@ const SUBCOMMAND_HELP = {
     '  --name <worker_slug>         Remove a single named worker worktree',
     '  --all                        Remove all recorded swarm worker worktrees',
   ],
+  'worktree-sync': [
+    'Usage: rsi-gate.mjs worktree-sync --manifest <path> (--name <worker_slug> | --all) [--base-sha <sha>]',
+    '',
+    'Resets existing swarm worker worktrees to target commit SHA while preserving untracked symlinks/caches.',
+    '',
+    'Options:',
+    '  --manifest <path>            Path to rsi-manifest.json (required)',
+    '  --name <worker_slug>         Sync a single named worker worktree',
+    '  --all                        Sync all recorded swarm worker worktrees',
+    '  --base-sha <sha>             Target commit SHA (default: incumbent.sha or baseline_sha)',
+  ],
   sim: [
     'Usage: rsi-gate.mjs sim <show|merge|consolidate|publish> --manifest <path> [options]',
     '',
@@ -911,6 +943,7 @@ function printHelp(subcmd) {
     '  evaluate        Run Verify -> Confirm -> Guard gates, SIM attribution, and atomic commit/rollback',
     '  fork-prep       Generate workflows/fork-and-flush.py payload and record fork rounds',
     '  worktree-prep   Create detached linked worktree for a swarm worker',
+    '  worktree-sync   Sync existing swarm worker worktrees to incumbent/base SHA (preserves symlinks)',
     '  worktree-clean  Remove swarm worker worktrees and prune git worktree metadata',
     '  sim             Manage Self-Improvement Memory: show | merge | consolidate | publish',
     '  critic-packet   Generate deterministic audit bundle for Independent Critic',
@@ -1803,7 +1836,7 @@ function recordSimAttempt(sim, params) {
     const resolvedId = resolveProblemId(sim, explicitId);
     targetProblem = (sim.problems || []).find((p) => p.id === resolvedId) || null;
     if (!targetProblem) {
-      die(`Unknown --problem-id: ${explicitId}`);
+      die(unknownProblemIdMessage(sim, explicitId));
     }
   } else {
     const candidateName = deriveRootCauseName(problemName, description, predicted);
@@ -2847,7 +2880,7 @@ function cmdEvaluate(argv) {
       const preSim = loadSim(simPath, manifest.module);
       const resolvedPre = resolveProblemId(preSim, problemIdFlag);
       if (!(preSim.problems || []).some((p) => p.id === resolvedPre)) {
-        die(`Unknown --problem-id: ${problemIdFlag}`);
+        die(unknownProblemIdMessage(preSim, problemIdFlag));
       }
     }
 
@@ -2929,7 +2962,7 @@ function cmdEvaluate(argv) {
       const preSim = loadSim(simPath, manifest.module);
       const resolvedPre = resolveProblemId(preSim, problemIdFlag);
       if (!(preSim.problems || []).some((p) => p.id === resolvedPre)) {
-        die(`Unknown --problem-id: ${problemIdFlag}`);
+        die(unknownProblemIdMessage(preSim, problemIdFlag));
       }
     }
 
@@ -3088,7 +3121,8 @@ function cmdEvaluate(argv) {
   }
 
   // Stage 2: Confirm (optional, supports multi-seed 1.5-sigma gate)
-  const mergedGuardMetrics = { ...vParsed.guard_metrics };
+  const mergedGuardMetrics = {};
+  mergeStageGuardMetrics(mergedGuardMetrics, 'verify', vParsed.guard_metrics, metric);
   let confirmStatus = manifest.confirm_cmd ? 'pass' : '-';
   let confirmMetric = null;
   let confirmStats = null;
@@ -3098,6 +3132,7 @@ function cmdEvaluate(argv) {
     const seeds = Array.isArray(manifest.confirm_seeds) ? manifest.confirm_seeds : [];
     if (seeds.length > 0 && manifest.confirm_cmd.includes('{seed}')) {
       const seedResults = [];
+      const seedGuardValues = {};
       let anySeedFailed = false;
       let failDetail = null;
 
@@ -3111,6 +3146,12 @@ function cmdEvaluate(argv) {
         }
         const cParsed = parseEvalOutput(cRun.stdout);
         Object.assign(mergedGuardMetrics, cParsed.guard_metrics || {});
+        for (const [gk, gv] of Object.entries(cParsed.guard_metrics || {})) {
+          if (typeof gv === 'number' && Number.isFinite(gv)) {
+            if (!seedGuardValues[gk]) seedGuardValues[gk] = [];
+            seedGuardValues[gk].push(gv);
+          }
+        }
         if (
           cParsed.passed === false ||
           (cParsed.verdict && String(cParsed.verdict).toUpperCase() === 'DISCARD_NOISE') ||
@@ -3142,6 +3183,14 @@ function cmdEvaluate(argv) {
       const stddev = Math.sqrt(variance);
       confirmMetric = mean;
       confirmStats = { seeds, values: vals, mean, stddev };
+      for (const [gk, arr] of Object.entries(seedGuardValues)) {
+        if (arr.length > 0 && !/^(verify|confirm|guard)\./.test(gk)) {
+          mergedGuardMetrics[`confirm.${gk}`] = arr.reduce((a, b) => a + b, 0) / arr.length;
+        }
+      }
+      mergedGuardMetrics['confirm.metric'] = mean;
+      mergedGuardMetrics['confirm.mean'] = mean;
+      mergedGuardMetrics['confirm.stddev'] = stddev;
 
       if (!isBaseline && manifest.incumbent.confirm_metric !== null && manifest.incumbent.confirm_metric !== undefined) {
         const cDelta = dir === 'lower_is_better'
@@ -3209,7 +3258,7 @@ function cmdEvaluate(argv) {
       }
 
       const cParsed = parseEvalOutput(cRun.stdout);
-      Object.assign(mergedGuardMetrics, cParsed.guard_metrics || {});
+      mergeStageGuardMetrics(mergedGuardMetrics, 'confirm', cParsed.guard_metrics, cParsed.metric);
       let confirmPassed = true;
       if (cParsed.verdict && String(cParsed.verdict).toUpperCase() === 'DISCARD_NOISE') {
         confirmPassed = false;
@@ -3266,7 +3315,7 @@ function cmdEvaluate(argv) {
   if (manifest.guard_cmd) {
     const gRun = runShellCmd(manifest.guard_cmd, manifest.repo_root, manifest.timeout_sec);
     const gParsed = parseEvalOutput(gRun.stdout);
-    Object.assign(mergedGuardMetrics, gParsed.guard_metrics || {});
+    mergeStageGuardMetrics(mergedGuardMetrics, 'guard', gParsed.guard_metrics, gParsed.metric);
     if (gRun.status !== 0 || gRun.timedOut || gParsed.guard_passed === false || gParsed.passed === false) {
       guardOk = false;
       guardFailureReason = gRun.timedOut
@@ -3591,6 +3640,89 @@ function cmdWorktreeClean(argv) {
     removed: res.removed,
     ...(res.missing.length > 0 ? { missing: res.missing } : {}),
     pruned: true,
+  });
+}
+
+function cmdWorktreeSync(argv) {
+  const flags = parseCliFlags(argv, {
+    subcommand: 'worktree-sync',
+    allowedKeys: ['manifest', 'name', 'all', 'base-sha'],
+  });
+  if (flags.help) {
+    printHelp('worktree-sync');
+    process.exit(0);
+  }
+  if (!flags.manifest) die('--manifest is required');
+  const hasName = flags.name !== undefined && String(flags.name).trim() !== '';
+  const hasAll = Boolean(flags.all);
+  if ((hasName && hasAll) || (!hasName && !hasAll)) {
+    die('Specify either --name <worker_slug> or --all', 64);
+  }
+  const workerSlug = hasName ? String(flags.name).trim() : null;
+  if (workerSlug && !WORKER_SLUG_RE.test(workerSlug)) {
+    die(`Invalid worker slug '${workerSlug}'. Must match /^[a-z0-9][a-z0-9_-]{0,31}$/.`);
+  }
+
+  const { manifestPath, manifest } = loadManifest(flags.manifest);
+  if (manifest.status === 'closed' || manifest.closed_at) {
+    die('RSI run is already closed (finalized).');
+  }
+
+  const targetShaRaw = flags['base-sha']
+    ? String(flags['base-sha']).trim()
+    : (manifest.incumbent?.sha || manifest.baseline_sha);
+  if (!targetShaRaw) {
+    die('No target SHA available (run evaluate --baseline first or pass --base-sha).');
+  }
+  const revRes = runGit(['rev-parse', '--verify', `${targetShaRaw}^{commit}`], manifest.repo_root);
+  if (revRes.status !== 0) {
+    die(`Invalid --base-sha commit '${targetShaRaw}': ${(revRes.stderr || '').trim()}`);
+  }
+  const targetSha = revRes.stdout.trim();
+
+  const runSlug = path.basename(toPosix(manifest.run_dir)) || 'run';
+  const expectedRunWtDir = path.resolve(manifest.repo_root, '.autoresearch-worktrees', runSlug);
+  const wtMap = manifest.swarm_worktrees && typeof manifest.swarm_worktrees === 'object'
+    ? manifest.swarm_worktrees
+    : {};
+  const targets = hasAll ? Object.keys(wtMap) : [workerSlug];
+  const synced = [];
+  const missing = [];
+  const nowIso = new Date().toISOString();
+
+  for (const slug of targets) {
+    const rec = wtMap[slug];
+    if (!rec || !rec.path) {
+      missing.push(slug);
+      continue;
+    }
+    const wtPath = path.resolve(rec.path);
+    if (!wtPath.startsWith(expectedRunWtDir + path.sep)) {
+      die(`Refusing to sync worktree outside expected run directory: ${wtPath}`);
+    }
+    if (!fs.existsSync(wtPath)) {
+      missing.push(slug);
+      continue;
+    }
+    const coRes = runGit(['checkout', '--detach', '--force', targetSha], wtPath);
+    if (coRes.status !== 0) {
+      die(`git checkout --detach --force failed for ${slug}: ${(coRes.stderr || coRes.stdout || '').trim()}`);
+    }
+    const rstRes = runGit(['reset', '--hard', targetSha], wtPath);
+    if (rstRes.status !== 0) {
+      die(`git reset --hard failed for ${slug}: ${(rstRes.stderr || rstRes.stdout || '').trim()}`);
+    }
+    rec.base_sha = targetSha;
+    rec.synced_at = nowIso;
+    synced.push({ name: slug, path: wtPath, base_sha: targetSha });
+  }
+
+  saveManifest(manifestPath, manifest);
+  emitJson({
+    ok: true,
+    base_sha: targetSha,
+    synced,
+    ...(missing.length > 0 ? { missing } : {}),
   });
 }
 
@@ -4618,6 +4750,9 @@ switch (subcmd) {
   case 'worktree-prep':
     cmdWorktreePrep(rest);
     break;
+  case 'worktree-sync':
+    cmdWorktreeSync(rest);
+    break;
   case 'worktree-clean':
     cmdWorktreeClean(rest);
     break;
@@ -4634,5 +4769,5 @@ switch (subcmd) {
     cmdFinalize(rest);
     break;
   default:
-    die('Usage: rsi-gate.mjs {init|check-scope|rollback|evaluate|fork-prep|worktree-prep|worktree-clean|sim|critic-packet|brief|finalize} [options]', 64);
+    die('Usage: rsi-gate.mjs {init|check-scope|rollback|evaluate|fork-prep|worktree-prep|worktree-sync|worktree-clean|sim|critic-packet|brief|finalize} [options]', 64);
 }

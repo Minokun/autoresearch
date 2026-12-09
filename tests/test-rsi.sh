@@ -1454,5 +1454,65 @@ const j = JSON.parse(jRaw);
 if (j.tail_rows_count !== 5 || j.prior_negative_total <= 0 || !j.prior_negative_summary.startsWith("[Prior negative/dead-ends:")) process.exit(1);
 ' "$TAIL_TEXT" "$TAIL_MD" "$TAIL_JSON" "$TAIL_JSON_PRETTY" && pass "eval-tsv.mjs tail emits header + last N rows + [Prior negative/dead-ends] and compact/pretty JSON" || fail "eval-tsv.mjs tail failed"
 
+# 6. Dual-split verify.<k> + confirm.<k> Guard-Metric namespacing & Unknown --problem-id hint
+R14="$TMP_ROOT/repo_dual_split"
+init_test_repo "$R14"
+mkdir -p "$R14/eval" "$R14/src"
+cat > "$R14/src/mod.json" <<'EOF'
+{"score": 0.6}
+EOF
+cat > "$R14/eval/verify_dual.mjs" <<'EOF'
+console.log(JSON.stringify({ metric: 0.80, guard_metrics: { recall_50: 0.55 } }));
+EOF
+cat > "$R14/eval/confirm_fail.mjs" <<'EOF'
+console.log(JSON.stringify({ metric: 0.78, guard_metrics: { recall_50: 0.45 } }));
+EOF
+cat > "$R14/eval/confirm_ok.mjs" <<'EOF'
+console.log(JSON.stringify({ metric: 0.79, guard_metrics: { recall_50: 0.52 } }));
+EOF
+git -C "$R14" add -A && git -C "$R14" commit -m "add dual-split evals" -q
+
+(cd "$R14" && node "$RSI_GATE" init --run-dir autoresearch/rsi-dual-fail --goal "dual split guard fail" --module mdual \
+  --tier L2_GATED --scope "src/**" --metric f1 --direction higher_is_better \
+  --verify "node eval/verify_dual.mjs" --confirm "node eval/confirm_fail.mjs" \
+  --guard-metric "verify.recall_50 >= 0.50; confirm.recall_50 >= 0.50" >/dev/null)
+DUAL_FAIL_CODE=0
+DUAL_FAIL_OUT=$(cd "$R14" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-dual-fail/rsi-manifest.json --baseline 2>&1) || DUAL_FAIL_CODE=$?
+assert_eq 1 "$DUAL_FAIL_CODE" "dual-split guard-metric catches confirm.recall_50 drop below 0.50 even when verify.recall_50 passes"
+assert_contains 'baseline-guard-fail' "$DUAL_FAIL_OUT" "dual-split fail reports baseline-guard-fail"
+
+(cd "$R14" && node "$RSI_GATE" init --run-dir autoresearch/rsi-dual-ok --goal "dual split guard pass" --module mdualok \
+  --tier L2_GATED --scope "src/**" --metric f1 --direction higher_is_better \
+  --verify "node eval/verify_dual.mjs" --confirm "node eval/confirm_ok.mjs" \
+  --guard-metric "verify.recall_50 >= 0.50; confirm.recall_50 >= 0.50" >/dev/null)
+DUAL_OK_CODE=0
+DUAL_OK_OUT=$(cd "$R14" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-dual-ok/rsi-manifest.json --baseline 2>&1) || DUAL_OK_CODE=$?
+assert_eq 0 "$DUAL_OK_CODE" "dual-split guard-metric passes when both verify.recall_50 and confirm.recall_50 satisfy floor"
+
+echo '{"score": 0.61}' > "$R14/src/mod.json"
+UNK_PID_CODE=0
+UNK_PID_OUT=$(cd "$R14" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-dual-ok/rsi-manifest.json --iteration 1 --problem-id P_nonexistent --action add --description "bad pid" 2>&1) || UNK_PID_CODE=$?
+git -C "$R14" checkout -- src/mod.json
+assert_contains 'Unknown --problem-id: P_nonexistent' "$UNK_PID_OUT" "Unknown --problem-id error keeps original prefix"
+if printf '%s' "$UNK_PID_OUT" | grep -qF -- '--problem-id new --problem-name'; then
+  pass "Unknown --problem-id error prints actionable --problem-id new hint"
+else
+  fail "Unknown --problem-id error prints actionable --problem-id new hint"
+fi
+
+# 7. worktree-sync advances worker worktree HEAD to incumbent while preserving untracked symlinks/caches
+(cd "$R14" && node "$RSI_GATE" worktree-prep --manifest autoresearch/rsi-dual-ok/rsi-manifest.json --name exp1 >/dev/null)
+WT_EXP1="$R14/.autoresearch-worktrees/rsi-dual-ok/exp1"
+ln -s "$R14/eval" "$WT_EXP1/.venv_symlink"
+echo '{"score": 0.9}' > "$R14/src/mod.json"
+git -C "$R14" add src/mod.json && git -C "$R14" commit -m "advance base" -q
+NEW_SHA=$(git -C "$R14" rev-parse HEAD)
+SYNC_OUT=$(cd "$R14" && node "$RSI_GATE" worktree-sync --manifest autoresearch/rsi-dual-ok/rsi-manifest.json --all --base-sha "$NEW_SHA")
+WT_HEAD=$(git -C "$WT_EXP1" rev-parse HEAD)
+assert_eq "$NEW_SHA" "$WT_HEAD" "worktree-sync advances worker worktree HEAD to target SHA"
+[[ -L "$WT_EXP1/.venv_symlink" ]] && pass "worktree-sync preserves untracked symlinks inside worktree" || fail "worktree-sync removed untracked symlink"
+assert_contains '"ok":true' "$SYNC_OUT" "worktree-sync emits ok:true compact JSON"
+(cd "$R14" && node "$RSI_GATE" worktree-clean --manifest autoresearch/rsi-dual-ok/rsi-manifest.json --all >/dev/null)
+
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

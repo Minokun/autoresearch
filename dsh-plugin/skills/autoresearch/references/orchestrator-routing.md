@@ -5,8 +5,9 @@
 | Archetype | Trigger Keywords | Mode | Preset Pipeline |
 |---|---|---|---|
 | `rsi-improve` | rsi, 自我进化, 递归改进, 递归自改进, 模块自迭代, 模块提升闭环 | loop | rsi (audit → lock → loop → critic → brief) |
+| `evolve-system` | how to improve next, next milestone, 怎么继续提升, 继续演进, 还有什么提升空间 | loop | improve, reason, plan, rsi (conditional per triage) |
 | `ship-ready` | ship, release, deploy, publish, production-ready, merge | loop | probe, debug, fix, regression, ship |
-| `optimize-metric` | improve, optimize, increase, reduce, faster, smaller, coverage, score | loop | plan, (classic loop), evals |
+| `optimize-metric` | improve, optimize, increase, reduce, faster, smaller, coverage, score | loop | plan, (rsi or classic loop), evals |
 | `fix-broken` | fix, broken, failing, error, crash, bug, can't run, tests fail | loop | debug, fix, regression |
 | `harden` | security, vulnerability, audit, OWASP, CVE, harden, lock down | loop | security, fix, security |
 | `build-feature` | build, add, implement, create, new feature, acceptance test | loop | (acceptance-test derive), debug, fix, regression |
@@ -15,7 +16,39 @@
 | `what-to-build` | what should I build, ideas, improvements, PRD, roadmap | dispatch | improve |
 | `decide-design` | which approach, compare options, design decision, architecture choice | dispatch | reason |
 
-Keyword matching is fuzzy — partial matches and synonyms qualify. When a goal matches multiple archetypes, prefer the more specific one (fix-broken over explore; ship-ready over fix-broken if "ship" is explicit). When ambiguous, show the top two candidates in the upfront confirm and let the user choose.
+`scripts/orchestrate.sh classify` and `triage` emit an **advisory hint only**; the model's Phase 0 repo-aware judgment always wins over keyword regex. When a goal matches multiple archetypes, prefer the more specific one (`fix-broken` over `explore`; `ship-ready` over `fix-broken` if "ship" is explicit), and present the top candidate + alternatives in the upfront sign-off brief.
+
+## Phase 0: Autonomous Deep Triage (Repo-Aware, Model-Primary)
+
+Before routing any natural-language goal, inspect the workspace **read-only** (never execute unscreened repo commands during triage):
+
+1. **Read-Only Discovery Checklist:**
+   - Run `bash <skill_dir>/scripts/orchestrate.sh triage "<goal>"` to get `classify_hint`, `goal_signals`, `repo_signals`, `rsi_elevation`, and `suggested_pipeline`.
+   - Read key repo artifacts (bounded): README / roadmap / milestone docs (e.g., M1–M3 specs), core module entrypoints, existing test/eval/backtest harness files (note any leakage or missing holdouts), recent git commits, `autoresearch/LEARNINGS.md`, `autoresearch/sim/*.json`, and latest `handoff.json`.
+
+2. **5-Dimension Triage Matrix:**
+   1. **Foundation (`debug` / `fix` / `security` / `regression`)**: failing tests, crashes, lookahead/data-leakage bugs in evals/backtests, or security gaps → **always repair foundation BEFORE metric optimization**.
+   2. **Discovery (`probe` / `improve`)**: open-ended elevation ("already built M1–M3, how to improve next?"), unclear bottleneck, missing requirements or attribution → run `improve` (evidence-backed bottleneck discovery & PRDs) or `probe` (requirements interrogation) first.
+   3. **Adversarial Debate (`reason` / `predict`)**: 2+ competing candidate directions or high-cost architecture/strategy trade-offs → run `reason` (adversarial debate + blind judges) or `predict` (pre-mortem) before editing code.
+   4. **Metric & Verifier (`plan`)**: clear target direction needing validated `Scope`, `Metric`, `Direction`, `Verify`, `Confirm`, `Guard`, `Guard-Metric`, and `Holdout`.
+   5. **Execution Engine & Mandatory RSI Elevation (`rsi` vs `classic` vs `build-feature`)**:
+      - **MUST recommend `rsi`** whenever ANY holds:
+        - (a) Quant/trading, ML, algorithmic, ranking, retrieval, prompt, or heuristic domain (high overfitting, lookahead, or metric-gaming risk → needs `Confirm`/`Holdout` + SHA256 verifier lock + adversarial Critic);
+        - (b) Multi-module coupled system or milestone-based continuous evolution (benefits from SIM/CRSI cross-run memory + `Guard-Metric` guardrails);
+        - (c) High-stakes core pipeline where silent regressions are costly.
+      - **Keep `classic`** only for simple, single-file, deterministic micro-optimizations with exact unit verification.
+      - **Honest `L3_BLOCKED` guard**: if mechanical verifiability (`Gate 1`) or reversible rollback (`Gate 4`) cannot yet be satisfied, do NOT fabricate a proxy metric or force `rsi` — route upstream (`improve` / `reason` / `plan` to build a clean verifier, or `build-feature` TDD ladder).
+
+3. **Evidence-Backed Sign-Off Brief Template (Plain Language, User's Language):**
+   Present concisely before executing edits or long loops:
+   - **现状深挖发现 / Repo Findings**: concrete modules, milestones, tests/evals/backtests, prior runs, and top bottlenecks/risks observed.
+   - **五维自主研判 / 5-Dimension Judgment**: one crisp line each for Foundation, Discovery, Debate, Metric/Verifier, and RSI Elevation (explicitly stating *why* `rsi` is or isn't required).
+   - **推荐路线（首选） / Recommended Primary Route**: single hop or staged pipeline (e.g. `improve → reason → plan → rsi`) with concrete deliverable and decision gate per stage.
+   - **备选路线 / Alternatives (1–2)**: e.g. faster shortcut (`plan → rsi`) or read-only exploration only (`improve`).
+   - **拍板确认 / User Sign-Off (`ask_user`)**: choose Primary / Alternative / Custom; for multi-stage pipelines, choose **stage-by-stage sign-off** (default for open-ended elevation) vs **auto-advance until RSI 4-Gate & Verifier Lock sign-off**.
+
+4. **Stage-Gate Handoff to RSI (`improve` → `reason` → `plan` → `rsi`):**
+   Each hop writes `handoff.json` consumed losslessly by the next stage (`improve` `findings[]` / `experiment_seed` → `reason` `selected_direction` → `plan` `config` + `recommended_executor: "rsi"` → `rsi`). Entering `rsi` **always** enforces Phase 0 Gate 0–4 Audit, `orchestrate.sh screen-cmd`, and Phase 1 single upfront confirmation + SHA256 immutable lock.
 
 ## Router Decision Table
 

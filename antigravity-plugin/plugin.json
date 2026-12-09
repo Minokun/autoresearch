@@ -2,7 +2,7 @@
   "name": "autoresearch",
   "displayName": "Autoresearch",
   "description": "Autonomous goal-directed iteration, RSI/CRSI module loops with immutable verifier locks, Self-Improvement Memory (SIM), and 7-point adversarial critic review, algorithm experiments, and product optimization workflows.",
-  "version": "2.3.07-agy.1",
+  "version": "2.3.08-agy.1",
   "author": {
     "name": "Minokun (fork of uditgoenka/autoresearch)",
     "url": "https://github.com/Minokun/autoresearch"

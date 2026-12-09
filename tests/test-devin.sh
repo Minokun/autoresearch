@@ -21,7 +21,7 @@ const fs = require('fs');
 const [pluginFile, hooksFile] = process.argv.slice(2);
 const plugin = JSON.parse(fs.readFileSync(pluginFile, 'utf8'));
 if (plugin.name !== 'autoresearch') throw new Error('bad plugin name');
-if (plugin.version !== '2.3.07-devin.1') throw new Error('bad plugin version');
+if (plugin.version !== '2.3.08-devin.1') throw new Error('bad plugin version');
 if (!Array.isArray(plugin.platforms) || !plugin.platforms.includes('local') || !plugin.platforms.includes('cloud')) throw new Error('bad platforms');
 const hooks = JSON.parse(fs.readFileSync(hooksFile, 'utf8'));
 if (hooks.hooks) throw new Error('hooks.json must not use a wrapper');
@@ -113,6 +113,24 @@ OUT=$(run_hook dangerous-cmd-block.cjs "{\"hook_event_name\":\"PreToolUse\",\"to
 assert_eq '{}' "$OUT" "dangerous-cmd-block: passes when idle"
 OUT=$(run_hook dangerous-cmd-block.cjs 'not-json' "$TMP_WS")
 assert_eq '{}' "$OUT" "dangerous-cmd-block: fails open on malformed JSON"
+
+OUT=$(run_hook dangerous-cmd-block.cjs "$(pre_json exec '{"command":"rm -rf .autoresearch-worktrees/rsi-1/explorer-1/tmp_cache"}')" "$TMP_WS")
+assert_eq '{}' "$OUT" "dangerous-cmd-block: allows literal rm -rf inside .autoresearch-worktrees"
+
+OUT=$(run_hook dangerous-cmd-block.cjs "$(pre_json exec '{"command":"git -C .autoresearch-worktrees/rsi-1/explorer-1 reset --hard abc123"}')" "$TMP_WS")
+assert_eq '{}' "$OUT" "dangerous-cmd-block: allows git -C worktree reset --hard"
+
+OUT=$(run_hook dangerous-cmd-block.cjs "$(pre_json exec '{"command":"git branch -D rsi-cand-c001 ar-tmp-1"}')" "$TMP_WS")
+assert_eq '{}' "$OUT" "dangerous-cmd-block: allows git branch -D on temporary candidate branches"
+
+OUT=$(run_hook dangerous-cmd-block.cjs "$(pre_json exec '{"command":"rm -rf .autoresearch-worktrees"}')" "$TMP_WS")
+assert_contains '"decision":"block"' "$OUT" "dangerous-cmd-block: still blocks rm -rf .autoresearch-worktrees root"
+
+OUT=$(run_hook dangerous-cmd-block.cjs "$(pre_json exec '{"command":"rm -rf .autoresearch-worktrees/../src"}')" "$TMP_WS")
+assert_contains '"decision":"block"' "$OUT" "dangerous-cmd-block: still blocks traversal out of .autoresearch-worktrees"
+
+OUT=$(run_hook dangerous-cmd-block.cjs "$(pre_json exec '{"command":"git branch -D rsi-cand-c001 main"}')" "$TMP_WS")
+assert_contains '"decision":"block"' "$OUT" "dangerous-cmd-block: still blocks mixed temp and main branch deletion"
 
 printf '\n--- devin-plugin: privacy-block hook ---\n'
 

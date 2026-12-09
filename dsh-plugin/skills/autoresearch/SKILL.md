@@ -1,7 +1,7 @@
 ---
 name: autoresearch
 description: "Autonomous iteration & RSI (Recursive Self-Improvement) loop: 4-gate readiness audit, immutable verifier lock, Self-Improvement Memory (SIM), modify, verify, keep/discard, and adversarial critic review against any metric"
-version: 2.3.07
+version: 2.3.08
 ---
 
 # Autoresearch — Autonomous Goal-directed Iteration
@@ -101,10 +101,10 @@ When `--evals` is set on any looping command:
 
 ## Orchestrator
 
-Activated for natural-language goals without `Metric:`/`Verify:`. Resolve `scripts/...` relative to this skill directory. Routing tables, `orchestrator-state.json` schema, and the 8 safety invariants live in `references/orchestrator-routing.md`.
+Activated for natural-language goals without `Metric:`/`Verify:`. Resolve `scripts/...` relative to this skill directory. Routing tables, triage matrix, brief template, `orchestrator-state.json`, and the 8 safety invariants live in `references/orchestrator-routing.md`.
 
-1. **Classify & derive predicate:** run `scripts/orchestrate.sh classify "<goal>"` (archetype + `loop` vs single-pass `dispatch` mode). For `loop`, derive a concrete shell Success predicate (`plan` logic) and `screen-cmd` every derived command.
-2. **Confirm (`ask_user`):** one batched confirmation showing archetype, mode, predicate, and terminal choice (`stop-at-verified` vs `proceed-to-ship`).
-3. **Round-0 dry-run:** verify the predicate command executes and returns a value; stop here if `--dry-run`.
-4. **Loop (`next-hop`):** read cheap state (`handoff.json`, regression verdict, error count), run `scripts/orchestrate.sh next-hop orchestrator-state.json` → dispatch subcommand (`Subcommand routing`) → fold `handoff.json` → recompute `scripts/orchestrate.sh units <results.json>` → check stop conditions (`CONVERGED` / `ship` gate when predicate met & `!pending_verify`; `CEILING` at `--max-cycles`; `scripts/orchestrate.sh plateau` triggers up to 2 fork-and-flush rounds via `references/fork-and-flush.md` before `PLATEAU`; `BLOCKED` on unrecoverable failure).
+1. **Deep Read-Only Triage (Model-Primary, Never Regex-Blind):** run `scripts/orchestrate.sh triage "<goal>"` (advisory signal snapshot), load `references/orchestrator-routing.md`, and inspect real workspace evidence read-only (README/milestones/architecture, key modules, tests/evals/backtests, `autoresearch/LEARNINGS.md`, `autoresearch/sim/`, recent `handoff.json`). Decide from **Goal + Repo Evidence**, never bare keyword regex.
+2. **5-Dimension Judgment & Mandatory RSI Elevation Check:** weigh (a) Foundation (`debug`/`fix`/`security`), (b) Discovery (`probe`/`improve`), (c) Adversarial Debate (`reason`/`predict`), (d) Metric/Verifier (`plan`), and (e) **RSI vs Classic** (auto-elevating quant/ML/algorithmic/high-overfit/multi-module/continuous-evolution goals to `rsi`, chaining `improve`/`reason`/`plan` → `rsi` instead of unprotected Classic loops).
+3. **Evidence-Backed Sign-Off Brief (`ask_user`):** present concrete workspace findings, the 5-dimension judgment, the recommended pipeline (with stage gates), and 1–2 alternatives in the user's language; ask the user to approve route & cadence (step-by-step vs auto-advance up to RSI 4-Gate + Verifier Lock). Derive/dry-run any loop predicate via `screen-cmd`; stop here if `--dry-run`.
+4. **Stage Execution & `next-hop` Loop:** execute approved hops via Subcommand routing, fold `handoff.json` across hops (`improve`/`probe`/`reason` → `plan` → `rsi` or `classic`/`fix`/`regression`), run `screen-cmd` on every derived command, recompute `units`, and enforce `CONVERGED` / `PLATEAU` (via `references/fork-and-flush.md`) / `CEILING` / `BLOCKED`.
 5. **Domain & RSI protocols (load as needed):** `references/behavior-preserving-optimization.md` (perf/latency/memory), `references/algorithm-experiment-protocol.md` (ML/ranking/stochastic), `references/product-optimization-zh.md` (Chinese PRD/RICE), `references/knowledge-loop.md` (`LEARNINGS.md`), `autoresearch rsi` (`rsi.md`).

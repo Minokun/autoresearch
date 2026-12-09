@@ -15,7 +15,7 @@ Actively maintained fork of [uditgoenka/autoresearch](https://github.com/uditgoe
 [![OpenCode](https://img.shields.io/badge/OpenCode-Skill-purple)](https://opencode.ai)
 [![Codex](https://img.shields.io/badge/Codex-Skill-green?logo=openai&logoColor=white)](https://developers.openai.com/codex)
 [![pi](https://img.shields.io/badge/pi-Extension-teal)](https://github.com/earendil-works/pi-coding-agent)
-[![Version](https://img.shields.io/badge/version-2.3.07-blue.svg)](https://github.com/Minokun/autoresearch/releases)
+[![Version](https://img.shields.io/badge/version-2.3.08-blue.svg)](https://github.com/Minokun/autoresearch/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Based on](https://img.shields.io/badge/Based_on-Karpathy's_Autoresearch-orange)](https://github.com/karpathy/autoresearch)
 
@@ -27,7 +27,7 @@ Actively maintained fork of [uditgoenka/autoresearch](https://github.com/uditgoe
 
 **Supports Google Antigravity, Claude Code, DeepSeek Harness (DSH), Devin, OpenCode, OpenAI Codex, pi, and Muse across the core 15-command skill, deterministic tooling, and verification surface. Native runtime guardrails ship for Antigravity, Claude Code, DSH, Devin, and pi; native Tri-Mode Swarm orchestration ships for Antigravity, Claude Code Agent Teams, and DSH.**
 
-> **v2.3.07 — Token Subtraction, Compile-Time Host Stripping, Compact Runtime Wire, KV Cache Prefix Stability & Dynamic Model Tiering:** Adds compile-time `strip_host_blocks` per-host protocol compilation (`scripts/transform.sh`, `-11–16 KB` cross-host noise per target) alongside slimmed `SKILL.md` (`-43.0%`), `swarm-protocol.md`, and 7 Mode B/C commands; compact single-line JSON by default across 5 control-plane CLIs (`--pretty` / `AR_PRETTY_JSON=1` opt-in), `trigger_fork` `fork_args` caching (`-41.6%`), `sim show --since-round --summary --problem-id` (`-70.7%`), `swarm-ctl --slim` (`propose` `-80.5%`, `submit` `-71.7%`), `board --limit --summary`, and `eval-tsv.mjs tail --rows 5` with Anti-Amnesia `[Prior negative/dead-ends]`; static-first prompt reordering (`fork-and-flush.py` LCP `85.5%–87.7%`), deterministic `asyncio` subprocess execution in `multi-seed-confirm.py` (with `flash_lite` fallback), steady-state `shouldSkipDuplicate` + closed-RSI hook filtering, and dynamic `swarm.models` Role-to-Tier routing — building on `v2.3.06` (`--scope-hash` deduplication, self-metabolizing `learnings.mjs`, `stdin`-only `assert-eval.mjs`, 4-host `eval-guard` parity), the Default-ON **Tri-Mode Swarm Engine**, and `v2.3.04` paired sealed holdout & `rsi-gate.mjs` worktree gating.
+> **v2.3.08 — Repo-Aware Autonomous Deep Triage, Dual-Split Guardrails, Symlink-Safe `worktree-sync` & Same-Family Swarm Routing:** Upgrades bare `/autoresearch <goal>` from keyword regex matching to **read-only Repo-Aware Deep Triage** (`evolve-system`, `orchestrate.sh triage`, 5-Dimension Judgment with mandatory RSI Auto-Elevation for quant/ML/high-overfit/milestone evolution, plain-language Sign-Off Brief, and lossless `improve → reason → plan → rsi` handoff ingestion); hardens production RSI & Swarm runs with **Same-Family Default** dynamic model routing (preventing cross-vendor `429`), dual-split `verify.*` / `confirm.*` / `guard.*` Guard-Metric namespacing, symlink-preserving `rsi-gate.mjs worktree-sync`, strictly literal `.autoresearch-worktrees/` cleanup exemptions in `dangerous-cmd-block.cjs` across Claude/Antigravity/Devin, and actionable self-healing CLI hints on `Unknown --problem-id` and `STALE_BASE` — building on `v2.3.07` **Token Subtraction**, `v2.3.06` (`--scope-hash` deduplication, self-metabolizing `learnings.mjs`, `stdin`-only `assert-eval.mjs`, 4-host `eval-guard` parity), and the Default-ON **Tri-Mode Swarm Engine**.
 
 > **Fork-and-flush:** metric and RSI loops escape plateaus the way [Cai et al. (arXiv:2610.07447)](https://arxiv.org/abs/2610.07447) do. At 33% and 66% of the budget, or after 5 iterations with no `keep`, the loop forks fresh-context branches from the best commit so far, runs each briefly, and keeps the winner. Half the branches pick their own ideas (randomness); the other half each get a distinct experiment from a stateless Advisor that reads the results log ([Zhang et al., arXiv:2610.07625](https://arxiv.org/abs/2610.07625)); `Guided: R` sets the split. See [guide/autoresearch.md](guide/autoresearch.md#getting-unstuck-fork-and-flush).
 
@@ -35,7 +35,7 @@ Actively maintained fork of [uditgoenka/autoresearch](https://github.com/uditgoe
 
 <br>
 
-[What's New](#whats-new-in-this-fork-v2307) · [How It Works](#how-it-works) · [Commands](#commands) · [Quick Start](#quick-start) · [RSI & CRSI](#autoresearchrsi--rsi--crsi-module-improvement) · [Guides](guide/) · [FAQ](#faq)
+[What's New](#whats-new-in-this-fork-v2308) · [How It Works](#how-it-works) · [Commands](#commands) · [Quick Start](#quick-start) · [RSI & CRSI](#autoresearchrsi--rsi--crsi-module-improvement) · [Guides](guide/) · [FAQ](#faq)
 
 </div>
 
@@ -70,19 +70,17 @@ Actively maintained fork of [uditgoenka/autoresearch](https://github.com/uditgoe
 
 ---
 
-## What's New in This Fork (`v2.3.07`)
+## What's New in This Fork (`v2.3.08`)
 
-This fork (`main` branch on `Minokun/autoresearch`; upstream reference tracked on `upstream-master`) extends upstream `autoresearch` with `v2.3.07` **Token Subtraction** across compile-time host stripping, compact runtime wire + Anti-Amnesia, and KV cache prefix stability + dynamic model tiering, building on `v2.3.06` deduplication/memory/guardrail hardening, the Default-ON Tri-Mode Swarm engine, and production RSI/CRSI control plane:
+This fork (`main` branch on `Minokun/autoresearch`; upstream reference tracked on `upstream-master`) extends upstream `autoresearch` with `v2.3.08` **Repo-Aware Autonomous Deep Triage & Battle-Tested RSI/Swarm Hardening**, building on `v2.3.07` Token Subtraction, `v2.3.06` deduplication/memory/guardrail hardening, the Default-ON Tri-Mode Swarm engine, and production RSI/CRSI control plane:
 
-1. **`v2.3.07` Token Subtraction: Compile-Time Host Stripping & Prompt Slimming**
-   - **Per-Host Protocol Compilation (`scripts/transform.sh`)**: `strip_host_blocks` compiles host-specific protocol views per target (eliminating ~11–16 KB of cross-host noise per host while keeping `.claude/commands/autoresearch/regression.md` byte-identical with `claude-plugin/commands/autoresearch/regression.md`).
-   - **Slimmed Routing & Lazy Reference Loading**: trimmed `SKILL.md` (`-43.0%`), `references/swarm-protocol.md`, and 7 Mode B/C command protocols (`debug`, `fix`, `security`, `probe`, `reason`, `predict`, `improve`) with lazy reference loading.
-2. **`v2.3.07` Token Subtraction: Runtime Wire & Anti-Amnesia Subtraction**
-   - **Compact Single-Line JSON Wire**: default compact single-line JSON output across `scripts/rsi-gate.mjs`, `scripts/swarm-ctl.mjs`, `scripts/eval-tsv.mjs`, `scripts/learnings.mjs`, and `scripts/blind-judge.mjs` (`--pretty` or `AR_PRETTY_JSON=1` opt-in).
-   - **Filtered Reads, Slim Receipts & Anti-Amnesia Tails**: consecutive `trigger_fork` `fork_args` caching (`-41.6%` while preserving first occurrence); `rsi-gate.mjs sim show --since-round --summary --problem-id` (`-70.7%`); `swarm-ctl.mjs --slim` (`propose` `-80.5%`, `submit` `-71.7%`) and post-filter `board --limit --summary`; `eval-tsv.mjs tail --rows 5` with Anti-Amnesia `[Prior negative/dead-ends]` summary.
-3. **`v2.3.07` Token Subtraction: KV Cache Prefix Stability, Hook Hygiene & Dynamic Model Tiering**
-   - **KV Cache Prefix Stability & Deterministic Asyncio**: static-first prompt reordering (`scripts/antigravity-workflows/fork-and-flush.py` LCP `85.5%–87.7%`) and deterministic `asyncio` subprocess execution in `multi-seed-confirm.py` (with `flash_lite` fallback).
-   - **Hook Hygiene & Dynamic Model Tiering**: steady-state `shouldSkipDuplicate` + closed-RSI filtering in hooks (`iteration-context.cjs`, `subagent-context.cjs`, `ar-hook-utils.cjs`), plus dynamic `swarm.models` Role-to-Tier routing.
+1. **`v2.3.08` Repo-Aware Autonomous Deep Triage & Lossless Stage Handoffs**
+   - **Model-Primary Deep Triage (`orchestrate.sh triage`, `evolve-system`)**: inspects workspace milestones, modules, test/backtest/holdout harnesses, and prior `LEARNINGS.md` / `sim/*.json` read-only, runs the **5-Dimension Judgment** (Foundation, Discovery, Adversarial Debate, Metric/Verifier, and mandatory **RSI Auto-Elevation** for quant/ML/high-overfit/multi-module systems), and presents an evidence-backed plain-language brief for user sign-off before execution.
+   - **Lossless Upstream → RSI Pipeline Handoffs**: `reason.md`, `plan.md`, and `rsi.md` ingest upstream `handoff.json` context cleanly across `improve → reason → plan → rsi` while always enforcing RSI 4-Gate audits, `screen-cmd`, and SHA256 verifier locks.
+2. **`v2.3.08` Battle-Tested RSI & Swarm Hardening**
+   - **Same-Family Default Model Routing & Dual-Split Guardrails**: prefers same-family/vendor workers & failover models to prevent cross-vendor `429` exhaustion (`references/swarm-protocol.md`); `rsi-gate.mjs evaluate` preserves backward-compatible unprefixed keys alongside stage-namespaced `verify.*` / `confirm.*` / `guard.*` metrics so `Guard-Metric` enforces core floors across both Verify and Confirm before burning sealed Holdout.
+   - **Symlink-Safe `worktree-sync`, Hook Cleanup Exemptions & Self-Healing Hints**: `rsi-gate.mjs worktree-sync` advances worker worktrees to the promoted incumbent while preserving untracked `.venv`/cache symlinks; `dangerous-cmd-block.cjs` (Claude, Antigravity, Devin) narrowly allows strictly literal `.autoresearch-worktrees/` cleanup and temporary candidate branch deletion (`rsi-cand-*`, `ar-tmp-*`, `ar-fork-*`); `rsi-gate.mjs` (`Unknown --problem-id`) and `swarm-ctl.mjs` (`STALE_BASE`) emit actionable recovery hints.
+3. **Token Subtraction (`v2.3.07`)**: compile-time per-host `strip_host_blocks` (`scripts/transform.sh`, `-11–16 KB` cross-host noise per host while keeping `regression.md` parity), slimmed `SKILL.md` (`-43.0%`) & 7 Mode B/C protocols, default compact single-line JSON across 5 control-plane CLIs (`--pretty` / `AR_PRETTY_JSON=1` opt-in), consecutive `trigger_fork` `fork_args` caching, `sim show --since-round --summary --problem-id`, `swarm-ctl --slim` + `board --limit --summary`, `eval-tsv.mjs tail --rows 5` with Anti-Amnesia `[Prior negative/dead-ends]`, static-first KV cache prefix ordering (`fork-and-flush.py` LCP `85.5%–87.7%`), deterministic `multi-seed-confirm.py`, and hook `shouldSkipDuplicate`.
 4. **Pre-Submit & Serial `--scope-hash` Deduplication, Self-Metabolizing Memory & Hardened 4-Host Parity (`v2.3.06`)**
    - **Deduplication**: git-free `swarm-ctl.mjs hash-files` + `submit --scope-hash` pre-submit rejection and `rsi-gate.mjs` `<run_dir>/seen-hashes.json` serial rollback dedup.
    - **Self-Metabolizing Memory (`scripts/learnings.mjs`)**: first-class `[CORRECTION]` rules, `[scope:<glob>]`, monotonic `[L-xxx]` IDs (`os.tmpdir()` exclusive lock), CJK-aware `<=800`-token BM25 + `<=320`-token pinned slot, Coordinator `--resolve-origin`, `supersede`, and human-gated `consolidate --apply`.
@@ -106,7 +104,7 @@ This fork (`main` branch on `Minokun/autoresearch`; upstream reference tracked o
 
 **Autoresearch generalizes these principles to ANY domain** — code, algorithms, ML/prompts, content, marketing, sales, security, DevOps, or anything with a mechanical verifier.
 
-**Architecture (`v2.1+` → `v2.3.07`):** A thin routing `SKILL.md` dispatches to **15 self-contained command protocols** (with compile-time per-host protocol stripping via `transform.sh` and slimmed prompts), backed by deterministic shell/Node control-plane scripts (`orchestrate.sh`, `swarm-ctl.mjs`, `rsi-gate.mjs`, `assert-eval.mjs`, `eval-tsv.mjs`, `blind-judge.mjs`, `fork-select.mjs`, `learnings.mjs`) and runtime safety hooks.
+**Architecture (`v2.1+` → `v2.3.08`):** A thin routing `SKILL.md` dispatches to **15 self-contained command protocols** (with compile-time per-host protocol stripping via `transform.sh` and slimmed prompts), backed by deterministic shell/Node control-plane scripts (`orchestrate.sh`, `swarm-ctl.mjs`, `rsi-gate.mjs`, `assert-eval.mjs`, `eval-tsv.mjs`, `blind-judge.mjs`, `fork-select.mjs`, `learnings.mjs`) and runtime safety hooks.
 
 ---
 
@@ -277,7 +275,7 @@ ln -sfn "$(pwd)/autoresearch/antigravity-plugin" ~/.gemini/config/plugins/autore
 agy plugin list
 ```
 
-You should see `autoresearch (enabled, 2.3.07-agy.1)` with 1 skill and 1 hook group (`eval-guard`, `dangerous-cmd-block`, `privacy-block`, `iteration-context`) plus native `swarm` and `run_workflow` support. Because it is symlinked to your clone, `git pull` updates Antigravity immediately.
+You should see `autoresearch (enabled, 2.3.08-agy.1)` with 1 skill and 1 hook group (`eval-guard`, `dangerous-cmd-block`, `privacy-block`, `iteration-context`) plus native `swarm` and `run_workflow` support. Because it is symlinked to your clone, `git pull` updates Antigravity immediately.
 
 ### DeepSeek Harness (DSH) Quick Start
 

@@ -38,6 +38,13 @@ Extract from `$ARGUMENTS` (any missing required items are derived in Phases 0–
 - `--swarm` — explicit backward-compatible alias for Mode A-RSI Swarm (`references/swarm-protocol.md`; already **ON by default** on Swarm-capable hosts)
 - `Swarm-Workers: N` — number of parallel explorer workers when Swarm Mode is active (default `3`)
 
+## Upstream Handoff Ingestion
+
+When chained from `plan`, `improve`, `reason`, `probe`, or Orchestrator (via `--chain` or latest `autoresearch/*/handoff.json`):
+- Read `handoff.json` (plus any linked `experiment_seed`, `selected_direction`, or `plan` `config`) to pre-populate `Goal`, `Scope`, `Metric`, `Direction`, `Verify`, `Confirm`, `Guard`, `Guard-Metric`, `Holdout`, `Dataset`, and `Policy`.
+- If upstream marked `measurable == false` or omitted a verified `Verify`, derive/scaffold a clean read-only Diagnostics verifier in Phase 1 (or stop cleanly at `L3_BLOCKED` — never fabricate a proxy metric).
+- Upstream handoff only pre-fills context and never bypasses RSI safety gates: ALWAYS run Phase 0 Gate 0–4 Audit, `orchestrate.sh screen-cmd`, Phase 1 Single Upfront Confirmation, and SHA256 immutable lock.
+
 ## Phase 0: 4-Gate RSI Readiness Audit
 
 1. Load domain reference only if applicable:
@@ -55,7 +62,7 @@ Extract from `$ARGUMENTS` (any missing required items are derived in Phases 0–
 
 ## Phase 1: Verifier Scaffolding, Safety Screen & Immutable Lock
 
-1. Derive or scaffold clean, read-only verifier scripts (preferring Diagnostics JSON: `{metric, guard_passed, guard_metrics, diagnostics}`) if the user only provided a natural-language goal. When wrapping regex, JSONPath, or numeric assertions, prefer `<skill_dir>/scripts/assert-eval.mjs` (`stdin`-only via pipe, `--config <rules.json>`, emits exit-0 Diagnostics JSON unless `--strict-exit` is passed for `Guard`). Never place evaluators inside `Scope`.
+1. Derive or scaffold clean, read-only verifier scripts (preferring Diagnostics JSON: `{metric, guard_passed, guard_metrics, diagnostics}`) if the user only provided a natural-language goal. When wrapping regex, JSONPath, or numeric assertions, prefer `<skill_dir>/scripts/assert-eval.mjs` (`stdin`-only via pipe, `--config <rules.json>`, emits exit-0 Diagnostics JSON unless `--strict-exit` is passed for `Guard`). Never place evaluators inside `Scope`. When optimizing a composite metric (`F1`, `Sharpe`, composite score) with a `Confirm` split, lock **both** splits' core floor metrics in `Guard-Metric` via stage-namespaced keys (e.g., `verify.recall_50 >= ...; confirm.recall_50 >= ...` or `confirm.max_dd >= ...`) so silent `Confirm` degradation fails in-loop before burning `Holdout`.
 2. **Safety Screen**: run `bash <skill_dir>/scripts/orchestrate.sh screen-cmd "<cmd>"` on every derived `Verify`, `Confirm`, and `Guard` command. Refuse on `refuse`.
 3. **Single Upfront Confirmation (`question`)**: check whether `autoresearch/sim/<module>.json` (or an overlapping-`Scope` persistent SIM) exists (or explicit `Carry-SIM:`), then present the proposed RSI config in one concise batch for confirmation:
    - Autonomy Tier (`L1_AUTO` / `L2_GATED`)

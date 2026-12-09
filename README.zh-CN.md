@@ -15,7 +15,7 @@
 [![OpenCode](https://img.shields.io/badge/OpenCode-Skill-purple)](https://opencode.ai)
 [![Codex](https://img.shields.io/badge/Codex-Skill-green?logo=openai&logoColor=white)](https://developers.openai.com/codex)
 [![pi](https://img.shields.io/badge/pi-Extension-teal)](https://github.com/earendil-works/pi-coding-agent)
-[![Version](https://img.shields.io/badge/version-2.3.07-blue.svg)](https://github.com/Minokun/autoresearch/releases)
+[![Version](https://img.shields.io/badge/version-2.3.08-blue.svg)](https://github.com/Minokun/autoresearch/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Based on](https://img.shields.io/badge/Based_on-Karpathy's_Autoresearch-orange)](https://github.com/karpathy/autoresearch)
 
@@ -27,7 +27,7 @@
 
 **全面支持 Google Antigravity、Claude Code、DeepSeek Harness (DSH)、Devin、OpenCode、OpenAI Codex、pi 与 Muse，覆盖 15 个核心命令、确定性 CLI 工具链与验证体系；其中 Antigravity、Claude Code、DSH、Devin 与 pi 原生提供运行时安全护栏，Antigravity、Claude Code Agent Teams 与 DSH 原生支持三模式 Swarm 并行编排。**
 
-> **v2.3.07 — Token 减法优化、编译期宿主裁剪、紧凑运行时线协议、KV 缓存前缀稳定与动态模型分层：** 通过 `scripts/transform.sh`（`strip_host_blocks`）按目标宿主编译专属协议视图（单宿主消除约 11–16 KB 跨宿主冗余噪声），并大幅精简 `SKILL.md`（`-43.0%`）、`swarm-protocol.md` 与 7 条 Mode B/C 命令；默认在 5 个控制面 CLI 中输出紧凑单行 JSON（支持 `--pretty` / `AR_PRETTY_JSON=1` 还原），配合连续 `trigger_fork` `fork_args` 缓存（`-41.6%`）、`sim show --since-round --summary --problem-id`（`-70.7%`）、`swarm-ctl --slim`（`propose` `-80.5%`、`submit` `-71.7%`）、`board --limit --summary` 与带防失忆 `[Prior negative/dead-ends]` 摘要的 `eval-tsv.mjs tail --rows 5`；通过静态优先提示词重排（`fork-and-flush.py` 最长公共前缀 LCP 达 `85.5%–87.7%`）、`multi-seed-confirm.py` 确定性 `asyncio` 子进程执行（含 `flash_lite` 降级）、Hook 稳态 `shouldSkipDuplicate` + 已关闭 RSI 过滤及动态 `swarm.models` 角色分层路由全面降低上下文与推理开销——并完整继承 `v2.3.06`（`--scope-hash` 去重、自代谢 `learnings.mjs`、`stdin`-only `assert-eval.mjs`、四宿主 `eval-guard` 对齐）、默认开启的**三模式 Swarm 引擎**与 `v2.3.04` 成对 sealed holdout / worktree 门禁。
+> **v2.3.08 — 仓库感知自主深度分诊、双端阶段命名空间护栏、保软链 `worktree-sync` 与同家族 Swarm 选模：** 将直接输入的 `/autoresearch <自然语言目标>` 从固定正则匹配升级为**只读仓库感知深度分诊**（`evolve-system`、`orchestrate.sh triage`、覆盖地基/挖掘/辩论/指标与强制 **RSI 升格** 的五维研判、大白话拍板简报，以及 `improve → reason → plan → rsi` 无损交接）；结合长程实测反哺加固 RSI 与 Swarm 运行面——**同模型家族优先**动态路由（避免跨供应商 `429`）、`verify.*` / `confirm.*` / `guard.*` 双端阶段命名空间护栏（在消耗封存 Holdout 前同步守住 Confirm 底线）、保留未跟踪 `.venv`/缓存软链的 `rsi-gate.mjs worktree-sync`、仅放行严格字面量 `.autoresearch-worktrees/` 与临时候选分支清理的安全 Hook，以及 `Unknown --problem-id` / `STALE_BASE` 控制面自愈提示——完整继承 `v2.3.07` **Token 减法优化**、`v2.3.06`（`--scope-hash` 去重、自代谢 `learnings.mjs`、`stdin`-only `assert-eval.mjs`、四宿主 `eval-guard` 对齐）及默认开启的**三模式 Swarm 引擎**。
 
 > **Fork-and-Flush 跳出局部最优：** 指标循环与 RSI 循环依据 [Cai et al. (arXiv:2610.07447)](https://arxiv.org/abs/2610.07447) 机制跳出平台期——在预算的 33%、66% 处或连续 5 轮未出现 `keep` 时，从当前最优提交派生 K 个**干净上下文**分支各自短跑并择优合并。默认一半分支随机探索，另一半由只读结果日志的无状态 Advisor 分配差异化实验（[Zhang et al., arXiv:2610.07625](https://arxiv.org/abs/2610.07625)），可通过 `Guided: R` 调节比例。详见 [guide/autoresearch.md](guide/autoresearch.md#getting-unstuck-fork-and-flush)。
 
@@ -35,7 +35,7 @@
 
 <br>
 
-[本 Fork 增强特性](#本-fork-核心增强-v2307) · [工作原理](#工作原理) · [命令总览](#命令总览) · [快速开始](#快速开始) · [RSI / CRSI 详解](#autoresearchrsi--rsi--crsi-模块自我进化闭环) · [指南目录](guide/) · [常见问题](#常见问题)
+[本 Fork 增强特性](#本-fork-核心增强-v2308) · [工作原理](#工作原理) · [命令总览](#命令总览) · [快速开始](#快速开始) · [RSI / CRSI 详解](#autoresearchrsi--rsi--crsi-模块自我进化闭环) · [指南目录](guide/) · [常见问题](#常见问题)
 
 </div>
 
@@ -70,19 +70,17 @@
 
 ---
 
-## 本 Fork 核心增强 (`v2.3.07`)
+## 本 Fork 核心增强 (`v2.3.08`)
 
-本仓库默认分支 `main`（原库对照镜像保存于 `upstream-master`）在默认开启的 Tri-Mode Swarm 并发引擎、`v2.3.06` 去重/自代谢记忆/四宿主护栏对齐及 RSI/CRSI 控制面基础上，于 `v2.3.07` 围绕**编译期裁剪、运行时线协议与防失忆减法、KV 缓存前缀稳定与动态模型分层**实施系统性 Token 减法：
+本仓库默认分支 `main`（原库对照镜像保存于 `upstream-master`）在默认开启的 Tri-Mode Swarm 并发引擎、`v2.3.07` Token 减法、`v2.3.06` 去重/自代谢记忆/四宿主护栏对齐及 RSI/CRSI 控制面基础上，于 `v2.3.08` 进一步实现**仓库感知深度分诊与长程实战加固**：
 
-1. **`v2.3.07` Token 减法：编译期宿主裁剪与提示词瘦身**
-   - **按宿主编译专属协议视图（`scripts/transform.sh`）**：`strip_host_blocks` 在分发编译期剥离无关宿主指令块（单宿主消除约 11–16 KB 跨宿主噪声，同时保持 `.claude/commands/autoresearch/regression.md` 与 `claude-plugin/commands/autoresearch/regression.md` 字节一致）。
-   - **核心路由瘦身与按需延迟加载**：精简 `SKILL.md`（`-43.0%`）、`references/swarm-protocol.md` 及 7 条 Mode B/C 命令协议（`debug`、`fix`、`security`、`probe`、`reason`、`predict`、`improve`），参考文档按需延迟加载。
-2. **`v2.3.07` Token 减法：运行时线协议与防失忆减法**
-   - **紧凑单行 JSON 默认输出**：`scripts/rsi-gate.mjs`、`scripts/swarm-ctl.mjs`、`scripts/eval-tsv.mjs`、`scripts/learnings.mjs` 与 `scripts/blind-judge.mjs` 默认输出紧凑单行 JSON（需要排版时可通过 `--pretty` 或 `AR_PRETTY_JSON=1` 开启）。
-   - **增量过滤读取、精简回执与防失忆摘要**：连续 `trigger_fork` 缓存 `fork_args`（保留首次完整载荷，节省 `-41.6%`）；`rsi-gate.mjs sim show --since-round --summary --problem-id`（`-70.7%`）；`swarm-ctl.mjs --slim`（`propose` `-80.5%`、`submit` `-71.7%`）与后置过滤 `board --limit --summary`；`eval-tsv.mjs tail --rows 5` 附带防失忆 `[Prior negative/dead-ends]` 摘要。
-3. **`v2.3.07` Token 减法：KV 缓存前缀稳定、Hook 净化与动态模型分层**
-   - **KV 缓存前缀稳定与确定性异步执行**：静态优先的提示词重排（`scripts/antigravity-workflows/fork-and-flush.py` 最长公共前缀 LCP 达 `85.5%–87.7%`），以及 `multi-seed-confirm.py` 中确定性 `asyncio` 子进程执行（支持 `flash_lite` 降级）。
-   - **Hook 稳态去重与动态模型分层**：Hook 层引入稳态 `shouldSkipDuplicate` 与已关闭 RSI 状态过滤（`iteration-context.cjs`、`subagent-context.cjs`、`ar-hook-utils.cjs`），并支持动态 `swarm.models` 角色到模型档位的路由。
+1. **`v2.3.08` 仓库感知自主深度分诊与无损阶段交接**
+   - **模型主导的五维深度分诊（`orchestrate.sh triage`、`evolve-system`）**：收到自然语言目标后，先以只读方式快扫里程碑文档、核心模块、测试与回测/留出集脚手架及历史 `LEARNINGS.md` / `sim/*.json`，按地基健康、需求挖掘、方案辩论、指标设计、强制 **RSI 自动升格**（命中量化/ML/算法/高过拟合/多模块演进自动上 RSI）做五维研判，并以大白话输出证据支撑的路线简报由你拍板。
+   - **上游 → RSI 无损交接**：`reason.md`、`plan.md` 与 `rsi.md` 支持自动吸纳上游 `handoff.json` 结论与约束，贯穿 `improve → reason → plan → rsi` 全链路，同时进入 `rsi` 仍严格执行四门禁审计、`screen-cmd` 与 SHA256 不可变锁定。
+2. **`v2.3.08` 长程实战加固：同家族选模、双端护栏、保软链同步与自愈引导**
+   - **同家族默认路由与双端阶段命名空间护栏**：Swarm 动态路由与配额回退优先同模型家族/供应商以减少跨供应商 `429`（`references/swarm-protocol.md`）；`rsi-gate.mjs evaluate` 在保留原有无前缀指标同时注入 `verify.*` / `confirm.*` / `guard.*` 阶段键，支持 `Guard-Metric` 同步锁死 Verify 与 Confirm 核心底线，避免过拟合消耗封存 Holdout。
+   - **保软链 `worktree-sync`、安全清理放行与自愈提示**：`rsi-gate.mjs worktree-sync` 一键将活跃 Worker 工作树同步到新基线同时完整保留未跟踪软链；`dangerous-cmd-block.cjs`（Claude、Antigravity、Devin）精确放行无变量无穿越的 `.autoresearch-worktrees/` 清理与临时候选分支删除（`rsi-cand-*`、`ar-tmp-*`、`ar-fork-*`）；`Unknown --problem-id` 与 `STALE_BASE` 报错附带可执行自愈指引。
+3. **Token 减法优化（`v2.3.07`）**：编译期 `strip_host_blocks` 按宿主裁剪、`SKILL.md`（`-43.0%`）与 7 条 Mode B/C 协议瘦身、5 个控制面 CLI 默认紧凑单行 JSON（`--pretty` / `AR_PRETTY_JSON=1` 可选还原）、连续 `trigger_fork` 缓存、`sim show --since-round --summary --problem-id`、`swarm-ctl --slim` + `board --limit --summary`、带防失忆 `[Prior negative/dead-ends]` 的 `eval-tsv.mjs tail`、KV 前缀重排（`fork-and-flush.py` LCP `85.5%–87.7%`）、确定性 `multi-seed-confirm.py` 与 Hook 稳态去重。
 4. **`--scope-hash` 去重、自代谢记忆与四宿主 `eval-guard` 对齐（`v2.3.06`）**
    - **免 git 预提交与串行去重**：`swarm-ctl.mjs hash-files` + `submit --scope-hash` 预提交去重，以及 `rsi-gate.mjs` `<run_dir>/seen-hashes.json` 串行回滚去重。
    - **自代谢记忆（`scripts/learnings.mjs`）**：一等 `[CORRECTION]` 规则、`[scope:<glob>]`、单调 `[L-xxx]` ID（`os.tmpdir()` 独占锁）、CJK 感知 `<=800` token BM25 + `<=320` token 置顶槽位、Coordinator `--resolve-origin`、`supersede` 与人工确认 `consolidate --apply`。
@@ -259,7 +257,7 @@ ln -sfn "$(pwd)/autoresearch/antigravity-plugin" ~/.gemini/config/plugins/autore
 agy plugin list
 ```
 
-确认输出中包含 `autoresearch (enabled, 2.3.07-agy.1)` 即可生效（含 15 命令 Skill、`eval-guard` / `privacy-block` / `dangerous-cmd-block` / `iteration-context` 护栏以及原生 `swarm` 与 `run_workflow` 并行脚本）。由于是软链，日后在仓库目录 `git pull` 即可实时更新。
+确认输出中包含 `autoresearch (enabled, 2.3.08-agy.1)` 即可生效（含 15 命令 Skill、`eval-guard` / `privacy-block` / `dangerous-cmd-block` / `iteration-context` 护栏以及原生 `swarm` 与 `run_workflow` 并行脚本）。由于是软链，日后在仓库目录 `git pull` 即可实时更新。
 
 ### DeepSeek Harness (DSH)
 

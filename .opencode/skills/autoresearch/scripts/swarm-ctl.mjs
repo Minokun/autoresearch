@@ -963,11 +963,15 @@ async function cmdResolve(flags) {
       });
     }
     if (TERMINAL_CANDIDATE_STATES.has(candidate.state)) {
+      const hint = candidate.state === 'STALE_BASE'
+        ? 'Candidate is STALE_BASE after an incumbent promotion. Sync worktree (rsi-gate.mjs worktree-sync), cherry-pick or replay onto the new incumbent_sha, re-verify locally, and submit a fresh candidate with the new --base-sha.'
+        : 'Candidate is already in a terminal state and cannot be resolved again.';
       reject3({
         ok: false,
         reason: 'invalid_candidate_state',
         candidate_id: candidateId,
         state: candidate.state,
+        hint,
       });
     }
 

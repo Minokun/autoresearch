@@ -16,12 +16,12 @@ Extract from $ARGUMENTS:
 
 Remaining text = goal description.
 
-## Upstream Handoff Ingestion (when chained from `improve` or given `handoff.json`)
+## Upstream Handoff Ingestion (when chained from `improve` / `reason` / `probe` / Orchestrator or given `handoff.json`)
 
-If invoked with an upstream `improve` `handoff.json` (or `--from-improve`):
-1. Read `findings[]` and locate selected `experiment_seed` entries (if multiple, ask user which seed to plan via ask_user_question).
-2. If `experiment_seed.measurable == false` → do NOT fabricate a proxy metric; advise routing via `experiment_seed.recommended_route` (e.g. `probe` → `build-feature` TDD ladder) and exit cleanly unless user overrides.
-3. If `experiment_seed.measurable == true` → pre-fill `Goal`, `Scope`, `Metric`, `Direction`, and `Guard` from `experiment_seed`, skip redundant `Setup` questions, and jump directly to `Verify` derivation + `screen-cmd` + dry-run.
+If invoked with an upstream `handoff.json` (from `improve`, `reason`, `probe`, or Orchestrator, or via `--from-improve`):
+1. Read `findings[]`, `selected_direction` (from `reason`), and any `experiment_seed` entries (if multiple candidates exist, ask user which seed/direction to plan via `ask_user_question`).
+2. If `experiment_seed.measurable == false` → do NOT fabricate a proxy metric; advise routing via `experiment_seed.recommended_route` (e.g. `reason`, `probe`, or `build-feature` TDD ladder) and exit cleanly unless user overrides.
+3. If `experiment_seed.measurable == true` or `selected_direction` is concrete → pre-fill `Goal`, `Scope`, `Metric`, `Direction`, `Guard`, `Confirm`, and `Holdout` hints from upstream, skip redundant `Setup` questions, and jump directly to `Verify` derivation + `screen-cmd` + dry-run.
 
 ## Setup (if Goal missing)
 
@@ -74,13 +74,19 @@ For subjective / non-mechanically-verifiable goals:
 4. Dry-run the Verify command → confirm it outputs a valid number (or valid Diagnostics JSON)
 5. If dry-run fails → adjust command and retry
 
-## Phase 5: Derive Guard (optional)
+## Phase 5: Derive Guard & RSI Readiness Check
 
 Propose a Guard command if applicable:
 - Test suite: `npm test` / `pytest` / `go test ./...`
 - Type check: `tsc --noEmit` / `mypy`
 - Build: `npm run build`
 - None if not applicable
+
+**RSI Readiness Check (`recommended_executor: "rsi" | "classic"`):**
+Evaluate whether the goal/repo exhibits high-overfit, stochastic, quant/trading, ML/ranking/retrieval/prompt, multi-module coupled, or continuous milestone-evolution signals (or `--rsi` / Orchestrator targets `rsi`). When true:
+- Also derive `Confirm:` (out-of-sample / multi-seed / held-out dev slice), `Guard-Metric:` bounds, and `Holdout:` patterns (never place evaluators or holdouts inside `Scope`).
+- When optimizing a composite metric (`F1`, `Sharpe`, composite score) with a `Confirm` split, lock **both** splits' core floor metrics in `Guard-Metric` using stage-namespaced keys (e.g., `verify.recall_50 >= 0.50; confirm.recall_50 >= 0.50` or `confirm.max_dd >= -0.15`) so silent `Confirm` degradation is rejected in-loop BEFORE burning the sealed `Holdout`.
+- Default `recommended_executor` to `"rsi"` (keep `"classic"` only for simple, single-file, deterministic micro-optimizations).
 
 ## Phase 6: Suggest Iterations
 
@@ -92,16 +98,19 @@ Based on goal complexity:
 
 ## Phase 7: Present Config
 
-Output a ready-to-run autoresearch config block:
+Output a ready-to-run autoresearch config block (emit `/autoresearch rsi` when RSI Readiness Check recommends `"rsi"`; `/autoresearch` Classic only for simple deterministic single-file tasks):
 
 ```
-/autoresearch
+/autoresearch rsi   # or /autoresearch for simple deterministic single-file loops
 Goal: {derived goal}
 Scope: {derived globs}
 Metric: {derived metric}
 Direction: {higher_is_better|lower_is_better}
 Verify: {derived command}
+Confirm: {derived confirm command or omit}
 Guard: {derived guard or omit}
+Guard-Metric: {derived quantitative bounds or omit}
+Holdout: {sealed holdout pattern or omit}
 Iterations: {suggested count}
 ```
 
@@ -109,6 +118,6 @@ Ask user: "Run this config now, or adjust?"
 
 ## Chain Handoff
 
-If --chain set:
-- Write handoff.json: version "2.1.0", source "plan", timestamp, status COMPLETE, config = derived config block
-- Invoke next target via the `autoresearch` skill's Subcommand routing, with the derived config
+If `--chain` set:
+- Write `handoff.json`: `version: "2.1.0"`, `source: "plan"`, `timestamp`, `status: "COMPLETE"`, `recommended_executor` (`"rsi"` | `"classic"`), `rsi_signals` (`[string]`), `config` (`Goal`, `Scope`, `Metric`, `Direction`, `Verify`, optional `Confirm`, `Guard`, `Guard-Metric`, `Holdout`, `Iterations`).
+- Invoke next target via the `autoresearch` skill's Subcommand routing, with the derived config.

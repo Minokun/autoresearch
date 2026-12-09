@@ -178,7 +178,7 @@ All `scripts/...` paths resolve relative to `<skill_dir>`. Pass `--slim` on writ
      [--new-incumbent-sha <sha>] [--new-metric <num>] [--notes "<text>"]
    ```
 5. **Runner-Up `cherry-pick` Stacking on `STALE_BASE`**:
-   - When `resolve --outcome promoted` advances `incumbent_sha`, any remaining `QUEUED_FOR_GATE` candidates built on the old SHA transition to `STALE_BASE` (returned in `rebase_candidates`).
+   - When `resolve --outcome promoted` advances `incumbent_sha`, sync active worker worktrees cleanly via `node <skill_dir>/scripts/rsi-gate.mjs worktree-sync --manifest <run_dir>/rsi-manifest.json --all` (preserves symlinks/venv caches; avoid manual `git reset --hard` loops). Any remaining `QUEUED_FOR_GATE` candidates built on the old SHA transition to `STALE_BASE` (returned in `rebase_candidates`).
    - For promising `STALE_BASE` runner-ups (e.g., `fast_metric` beating the new incumbent or targeting a disjoint error bucket), refresh a worktree at the new `incumbent_sha` and run `git cherry-pick <candidate_sha>`. If clean, re-verify and re-submit with the new `--base-sha`; if conflicted, `git cherry-pick --abort` and skip/drop.
 6. **Periodic Wildcard Flush**:
    - Every 4–6 gate evaluations (or whenever `wildcard` completes a round or `loop_control.recommended_action === "trigger_fork"`), retire the old `wildcard` and spawn a fresh zero-history `wildcard` anchored at the current `incumbent_sha`, reading only artifacts + `board --exclude-channel debate`.
@@ -307,7 +307,7 @@ Mode C is designed for high-throughput parallel sharding and race-to-repro workf
 
 ### Role-to-Tier Dynamic Routing (M6)
 
-- **Dynamic discovery only:** Coordinator queries `swarm{action:"models"}` (or host model catalog) at runtime — **NEVER hardcode vendor model IDs** in prompts or workflows.
+- **Dynamic discovery & Same-Family Default (prevent cross-vendor 429):** Coordinator queries `swarm{action:"models"}` (or host model catalog) at runtime — **NEVER hardcode vendor model IDs** in prompts or workflows. Unless the user explicitly requests a cross-vendor model, omit `model` (inherit coordinator's own model) for frontier/code-editing workers, and pick lightweight (`monitor`, `evaluator`, read-only scouts) and failover models from the **same model family/vendor** as the coordinator first. Only switch cross-vendor on explicit user request or after same-family options are exhausted.
 - **Lightweight tier allowed ONLY for:** `monitor`, `evaluator`, and read-only collection scouts (`security` initial vector scouts, `improve` Category scouts, `learn` file scouts).
 - **HARD-LOCK frontier/inherited model (omit `model` or pin frontier) for:** `diagnostician`, `wildcard`, `live-critic`, `rsi-critic.py`, `blind-judge`, `pre-mortem` (plus code-editing `explorer-*` / `fixer-*` / `verify-poc` unless explicitly overridden).
 
@@ -330,12 +330,12 @@ When running on **Antigravity** for Mode A (`rsi`, classic metric loops), Mode B
    - **Monitor**: add a dedicated stall monitor (`swarm{action:"add", name:"monitor", brief:"Load the swarm_monitor skill and follow it. Periodically verify swarm-ctl.mjs status --stall-sec 300 and post only to break a stall."}`) for long-running Mode A/C loops.
    - **Swarm Pane (`plan.json`)**: when the Antigravity UI `swarm_pane` (`plan.json`) is active, keep role assignments, candidate statuses, and phase milestones updated in `plan.json` so the live pane reflects true progress.
 3. **Quota / Capacity Failover (`swarm.model`)**:
-   - If a worker hits quota exhaustion, capacity limits, or a `[quota]` low-quota warning, call `swarm{action:"models"}` and then `swarm{action:"model", name:"<worker>", model:"<fallback_model>"}` with an explanation. **Never** `kill` and re-`add` a worker when `swarm.model` can preserve its conversation state.
+   - If a worker hits quota exhaustion, capacity limits, or a `[quota]` low-quota warning, call `swarm{action:"models"}` and then `swarm{action:"model", name:"<worker>", model:"<fallback_model>"}` with an explanation — preferring **same-family** models first unless exhausted or user-requested. **Never** `kill` and re-`add` a worker when `swarm.model` can preserve its conversation state.
 4. **Isolated `#blind` Execution (`run_workflow` — NEVER `swarm.add` for Judges)**:
    - Run Mode A-RSI Phase 3 Critic via `run_workflow(ScriptPath="<skill_dir>/workflows/rsi-critic.py", Args={"manifest_path": "<run_dir>/rsi-manifest.json"})` — outside the `#debate` board.
    - Run Mode B `reason` Blind Judge Panels via `run_workflow` (or parallel cold-start non-swarm `invoke_subagent` calls) receiving ONLY anonymized `Label-X/Y/Z` texts from `scripts/blind-judge.mjs prepare`, then tally with `scripts/blind-judge.mjs tally`. **NEVER spawn Blind Judges with `swarm{action:"add"}`.**
-5. **Clean Land & Teardown**:
-   - Land winning candidate SHAs (`rsi-gate.mjs evaluate --from-sha <sha>` for Mode A-RSI, or Coordinator `git merge --squash <sha>` + `Verify`/`Target`/`Guard` for Mode A-Classic / Mode C `fix`) BEFORE killing any `workspace:"share"` worker (`kill` deletes the worker's share workspace).
+5. **Clean Land, Sync & Teardown**:
+   - Land winning candidate SHAs (`rsi-gate.mjs evaluate --from-sha <sha>` + `rsi-gate.mjs worktree-sync --manifest <run_dir>/rsi-manifest.json --all` for Mode A-RSI, or Coordinator `git merge --squash <sha>` + `Verify`/`Target`/`Guard` for Mode A-Classic / Mode C `fix`) BEFORE killing any `workspace:"share"` worker (`kill` deletes the worker's share workspace).
    - Kill helpers (`swarm{action:"kill", name:"..."}`), run `rsi-gate.mjs worktree-clean --all` (if RSI), run `swarm-ctl.mjs close` (using `--reason found_repro` when `debug` halts on minimal repro), and finish (`rsi-gate.mjs finalize` for Mode A-RSI).
 
 <!-- /host -->

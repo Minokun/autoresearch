@@ -1,6 +1,6 @@
 {
   "name": "autoresearch",
-  "version": "2.3.07-devin.1",
+  "version": "2.3.08-devin.1",
   "description": "Autonomous goal-directed iteration, RSI/CRSI module loops with immutable verifier locks, Self-Improvement Memory (SIM), and 7-point adversarial critic review, algorithm experiments, and product optimization workflows.",
   "author": {
     "name": "Minokun (fork of uditgoenka/autoresearch)"

@@ -55,6 +55,11 @@ classify() {
     echo "ship-ready"; return 0
   fi
 
+  # Open-ended system continuation / elevation after existing milestones
+  if printf '%s' "$g" | grep -qE '(^|[^[:alnum:]_])(how.*(improve|evolve).*next|what.*improve.*next|where.*improve.*next|next milestone)|(怎么(继续|进一步)?提升|如何(继续|进一步)?提升|继续(提升|演进|迭代|升级)|还有(什么|哪些)?提升空间|下一步(怎么|如何|该怎么)(提升|做|走|演进))'; then
+    echo "evolve-system"; return 0
+  fi
+
   # Product direction — requires a "what …" question so bare "next"/"build" in a
   # build-feature goal (e.g. "build the next-gen parser") doesn't mis-route here.
   # Checked before optimize-metric so "产品优化" routes to what-to-build.
@@ -625,8 +630,283 @@ screen-state-predicate() {
   screen-cmd "$pred"
 }
 
+# ---------------------------------------------------------------------------
+# triage: read-only goal + workspace snapshot for autonomous orchestrator triage.
+# Usage: orchestrate.sh triage <goal-string> [repo_root] [--pretty]
+# Never executes repo tests, builds, or eval scripts.
+# ---------------------------------------------------------------------------
+triage() {
+  local goal="${1:?usage: triage <goal-string> [repo_root] [--pretty]}"
+  shift
+  local repo_root="."
+  local pretty="0"
+  for arg in "$@"; do
+    if [[ "$arg" == "--pretty" ]]; then
+      pretty="1"
+    elif [[ "$repo_root" == "." ]]; then
+      repo_root="$arg"
+    fi
+  done
+  if [[ "${AR_PRETTY_JSON:-0}" == "1" ]]; then
+    pretty="1"
+  fi
+  if [[ ! -d "$repo_root" ]]; then
+    echo "ERROR: repo_root does not exist: $repo_root" >&2
+    return 2
+  fi
+
+  local classify_hint
+  classify_hint=$(classify "$goal")
+
+  node - "$goal" "$repo_root" "$classify_hint" "$pretty" <<'NODE'
+const fs = require('fs');
+const path = require('path');
+const { execFileSync } = require('child_process');
+
+const [goal, repoRootRaw, classifyHint, prettyFlag] = process.argv.slice(2);
+const repoRoot = path.resolve(repoRootRaw);
+const pretty = prettyFlag === '1';
+
+const SKIP_DIRS = new Set([
+  '.git', 'node_modules', '.venv', 'venv', '__pycache__',
+  'dist', 'build', 'target', '.next', '.cache', 'coverage',
+]);
+const IGNORE_EXT_RE = /\.(lock|png|jpe?g|gif|svg|ico|webp|pdf|woff2?|ttf|eot|mp4|zip|tar|gz)$/i;
+const LOCK_FILE_RE = /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock|poetry\.lock|Gemfile\.lock)$/i;
+
+const scannedPaths = [];
+const maxDepth = 3;
+const maxEntries = 2000;
+
+function walk(dir, depth) {
+  if (depth > maxDepth || scannedPaths.length >= maxEntries) return;
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    if (scannedPaths.length >= maxEntries) break;
+    if (SKIP_DIRS.has(entry.name)) continue;
+    const full = path.join(dir, entry.name);
+    const rel = path.relative(repoRoot, full).split(path.sep).join('/');
+    if (rel === 'autoresearch' || rel.startsWith('autoresearch/')) continue;
+    if (entry.isDirectory()) {
+      walk(full, depth + 1);
+    } else if (entry.isFile()) {
+      scannedPaths.push(rel);
+    }
+  }
+}
+
+walk(repoRoot, 0);
+
+// Git metadata (read-only, safe in non-git dirs)
+let isGitRepo = false;
+let dirtyCount = 0;
+let recentCommits = [];
+try {
+  const inside = execFileSync('git', ['rev-parse', '--is-inside-work-tree'], {
+    cwd: repoRoot,
+    timeout: 2000,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+  }).trim();
+  if (inside === 'true') {
+    isGitRepo = true;
+    try {
+      const st = execFileSync('git', ['status', '--porcelain'], {
+        cwd: repoRoot,
+        timeout: 2000,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      dirtyCount = st.split('\n').filter(Boolean).length;
+    } catch {
+      dirtyCount = 0;
+    }
+    try {
+      const log = execFileSync('git', ['log', '-n', '5', '--pretty=format:%s'], {
+        cwd: repoRoot,
+        timeout: 2000,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      recentCommits = log.split('\n').map(s => s.trim()).filter(Boolean).slice(0, 5);
+    } catch {
+      recentCommits = [];
+    }
+  }
+} catch {
+  isGitRepo = false;
+}
+
+const g = String(goal || '');
+const milestoneRe = /(roadmap|milestone|prd|design|arch|\bm[1-9]\b|m[1-9][-_]|phase[-_]?[0-9])/i;
+const evalRe = /(eval|bench|backtest|metric|score|verify|strategy|factor|alpha|quant|train)/i;
+const holdoutRe = /(holdout|oos|out[-_]?of[-]?sample|walk[-_]?forward|validation|val[-_]?split|confirm[-_]?split)/i;
+const testFileRe = /(^|\/)(test|spec)s?(\/|$)|(\.|_)(test|spec)\.[a-z0-9]+$|^test_.*\.[a-z0-9]+$/i;
+const quantDomainRe = /(quant|backtest|strategy|factor|alpha|sharpe|calmar|drawdown|portfolio|model|train|ranking|retrieval|benchmark|eval|prompt|量化|回测|策略|因子|夏普|卡玛|回撤|模型|算法|检索|排序)/i;
+
+const hasReadme = scannedPaths.some(p => /^readme(\.[^/]+)?$/i.test(p));
+const milestoneDocs = scannedPaths.filter(p => milestoneRe.test(p)).slice(0, 5);
+const testFilesCount = scannedPaths.filter(p => testFileRe.test(p)).length;
+const evalOrBacktestFiles = scannedPaths
+  .filter(p => !IGNORE_EXT_RE.test(p) && !LOCK_FILE_RE.test(p) && evalRe.test(p))
+  .slice(0, 5);
+const hasHoldoutOrSplits = scannedPaths.some(p => holdoutRe.test(p));
+
+// Prior autoresearch state (read-only)
+const arDir = path.join(repoRoot, 'autoresearch');
+let hasLearnings = false;
+let simModules = [];
+let recentRuns = [];
+let latestHandoff = null;
+
+if (fs.existsSync(arDir)) {
+  hasLearnings = fs.existsSync(path.join(arDir, 'LEARNINGS.md'));
+  const simDir = path.join(arDir, 'sim');
+  if (fs.existsSync(simDir)) {
+    try {
+      simModules = fs.readdirSync(simDir)
+        .filter(f => f.endsWith('.json'))
+        .sort()
+        .map(f => f.replace(/\.json$/, ''));
+    } catch {
+      simModules = [];
+    }
+  }
+  try {
+    const runEntries = fs.readdirSync(arDir, { withFileTypes: true })
+      .filter(d => d.isDirectory() && d.name !== 'sim')
+      .map(d => {
+        const full = path.join(arDir, d.name);
+        let mtimeMs = 0;
+        try { mtimeMs = fs.statSync(full).mtimeMs; } catch {}
+        return { name: d.name, full, mtimeMs };
+      })
+      .sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name));
+    recentRuns = runEntries.slice(0, 3).map(r => r.name);
+    for (const r of runEntries) {
+      const hp = path.join(r.full, 'handoff.json');
+      if (fs.existsSync(hp)) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(hp, 'utf8'));
+          latestHandoff = {
+            path: `autoresearch/${r.name}/handoff.json`,
+            source: typeof parsed.source === 'string' ? parsed.source : null,
+            status: typeof parsed.status === 'string' ? parsed.status : null,
+          };
+          break;
+        } catch {
+          // ignore malformed handoff
+        }
+      }
+    }
+  } catch {
+    recentRuns = [];
+  }
+}
+
+const goalSignals = {
+  explicit_rsi: /(^|[^a-z0-9_])rsi([^a-z0-9_]|$)|(自我进化|递归改进|递归自改进|模块自迭代|模块提升闭环)/i.test(g),
+  open_ended_elevation: classifyHint === 'evolve-system',
+  discovery: classifyHint === 'what-to-build' || classifyHint === 'explore' || classifyHint === 'evolve-system'
+    || /(挖掘需求|痛点|瓶颈|怎么提升|提升空间|discover|roadmap|prd|what.*next)/i.test(g),
+  debate: classifyHint === 'decide-design' || /(辩论|方案选型|权衡|trade[- ]?off|debate|compare|which approach)/i.test(g),
+  metric: classifyHint === 'optimize-metric' || /(metric|verify|benchmark|latency|throughput|accuracy|sharpe|drawdown|指标|准确率|夏普|回撤|耗时|优化)/i.test(g),
+  fix: classifyHint === 'fix-broken' || /(fix|bug|error|crash|broken|fail|debug|修复|报错|异常|崩溃|故障)/i.test(g),
+  security: classifyHint === 'harden' || /(security|vuln|audit|owasp|cve|harden|安全|漏洞|审计|鉴权)/i.test(g),
+  ship: classifyHint === 'ship-ready' || /(ship|release|deploy|publish|发布|上线|部署)/i.test(g),
+  quant_or_ml_domain: quantDomainRe.test(g) || scannedPaths.some(p => !IGNORE_EXT_RE.test(p) && !LOCK_FILE_RE.test(p) && quantDomainRe.test(p)),
+};
+
+const rsiReasons = [];
+if (goalSignals.explicit_rsi) rsiReasons.push('explicit_rsi_goal');
+if (goalSignals.quant_or_ml_domain) rsiReasons.push('high_overfit_quant_ml_domain');
+if (evalOrBacktestFiles.length > 0 && ['evolve-system', 'optimize-metric', 'rsi-improve', 'explore', 'what-to-build'].includes(classifyHint)) {
+  rsiReasons.push('existing_eval_or_backtest_harness');
+}
+if (simModules.length > 0) rsiReasons.push('existing_sim_lineage');
+if (classifyHint === 'evolve-system' && (milestoneDocs.length > 0 || testFilesCount > 0)) {
+  rsiReasons.push('multi_stage_system_evolution');
+}
+
+const rsiRecommended = rsiReasons.length > 0;
+
+let suggestedPipeline;
+switch (classifyHint) {
+  case 'rsi-improve':
+    suggestedPipeline = ['rsi'];
+    break;
+  case 'evolve-system':
+    suggestedPipeline = rsiRecommended ? ['improve', 'reason', 'plan', 'rsi'] : ['improve', 'reason', 'plan', 'classic'];
+    break;
+  case 'optimize-metric':
+    suggestedPipeline = rsiRecommended ? ['plan', 'rsi'] : ['plan', 'classic', 'evals'];
+    break;
+  case 'fix-broken':
+    suggestedPipeline = ['debug', 'fix', 'regression'];
+    break;
+  case 'harden':
+    suggestedPipeline = ['security', 'fix', 'security'];
+    break;
+  case 'ship-ready':
+    suggestedPipeline = ['probe', 'debug', 'fix', 'regression', 'ship'];
+    break;
+  case 'build-feature':
+    suggestedPipeline = ['plan', 'debug', 'fix', 'regression'];
+    break;
+  case 'what-to-build':
+    suggestedPipeline = rsiRecommended ? ['improve', 'plan', 'rsi'] : ['improve'];
+    break;
+  case 'decide-design':
+    suggestedPipeline = ['reason'];
+    break;
+  case 'document':
+    suggestedPipeline = ['learn'];
+    break;
+  default:
+    suggestedPipeline = ['probe', 'scenario', 'plan'];
+    break;
+}
+
+const out = {
+  classify_hint: classifyHint,
+  goal_signals: goalSignals,
+  repo_signals: {
+    is_git_repo: isGitRepo,
+    dirty_count: dirtyCount,
+    recent_commits: recentCommits,
+    has_readme: hasReadme,
+    milestone_docs: milestoneDocs,
+    test_files_count: testFilesCount,
+    eval_or_backtest_files: evalOrBacktestFiles,
+    has_holdout_or_splits: hasHoldoutOrSplits,
+    prior_autoresearch: {
+      has_learnings: hasLearnings,
+      sim_modules: simModules,
+      recent_runs: recentRuns,
+      latest_handoff: latestHandoff,
+    },
+  },
+  rsi_elevation: {
+    recommended: rsiRecommended,
+    reasons: rsiReasons,
+  },
+  suggested_pipeline: suggestedPipeline,
+  note: 'advisory_hint_only: read key repo files and make the final multi-stage decision before user sign-off',
+};
+
+console.log(pretty ? JSON.stringify(out, null, 2) : JSON.stringify(out));
+NODE
+}
+
 case "${1:-}" in
   classify)               shift; classify               "$@" ;;
+  triage)                 shift; triage                 "$@" ;;
   next-hop)               shift; next-hop               "$@" ;;
   units)                  shift; units                  "$@" ;;
   plateau)                shift; plateau                "$@" ;;
@@ -634,5 +914,5 @@ case "${1:-}" in
   verdict)                shift; verdict                "$@" ;;
   validate-state)         shift; validate-state         "$@" ;;
   screen-state-predicate) shift; screen-state-predicate "$@" ;;
-  *) echo "usage: $0 {classify|next-hop|units|plateau|screen-cmd|verdict|validate-state|screen-state-predicate}" >&2; exit 64 ;;
+  *) echo "usage: $0 {classify|triage|next-hop|units|plateau|screen-cmd|verdict|validate-state|screen-state-predicate}" >&2; exit 64 ;;
 esac

@@ -488,5 +488,11 @@ assert_js "$BOARD_LIM" 'data.ok === true && data.returned === 5 && data.events.l
 BOARD_SUM=$(node "$CTL" board --state "$STATE6" --channel submit --limit 2 --summary)
 assert_js "$BOARD_SUM" 'data.ok === true && data.returned === 2 && data.events.every(e => typeof e.description === "string" && e.description.length <= 160 && (e.description.endsWith("...") || e.description.length < 160)) && data.events[0].description.length === 160' "board --summary truncates long description strings to <= 160 chars"
 
+# resolve on STALE_BASE candidate C-002 must exit 3 with actionable hint
+STALE_RES_CODE=0
+STALE_RES_OUT=$(node "$CTL" resolve --state "$STATE6" --candidate C-002 --outcome discarded 2>/dev/null) || STALE_RES_CODE=$?
+[[ "$STALE_RES_CODE" -eq 3 ]] && pass "resolve on STALE_BASE exits 3" || fail "resolve on STALE_BASE exits 3 (got $STALE_RES_CODE)"
+assert_js "$STALE_RES_OUT" 'data.ok === false && data.reason === "invalid_candidate_state" && data.state === "STALE_BASE" && typeof data.hint === "string" && data.hint.includes("worktree-sync") && data.hint.includes("--base-sha")' "resolve on STALE_BASE emits actionable hint with worktree-sync and --base-sha"
+
 printf '\n=== Summary: %d/%d passed ===\n' "$PASS" "$TOTAL"
 [[ "$FAIL" -eq 0 ]]

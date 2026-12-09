@@ -110,6 +110,24 @@ assert_eq '{"decision":"allow"}' "$OUT" "dangerous-cmd-block: allows --force-wit
 OUT=$(run_hook "dangerous-cmd-block.cjs" "{\"cwd\":\"$TMP_INACTIVE\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"rm -rf ./tmp\"}}}")
 assert_eq '{"decision":"allow"}' "$OUT" "dangerous-cmd-block: allows when no active run"
 
+OUT=$(run_hook "dangerous-cmd-block.cjs" "{\"cwd\":\"$TMP_WS\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"rm -rf .autoresearch-worktrees/rsi-1/explorer-1/tmp_cache\"}}}")
+assert_eq '{"decision":"allow"}' "$OUT" "dangerous-cmd-block: allows literal rm -rf inside .autoresearch-worktrees"
+
+OUT=$(run_hook "dangerous-cmd-block.cjs" "{\"cwd\":\"$TMP_WS\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git -C .autoresearch-worktrees/rsi-1/explorer-1 reset --hard abc123\"}}}")
+assert_eq '{"decision":"allow"}' "$OUT" "dangerous-cmd-block: allows git -C worktree reset --hard"
+
+OUT=$(run_hook "dangerous-cmd-block.cjs" "{\"cwd\":\"$TMP_WS\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git branch -D rsi-cand-c001 ar-tmp-1\"}}}")
+assert_eq '{"decision":"allow"}' "$OUT" "dangerous-cmd-block: allows git branch -D on temporary candidate branches"
+
+OUT=$(run_hook "dangerous-cmd-block.cjs" "{\"cwd\":\"$TMP_WS\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"rm -rf .autoresearch-worktrees\"}}}")
+assert_contains '"decision":"deny"' "$OUT" "dangerous-cmd-block: still denies rm -rf .autoresearch-worktrees root"
+
+OUT=$(run_hook "dangerous-cmd-block.cjs" "{\"cwd\":\"$TMP_WS\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"rm -rf .autoresearch-worktrees/../src\"}}}")
+assert_contains '"decision":"deny"' "$OUT" "dangerous-cmd-block: still denies traversal out of .autoresearch-worktrees"
+
+OUT=$(run_hook "dangerous-cmd-block.cjs" "{\"cwd\":\"$TMP_WS\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git branch -D rsi-cand-c001 main\"}}}")
+assert_contains '"decision":"deny"' "$OUT" "dangerous-cmd-block: still denies mixed temp and main branch deletion"
+
 # 2. privacy-block: asks on .env, allows .env.example, asks on cat .env
 OUT=$(run_hook "privacy-block.cjs" "{\"cwd\":\"$TMP_WS\",\"toolCall\":{\"name\":\"read_file\",\"args\":{\"Path\":\"$TMP_WS/.env\"}}}")
 assert_contains '"decision":"ask"' "$OUT" "privacy-block: asks on .env read"

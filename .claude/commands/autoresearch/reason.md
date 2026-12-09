@@ -24,6 +24,11 @@ Extract from $ARGUMENTS:
 
 Remaining text not matching flags = task description.
 
+## Upstream Handoff Ingestion
+
+If chained from `improve` / `probe` / Orchestrator or a recent `autoresearch/*/handoff.json` is referenced:
+- Read `handoff.json` (plus any linked `prd-*.md` or candidate directions in `findings[]`) to pre-fill `Task:` and `Domain:` instead of asking the user to re-enter them.
+
 ## Setup (if Task or Domain missing)
 
 AskUserQuestion (single batch):
@@ -101,5 +106,5 @@ Follow `references/knowledge-loop.md` to check prior `[DECISION]`/`[DEAD_END]` r
 
 ## Chain Handoff
 
-After completion, write handoff.json: version "2.1.0", source "reason", timestamp, status (COMPLETE|CONVERGED|USER_INTERRUPT|BOUNDED|ERROR), results_tsv path, findings = [{id, type: "recommendation", summary: winner description}], config{task, domain, mode}.
-Invoke next target in --chain order via the `autoresearch` skill's Subcommand routing. Propagate --evals flag.
+After completion, write `handoff.json`: `version: "2.1.0"`, `source: "reason"`, `timestamp`, `status` (`COMPLETE|CONVERGED|USER_INTERRUPT|BOUNDED|ERROR`), `results_tsv` path, `findings: [{id, type: "recommendation", summary: winner description}]`, `selected_direction` (winning candidate title + scope summary), `rationale`, `key_tradeoffs`, `next_recommended_stage` (e.g., `"plan"` or `"rsi"`), and `config: {task, domain, mode}`.
+Invoke next target in `--chain` order via the `autoresearch` skill's Subcommand routing. Propagate `--evals` flag.

@@ -1,6 +1,6 @@
 {
   "name": "dsh-autoresearch-guard",
-  "version": "2.3.07",
+  "version": "2.3.08",
   "description": "DeepSeek Harness plugin providing 0-LLM-tool autoresearch RSI evaluation/holdout/control-plane guardrails and the bundled autoresearch skill.",
   "type": "module",
   "main": "lib/index.js",

@@ -468,6 +468,31 @@ assert_exit 2 "dangerous-cmd-block: matches push --force substring"
 run_hook "dangerous-cmd-block.cjs" '{"tool_name":"Bash","tool_input":{"command":"/bin/rm -r -f build"}}'
 assert_exit 2 "dangerous-cmd-block: blocks path-qualified rm -r -f"
 
+# Safe cleanup exemptions (strict literal paths/prefixes only)
+run_hook "dangerous-cmd-block.cjs" '{"tool_name":"Bash","tool_input":{"command":"rm -rf .autoresearch-worktrees/rsi-1/explorer-1/tmp_cache"}}'
+assert_exit 0 "dangerous-cmd-block: allows literal rm -rf inside .autoresearch-worktrees"
+
+run_hook "dangerous-cmd-block.cjs" '{"tool_name":"Bash","tool_input":{"command":"git -C .autoresearch-worktrees/rsi-1/explorer-1 reset --hard abc123"}}'
+assert_exit 0 "dangerous-cmd-block: allows git -C worktree reset --hard"
+
+run_hook "dangerous-cmd-block.cjs" '{"tool_name":"Bash","tool_input":{"command":"git branch -D rsi-cand-c001 ar-tmp-1"}}'
+assert_exit 0 "dangerous-cmd-block: allows git branch -D on temporary candidate branches"
+
+run_hook "dangerous-cmd-block.cjs" '{"tool_name":"Bash","tool_input":{"command":"rm -rf .autoresearch-worktrees"}}'
+assert_exit 2 "dangerous-cmd-block: still blocks rm -rf .autoresearch-worktrees root"
+
+run_hook "dangerous-cmd-block.cjs" '{"tool_name":"Bash","tool_input":{"command":"rm -rf .autoresearch-worktrees/../src"}}'
+assert_exit 2 "dangerous-cmd-block: still blocks traversal out of .autoresearch-worktrees"
+
+run_hook "dangerous-cmd-block.cjs" '{"tool_name":"Bash","tool_input":{"command":"rm -rf \"$WT/cache\""}}'
+assert_exit 2 "dangerous-cmd-block: still blocks shell variables in rm -rf"
+
+run_hook "dangerous-cmd-block.cjs" '{"tool_name":"Bash","tool_input":{"command":"git -C \"$WT\" reset --hard HEAD"}}'
+assert_exit 2 "dangerous-cmd-block: still blocks shell variables in git -C reset --hard"
+
+run_hook "dangerous-cmd-block.cjs" '{"tool_name":"Bash","tool_input":{"command":"git branch -D rsi-cand-c001 main"}}'
+assert_exit 2 "dangerous-cmd-block: still blocks mixed temp and main branch deletion"
+
 run_hook "dangerous-cmd-block.cjs" '{"tool_name":"Bash","tool_input":{"command":"git clean -xdf"}}'
 assert_exit 2 "dangerous-cmd-block: blocks bundled git clean flags"
 
