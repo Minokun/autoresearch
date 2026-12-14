@@ -14,6 +14,7 @@ Reference protocol for upgrading casual, brief, or non-expert user requests into
   - `--classic` with explicit `Metric:` and `Verify:`;
   - Narrow deterministic `fix`, `debug`, `ship`, or `learn`;
   - The user already supplied a complete expert prompt covering baseline, dead-ends, guardrails, and orthogonal research directions.
+- **Bounded Compact Charter (Product/SaaS Sub-Lane A Only — Never Skip `[DEAD_END]` Recall on Repo Presence Alone)**: When Orchestrator routes grounded incremental product/SaaS work to `improve --depth shallow --chain reason`, do 1 rapid read-only pass calling `node <skill_dir>/scripts/learnings.mjs query autoresearch/LEARNINGS.md --query "<goal>" --limit 5` plus latest `handoff.json`/`summary.md` to emit a concise `<run_dir>/research-charter.md` preserving **all 6 canonical blocks below** (setting Block 5 `Orthogonal Breakthrough Axes & External Search Targets` to `"Delegated to improve --depth shallow Iter 1–4"` and skipping duplicate Phase -1 `web_search`, while retaining `web_search` below for `discover`, `rsi`, and Sub-Lane B / unfamiliar domains).
 
 ---
 

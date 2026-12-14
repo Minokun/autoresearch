@@ -1619,22 +1619,32 @@ const mkVotes = (w, scores, mc, tie) => {
 fs.writeFileSync(process.argv[2], JSON.stringify(mkVotes(lab, { [lab]: 94, [la]: 93, [lb]: 85 }, "marginal", false)));
 fs.writeFileSync(process.argv[3], JSON.stringify(mkVotes(lab, { [lab]: 96, [la]: 91, [lb]: 85 }, "decisive", false)));
 fs.writeFileSync(process.argv[4], JSON.stringify(mkVotes(lab, {}, "marginal", true)));
-' "$BJ3_MAP" "$TMP_ROOT/bj3_marginal.json" "$TMP_ROOT/bj3_decisive.json" "$TMP_ROOT/bj3_tie.json"
+fs.writeFileSync(process.argv[5], JSON.stringify([1, 2, 3].map(j => ({
+  judge: j,
+  winner: lab,
+  ranking: [lab, lb, la],
+  scores: { [lab]: 94, [lb]: 92, [la]: 70 },
+  margin_class: "marginal",
+}))));
+' "$BJ3_MAP" "$TMP_ROOT/bj3_marginal.json" "$TMP_ROOT/bj3_decisive.json" "$TMP_ROOT/bj3_tie.json" "$TMP_ROOT/bj3_inc_3rd.json"
 
 BJ_MARG=$(node "$REPO_ROOT/scripts/blind-judge.mjs" tally "$BJ3_MAP" "$TMP_ROOT/bj3_marginal.json" --incumbent Candidate-A --min-score-delta 3)
 BJ_DEC=$(node "$REPO_ROOT/scripts/blind-judge.mjs" tally "$BJ3_MAP" "$TMP_ROOT/bj3_decisive.json" --incumbent Candidate-A --min-score-delta 3)
 BJ_TIE=$(node "$REPO_ROOT/scripts/blind-judge.mjs" tally "$BJ3_MAP" "$TMP_ROOT/bj3_tie.json" --incumbent Candidate-A --min-score-delta 3)
 BJ_LEG=$(node "$REPO_ROOT/scripts/blind-judge.mjs" tally "$BJ3_MAP" "$TMP_ROOT/bj3_tie.json")
+BJ_INC3=$(node "$REPO_ROOT/scripts/blind-judge.mjs" tally "$BJ3_MAP" "$TMP_ROOT/bj3_inc_3rd.json" --incumbent Candidate-A --min-score-delta 3)
 node -e '
 const m = JSON.parse(process.argv[1]);
 const d = JSON.parse(process.argv[2]);
 const t = JSON.parse(process.argv[3]);
 const l = JSON.parse(process.argv[4]);
+const i3 = JSON.parse(process.argv[5]);
 if (m.winner !== "Candidate-AB" || m.material_upgrade !== false || m.effective_incumbent !== "Candidate-A" || m.score_delta_vs_incumbent !== 1) process.exit(1);
 if (d.winner !== "Candidate-AB" || d.material_upgrade !== true || d.effective_incumbent !== "Candidate-AB" || d.score_delta_vs_incumbent !== 5) process.exit(2);
 if (t.tie !== true || t.material_upgrade !== false || t.effective_incumbent !== "Candidate-A") process.exit(3);
 if (l.winner !== "Candidate-AB" || l.tie_broken !== "synthesized" || "material_upgrade" in l) process.exit(4);
-' "$BJ_MARG" "$BJ_DEC" "$BJ_TIE" "$BJ_LEG" \
+if (i3.winner !== "Candidate-AB" || i3.material_upgrade !== true || i3.effective_incumbent !== "Candidate-AB" || i3.score_delta_vs_incumbent !== 24) process.exit(5);
+' "$BJ_MARG" "$BJ_DEC" "$BJ_TIE" "$BJ_LEG" "$BJ_INC3" \
   && pass "blind-judge.mjs enforces materiality gate with --incumbent while preserving legacy behavior" \
   || fail "blind-judge.mjs materiality gate check failed"
 

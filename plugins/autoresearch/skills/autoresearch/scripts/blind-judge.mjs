@@ -97,7 +97,12 @@ function tally(mappingPath, votesPath, options = {}) {
   const scoreCounts = {};
   let decisiveVotes = 0;
   let marginalVotes = 0;
+  let incumbentDecisiveVotes = 0;
+  let incumbentMarginalVotes = 0;
   let hasAnyScores = false;
+  const incumbentOpt = (options.incumbent !== undefined && options.incumbent !== null && String(options.incumbent).trim() !== '')
+    ? String(options.incumbent).trim()
+    : null;
 
   for (const name of Object.values(mapping)) {
     voteCounts[name] = 0;
@@ -156,6 +161,10 @@ function tally(mappingPath, votesPath, options = {}) {
       marginClass = normalizedMargin;
       if (marginClass === 'decisive') decisiveVotes += 1;
       else marginalVotes += 1;
+      if (incumbentOpt && (!realRanking || realRanking.length < 2 || realRanking[1] === incumbentOpt)) {
+        if (marginClass === 'decisive') incumbentDecisiveVotes += 1;
+        else incumbentMarginalVotes += 1;
+      }
     }
 
     return {
@@ -226,7 +235,7 @@ function tally(mappingPath, votesPath, options = {}) {
       materialUpgrade = false;
     } else if (scoreDeltaVsIncumbent !== null && scoreDeltaVsIncumbent < minScoreDelta) {
       materialUpgrade = false;
-    } else if (marginalVotes > 0 && marginalVotes > decisiveVotes) {
+    } else if (incumbentMarginalVotes > 0 && incumbentMarginalVotes > incumbentDecisiveVotes) {
       materialUpgrade = false;
     }
 

@@ -28,7 +28,7 @@ Remaining text not matching flags = task description.
 ## Upstream Handoff Ingestion
 
 If chained from `improve` / `probe` / Orchestrator or a recent `autoresearch/*/handoff.json` is referenced:
-- Read `handoff.json` (plus any linked `prd-*.md` or candidate directions in `findings[]`) to pre-fill `Task:` and `Domain:` instead of asking the user to re-enter them.
+- Read `handoff.json` (plus linked `prd-*.md`, `findings[]`, `charter_path` distilled `[DEAD_END]`/guardrail lines, bounded `grounded_constraints[]` `<= 10` single-line verified `file:line`/metric facts, and `experiment_seed`) to pre-fill `Task:` and `Domain:` instead of asking the user to re-enter them.
 
 ## Setup (if Task or Domain missing)
 
@@ -42,7 +42,7 @@ If all provided → skip. When calling `ask_user_question`, keep 2–4 concise o
 ## Setup Phase
 
 1. Load `references/reason-judge-protocol.md` for judge and convergence specs
-2. Parse domain → select domain-specific judge criteria (`eval` / `research` / `decision` tasks default to `Iterations: 4`, `Convergence: 2` unless explicitly overridden)
+2. Parse domain → select domain-specific judge criteria (`eval` / `research` / `decision` tasks — including `source: "improve"` direction selection even under `Domain: product` — default to `Iterations: 4`, `Convergence: 2`, `--judges 3` unless explicitly overridden)
 3. Create output directory: `autoresearch/reason-{YYMMDD}-{HHMM}/`
 4. **Scope Anchor & Side-Findings Isolation (`task-brief.md`)**: Write a 1-sentence `Scope Anchor` and explicit `Out-of-Scope` boundary in `<run_dir>/task-brief.md` before Round 1. Any out-of-scope internal bugs or codebase refactoring ideas discovered while verifying claims MUST be logged to a frozen `Side Findings` appendix in `summary.md` and NEVER promoted into Critic `[BLOCKING]` objections or Author-B/Synthesizer expansion.
 5. TSV header: `round\ttimestamp\tcandidate_label\tjudge_verdict\tconvergence_count\tdescription`
@@ -53,10 +53,11 @@ If all provided → skip. When calling `ask_user_question`, keep 2–4 concise o
 ### Phase 1: Generate-A
 - If round 1: Author-A generates first candidate from task description
 - If round N>1: incumbent is Author-A's candidate
-- Cold-start: Author-A sees ONLY task description + domain context
+- Cold-start: Author-A sees ONLY the shared `Task:` context (including any `grounded_constraints[]` & distilled `charter_path` guardrails) + domain context
+- **Candidate Density Discipline**: keep every candidate decision-dense and concise (exact `file:line`, invariants, risk trade-offs, guardrails; avoid repeating background prose already in `task-brief.md` or upstream files; target `<= 250` lines per candidate so blind-judge packets stay sharp without losing rigor)
 
 ### Phase 2: Critic
-- Critic receives ONLY `task-brief.md` (`Scope Anchor` + `Out-of-Scope`) + candidate-A (cold-start, no shared session; on platforms supporting subagents such as Antigravity `invoke_subagent` or Claude `Agent`, launch a fresh subagent passing ONLY task + Scope Anchor + candidate-A)
+- Critic receives ONLY shared `Task:` context (`grounded_constraints[]` & `charter_path` guardrails) + `task-brief.md` (`Scope Anchor` + `Out-of-Scope`) + candidate-A (cold-start, no shared session; never inject speculative `pre_mortem_axes` asymmetrically into Critic; on platforms supporting subagents such as Antigravity `invoke_subagent` or Claude `Agent`, launch a fresh subagent passing ONLY shared `Task:` + Scope Anchor + candidate-A)
 - Tag every weakness explicitly as `[BLOCKING]` (architectural flaw, security bypass, false claim, failed test contract within `Scope Anchor`) or `[MINOR]` (editorial polish, line-number nit, formatting, or phrasing)
 - Out-of-scope issues MUST be routed to the frozen `Side Findings` note — never count them as `[BLOCKING]`
 - Round 1 MUST find at least 3 concrete weaknesses; Round ≥2 MUST report `0 [BLOCKING]` honestly if only `[MINOR]` polish nits remain (and suggest what a superior candidate would do differently when `[BLOCKING]` items exist)
@@ -64,16 +65,16 @@ If all provided → skip. When calling `ask_user_question`, keep 2–4 concise o
 - Role is purely adversarial — never compliment
 
 ### Phase 3: Generate-B
-- Author-B receives: task + `Scope Anchor` + candidate-A + critique (cold-start)
-- Produces candidate-B addressing `[BLOCKING]` critique within scope while preserving A's strengths
+- Author-B receives: shared `Task:` context + `Scope Anchor` + candidate-A + critique (cold-start)
+- Produces candidate-B addressing `[BLOCKING]` critique within scope while preserving A's strengths (`<= 250` lines)
 
 ### Phase 4: Synthesize (unless --no-synthesis or debate mode)
-- Synthesizer receives: task + `Scope Anchor` + A + B (cold-start)
-- Produces hybrid candidate-AB merging best of both within `Scope Anchor`
+- Synthesizer receives: shared `Task:` context + `Scope Anchor` + A + B (cold-start)
+- Produces hybrid candidate-AB merging best of both within `Scope Anchor` (`<= 250` lines)
 
 ### Phase 5: Blind Judge Panel
 - Run `node scripts/blind-judge.mjs prepare <candidates.json>` (relative to the installed autoresearch skill directory) to randomize labels (`Label-X`, `Label-Y`, `Label-Z`) and persist `mapping.json`
-- Dispatch each judge in an isolated cold-start context (e.g., parallel subagent calls passing ONLY task + `Scope Anchor` + domain criteria + anonymized `Label-X/Y/Z` texts — never share prior rounds, candidate origins, or which label is incumbent)
+- Dispatch each judge in an isolated cold-start context (e.g., parallel subagent calls passing ONLY shared `Task:` context + `Scope Anchor` + domain criteria + anonymized `Label-X/Y/Z` texts — never share prior rounds, candidate origins, or which label is incumbent)
 - Each judge evaluates independently and produces `{"judge": N, "winner": "Label-?", "ranking": [...], "scores": {"Label-?": <0-100>, ...}, "margin_class": "decisive" | "marginal"}` + one-paragraph justification
 - Run `node scripts/blind-judge.mjs tally <mapping.json> <votes.json>` (and in Round ≥2 MUST pass `--incumbent Candidate-A --min-score-delta 3`) to de-anonymize votes, enforce tie-breaking / materiality gating, and emit `winner`, `material_upgrade`, `effective_incumbent`, and `agreement_rate`
 
@@ -112,5 +113,5 @@ Follow `references/knowledge-loop.md` to check prior `[DECISION]`/`[DEAD_END]` r
 
 ## Chain Handoff
 
-After completion, write `handoff.json`: `version: "2.1.0"`, `source: "reason"`, `timestamp`, `status` (`COMPLETE|CONVERGED|USER_INTERRUPT|BOUNDED|ERROR`), `results_tsv` path, `findings: [{id, type: "recommendation", summary: winner description}]`, `selected_direction` (winning candidate title + scope summary), `rationale`, `key_tradeoffs`, `next_recommended_stage` (e.g., `"plan"` or `"rsi"`), and `config: {task, domain, mode}`.
+After completion, write `handoff.json`: `version: "2.1.0"`, `source: "reason"`, `timestamp`, `status` (`COMPLETE|CONVERGED|CONVERGED_NO_BLOCKING|CONVERGED_MARGINAL|USER_INTERRUPT|BOUNDED|ERROR`), `results_tsv` path, `charter_path` (propagated if present), `findings: [{id, type: "recommendation", summary: winner description}]`, `selected_direction` (winning candidate title + scope summary), `rationale`, `key_tradeoffs`, `experiment_seed` (preserved & reconciled for `selected_direction` when upstream supplied it — keeping `measurable: false` and `recommended_route: "probe -> build-feature"` when non-measurable), `next_recommended_stage` (`"plan"` or `"rsi"` if `experiment_seed.measurable == true`; else `experiment_seed.recommended_route`, e.g. `"probe -> build-feature"`), and `config: {task, domain, mode}`.
 Invoke next target in `--chain` order via the `autoresearch` skill's Subcommand routing. Propagate `--evals` flag.

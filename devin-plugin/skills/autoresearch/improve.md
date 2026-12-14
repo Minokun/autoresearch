@@ -23,36 +23,40 @@ Extract from $ARGUMENTS:
 
 If the request is in Chinese or targets a Chinese product workflow, load `references/product-optimization-zh.md` for Wiki/codebase grounding, Chinese output rules, RICE matrix, hypothesis cards, and Chinese PRD templates.
 
-If upstream `handoff.json` is referenced by `--chain` or exists as the most recent `autoresearch/*/handoff.json` (fallback: `./handoff.json` in CWD) → read it. Map source findings to default seed categories:
+If upstream `handoff.json` is referenced by `--chain` or exists as the most recent `autoresearch/*/handoff.json` (fallback: `./handoff.json` in CWD) → read it (including `charter_path` if present — bind Phases 1–3 to `<run_dir>/research-charter.md`'s `[DEAD_END]` blacklist, verified baseline, pain-point guardrails, and kill bar). Map source findings to default seed categories:
 - probe → ICP challenges, UX & experience
 - predict → Competitor gaps, Revenue & growth
 - debug/security → Competitor gaps, ICP challenges
 - Override with `--seeds`.
 
-## Setup (if Goal or ICP missing)
+## Setup & Phase 1: Product Context (Resolve Grounding Before Prompting)
 
-ask_user_question (single batch):
+Resolve upstream/repo context BEFORE firing `Setup` `ask_user_question` so grounded or chained runs never double-prompt:
+
+### 1A. Product Context (`Goal`, `ICP`, Baseline & Dead-Ends)
+1. Upstream `handoff.json` (`charter_path`, `findings[]`, `config.goal`, `config.icp`, `config.depth`) → load first if present.
+2. `[DEAD_END]` Recall: run `node <skill_dir>/scripts/learnings.mjs query autoresearch/LEARNINGS.md --query "<goal>" --limit 5` to extract prior falsified directions and decisions.
+3. Learn summary (`autoresearch/learn-*/summary.md`, most recent) → read it (AND mandate live spot-verification of hot-path routes, `auth`/rate-limit, `pricing`/quota, and tests so stale docs cannot hide live regressions).
+4. `README.md` (≥500 chars, non-boilerplate) → extract product description
+5. `package.json` / `pyproject.toml` / `Cargo.toml` description (≥10 chars) → use it
+6. If ALL above absent AND NOT `--no-discover` → auto-discover: scan 10 key files (manifest, routes, models, config), cap 1500 tokens
+7. If `--discover` → force scan regardless of above
+8. If nothing found → warn: "No product context. Run `/autoresearch learn --mode summarize` for better results."
+
+### 1B. Setup `ask_user_question` (ONLY When `Goal` or `ICP` Still Missing)
+If `Goal` and `ICP` are BOTH grounded inline OR via Step 1A (`handoff.json` / `charter_path` / repo context, with `--depth` explicitly set or defaulted) → **skip `ask_user_question`**.
+Otherwise run `ask_user_question` (single batch):
   Q1 (Goal): "What product area to improve?" — open text
   Q2 (ICP): "Who is your ideal customer?" — open text describing target buyer/user
   Q3 (Pain points): "Top 3 pain points your customers face?" — open text
   Q4 (Competitors): "Key competitors?" — open text, or "skip"
   Q5 (Depth): "How deep?" — shallow (5 iterations, quick scan), standard (15, recommended), deep (30+, exhaustive)
-If all provided inline → skip.
-
-## Phase 1: Product Context
-
-Resolve product context (priority chain):
-1. Learn summary (`autoresearch/learn-*/summary.md`, most recent) → read it
-2. README.md (≥500 chars, non-boilerplate) → extract product description
-3. `package.json` / `pyproject.toml` / `Cargo.toml` description (≥10 chars) → use it
-4. If ALL above absent AND NOT `--no-discover` → auto-discover: scan 10 key files (manifest, routes, models, config), cap 1500 tokens
-5. If `--discover` → force scan regardless of above
-6. If nothing found → warn: "No product context. Run `/autoresearch learn --mode summarize` for better results."
 
 ## Phase 2: Research Loop
 
 > **Swarm Mode (Mode C + Mode B Default-ON; `references/swarm-protocol.md`):** Unless `--no-swarm`/`--serial`/`--dry-run` or unavailable, check Auto-Scale: if `--depth shallow` or scope is 1–2 small files, print `[swarm] auto-serial: <reason>` and run Phases 2–4 serially.
 > Otherwise run Mode C (`swarm-ctl.mjs init --mode pipeline --critique-cap 1`) parallel read-only scouts across the 5 categories (`web_search` + codebase/Wiki/Memory) -> Mode B hostile `pre-mortem` critic before `ask_user_question` -> Mode C parallel PRDs with disjoint `--write-scopes` per `prd-{feature-slug}.md` (preserving `Verification Bridge` + `experiment_seed`).
+> **Red-Team Deduplication on `--chain reason`:** At ANY `--depth`, whenever `--chain` includes `reason`, **skip standalone Mode B Swarm `pre-mortem`** (avoiding double red-teaming immediately before `reason` Round 1 Critic), while keeping inline Phase 3 Step 3 `Pre-mortem & Falsification` intact.
 
 Create output directory: `autoresearch/improve-{YYMMDD}-{HHMM}/`
 Write `improve-results.tsv` with header:
@@ -66,12 +70,24 @@ Write `improve-results.tsv` with header:
 4. UX & experience — interaction models, onboarding, retention mechanics
 5. Revenue & growth — pricing, acquisition, monetization, upsell/expansion
 
-**Iteration protocol:**
+**Iteration protocol (`--depth standard|deep`, 5-category breadth):**
 - Reserve first 5 iterations: one per category (forced breadth)
 - Remaining iterations: target categories with richest signal
 - Per iteration: form research question → web_search (plus local product/Wiki/Memory/feedback grounding when available) → synthesize → normalize to canonical insight schema → classify (new/extension/duplicate) → tag confidence (HIGH: 3+ sources, MEDIUM: 2, LOW: 1) → cross-check against codebase → log
-- **Saturation:** net-new insights < 2 for 3 consecutive non-reserved iterations → SATURATED, exit loop
+- **Saturation (`standard|deep`):** net-new insights < 2 for 3 consecutive non-reserved iterations → SATURATED, exit loop
 - Hard ceiling (Iterations flag) as infinite-loop guard
+
+**Focused `--depth shallow` protocol (`[swarm] auto-serial`, 5-iteration Counter-Prior-First schedule):**
+- When `--depth shallow` is active (unless `--seeds` overrides axes), replace 5-category forced breadth with:
+  1. **Iter 1 (`Counter-prior`)**: independent external ICP/competitor `web_search` derived strictly from `Goal:` & `ICP:` **before** Axis 1–2 repo deep-dives so local bugs cannot anchor external market priors.
+  2. **Iter 2 (`UX & experience`)**: Axis 1 read-only codebase sleeping-assets, UX, contract, test-gap, & asset/LCP audit (`file:line` citations required).
+  3. **Iter 3 (`Revenue & growth`)**: Axis 2 unit economics, anti-leakage/abuse paths, pricing/quota gates, & measurable `Guardrail` audit.
+  4. **Iter 4 (`Competitor gaps`)**: targeted PLG/mechanism `web_search` + deepest bottleneck analysis.
+  5. **Iter 5 (`Verification`)**: optional cross-contract check (skipped if Iter 4 saturates).
+- **Shallow saturation:** exit early as `SATURATED` if `>= 1` follow-up iteration at `iteration >= 4` yields `< 2` net-new insights.
+- **Evidence-type triangulation (`--depth shallow` confidence):** `HIGH` = verified repo `file:line` + external/telemetry evidence (or `3+` independent artifacts), `MEDIUM` = `2` distinct artifacts, `LOW` = single uncorroborated source.
+- **CJK-fair line/item bounds (no raw UTF-8 byte caps):** ban separate `findings-*.md` files; emit one consolidated `research-findings.md` (`<= 120` non-empty lines, max `3–5` insights/probe, max `15` insights total, each `<= 4` lines with `file:line`/URL + confidence).
+- **Flag precedence:** `--seeds <categories>` overrides which probes run within the 5-iteration cap while keeping bounded outputs and `>= 1` Iter-1 external counter-prior `web_search` (unless every seed is a local code audit). Conflict escalation triggers (`status: "USER_INTERRUPT"`): if repo grounding fails, Iter-1 counter-prior `web_search` contradicts the repo's ICP/value-prop premise, or `0` improvements survive the ICP binary gate → **halt `--chain reason` auto-advance** and prompt the user to upgrade to `--depth standard` or re-scope.
 
 **Insight schema:** `{problem: 10-word canonical form, affected_persona: ICP segment, proposed_mechanism: how to address, expected_outcome: what success looks like}`
 **Classification:** New = novel {problem, persona} pair. Extension = same pair, different mechanism. Duplicate = same pair + mechanism → skip.
@@ -88,10 +104,11 @@ If `--evals` and `current_iteration % interval == 0` → run `SKILL.md` Eval Che
 5. **2-sentence rationale** per item citing research/codebase evidence
 6. **Confidence indicator** per item (HIGH / MEDIUM / LOW)
 
-Write `improvement-plan.md` with full tiered ranking.
+Write `improvement-plan.md` with full tiered ranking (`--depth shallow` caps: `Must-have <= 5`, `Nice-to-have <= 3`, `Moonshot <= 2`, preserving inline 2-line `Pre-mortem & Falsification` and complete RICE table + Hypothesis Cards when `product-optimization-zh.md` applies).
 
-ask_user_question (multi-select): present tiered list, user selects which features become PRDs.
-If `--features` provided → pre-select matching items, still show for confirmation.
+**Phase 3/4 `--chain reason` Fast-Path:**
+- If `--chain` includes `reason` AND `--features` is NOT passed: **skip `ask_user_question` (multi-select) and skip Phase 4 multi-file `prd-*.md` generation**; emit `experiment_seed` directly inside `improvement-plan.md` Hypothesis Cards and `handoff.json` (`prd_path: null`).
+- Otherwise (standalone `improve` or `--features` provided): run `ask_user_question` (multi-select) — or pre-select `--features` — and generate `prd-{feature-slug}.md` (only named `--features` when set under `--depth shallow --chain reason`, always keeping `## Verification Bridge`).
 
 ## Phase 4: PRD Generation
 
@@ -119,5 +136,6 @@ Print: total iterations, insights discovered (new/extension), categories covered
 
 ## Handoff
 
-Write `handoff.json`: version "2.1.0", source "improve", timestamp, status (COMPLETE|SATURATED|USER_INTERRUPT|BOUNDED|ERROR), results_tsv path, findings = improvements with `tier`, `confidence`, `prd_path`, and `experiment_seed: { measurable, goal, scope, metric, direction, guard_metric, recommended_route }`, config{goal, icp, depth, categories_explored, insights_total, prds_generated}.
-If `--chain <targets>` (or `--plan`) is set → invoke the next target via the `autoresearch` skill's Subcommand routing, passing this `handoff.json` path. Otherwise finish cleanly without automatic downstream invocation.
+Write `handoff.json`: version "2.1.0", source "improve", timestamp, status (COMPLETE|SATURATED|USER_INTERRUPT|BOUNDED|ERROR), results_tsv path, top-level `charter_path` (if present), `grounded_constraints` (`<= 10` concise single-line verified `file:line`/metric facts for symmetric downstream grounding), `findings` = improvements with `tier`, `confidence`, `prd_path` (`null` when Phase 4 PRDs are skipped under `--chain reason` without `--features`), and `experiment_seed: { measurable, goal, scope, metric, direction, guard_metric, recommended_route }` (plus top-level winning/primary `experiment_seed`), and `config{goal, icp, depth, categories_explored, insights_total, prds_generated}`.
+If conflict escalation triggered in `--depth shallow`, keep `status: "USER_INTERRUPT"` and **halt `--chain` auto-advance** (do not invoke `reason` until user confirms).
+Otherwise, if `--chain <targets>` (or `--plan`) is set → invoke the next target via the `autoresearch` skill's Subcommand routing passing this `handoff.json` path (when invoking `reason`, pass `Domain: product Iterations: 4 --convergence 2 --judges 3` downstream rather than on `improve`'s own CLI). Otherwise finish cleanly without automatic downstream invocation.

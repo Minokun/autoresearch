@@ -548,6 +548,17 @@ grep -q '\-\-audit-runs' "$SKILL_DIR/evals.md" \
   && pass "antigravity evals.md includes --audit-runs without AskUserQuestion leak" \
   || fail "antigravity evals.md missing --audit-runs or leaked AskUserQuestion"
 
+grep -q 'Counter-Prior-First' "$SKILL_DIR/improve.md" \
+  && grep -q 'USER_INTERRUPT' "$SKILL_DIR/improve.md" \
+  && grep -q 'grounded_constraints' "$SKILL_DIR/reason.md" \
+  && grep -q 'experiment_seed' "$SKILL_DIR/reason.md" \
+  && grep -q 'Sub-Lane A' "$SKILL_DIR/references/orchestrator-routing.md" \
+  && grep -q 'Bounded Compact Charter' "$SKILL_DIR/references/research-charter-protocol.md" \
+  && grep -q 'search_web' "$SKILL_DIR/references/research-charter-protocol.md" \
+  && ! grep -q 'AskUserQuestion\|WebSearch' "$SKILL_DIR/improve.md" "$SKILL_DIR/reason.md" "$SKILL_DIR/references/orchestrator-routing.md" "$SKILL_DIR/references/research-charter-protocol.md" \
+  && pass "antigravity bundles lightweight product-decision lane cleanly without tool-name leaks" \
+  || fail "antigravity lightweight product-decision lane missing markers or leaked tool names"
+
 rm -rf "$TMP_SCRIPTS"
 
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
