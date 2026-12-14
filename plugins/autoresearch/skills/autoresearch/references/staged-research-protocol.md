@@ -24,7 +24,24 @@ Before launching ANY stage (`Gate 0` / `Gate 1` / `Gate 2`), register it in `<ru
 }
 ```
 
-**Hard Rule:** Never edit `pass_criteria` or `kill_criteria` post-hoc after inspecting stage outputs.
+**Hard Rule:** Never edit `pass_criteria` or `kill_criteria` post-hoc after inspecting stage outputs. `<run_dir>/stage-ledger.json` is protected by `eval-guard` (`eval-guard.cjs` / `eval-guard-core.js`) and **MUST be mutated exclusively via `rsi-gate.mjs stage`** (accepts either `--run-dir <run_dir>` or `--manifest <run_dir>/rsi-manifest.json`; works even before `rsi-manifest.json` exists):
+
+```bash
+# Pre-register a stage before running (fails closed if stage_id already exists)
+node <skill_dir>/scripts/rsi-gate.mjs stage register \
+  --run-dir <run_dir> --stage-id <G0_data_and_probe> \
+  --hypothesis "<stage hypothesis>" --axis "<axis>" \
+  --pass-criteria "<expr>" --kill-criteria "<expr>" \
+  [--dumb-baseline "<name_or_json>"] [--dataset-hashes "<json_or_csv>"] [--budget "<compute_budget>"]
+
+# Record stage outcome (enforces G0 -> G1 -> G2 order unless --force-order; never mutates pre-registered criteria)
+node <skill_dir>/scripts/rsi-gate.mjs stage complete \
+  --run-dir <run_dir> --stage-id <G0_data_and_probe> \
+  --outcome <PASS|KILL_STAGE> --evidence "<measured slice metrics>" [--metrics-json '<json>'] [--force-order]
+
+# Inspect registered stages and gate states
+node <skill_dir>/scripts/rsi-gate.mjs stage status --run-dir <run_dir> [--format json|md]
+```
 
 ---
 

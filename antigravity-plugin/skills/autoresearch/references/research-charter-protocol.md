@@ -25,7 +25,8 @@ Never execute unscreened code during Charter compilation. Build the Charter in 3
    - Inspect core entrypoints, eval/backtest harnesses, split definitions (`search` / `confirm` / `holdout`), recent run summaries, `autoresearch/LEARNINGS.md`, `autoresearch/sim/*.json`, and `autoresearch/playbook.md`.
    - Extract exact current baseline metrics, observed bottlenecks/ceilings, and every prior `[DEAD_END]` so nothing already falsified is ever re-run.
 2. **Domain Identification & Expert Reframing**:
-   - Classify the domain (`Quant / Portfolio / CB / Microstructure`, `CV / Detection / Segmentation`, `ML / LLM / Retrieval`, `Systems / Performance`, or `General Engineering`).
+   - Classify the domain (`Quant / Portfolio / Trading / Microstructure`, `CV / Detection / Segmentation`, `ML / LLM / Retrieval`, `Systems / Performance`, or `General Engineering`).
+   - If the domain matches `Quant / Portfolio / Trading` or `CV / Detection / ML`, read `references/domain-anti-goodhart.md` and persist applicable failure traps and `Guard-Metric` rules into `<run_dir>/research-charter.md` Sections 4 & 6 (so `rsi-critic` automatically audits them with zero inline bloat).
    - If the domain requires specialized terminology, metrics, or SOTA methodology, run a quick read-only lookup via local `wiki_context` / `memory_recall` / `search_web` to adopt true domain-expert framing (e.g., T-1 causal execution + turnover/slippage + drawdown for quant; `F1@0.75` + `matched_mIoU` + `oversize_rate` + OOD recall for object detection).
    - **Dual-Layer Translation ("专业重写 + 大白话对齐")**: rewrite the casual symptom into rigorous domain-expert technical objectives and metrics, paired with a crisp 1-sentence plain-language gloss so non-expert users can verify intent immediately without guessing jargon.
 3. **Emit `<run_dir>/research-charter.md` (6-Block Expert Template)**:

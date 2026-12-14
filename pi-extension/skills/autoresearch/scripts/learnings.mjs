@@ -7,6 +7,7 @@
 //   node scripts/learnings.mjs append <learnings.md> --type <VALIDATED|DEAD_END|DECISION|CORRECTION> --source <run-dir> --summary <text> [--scope <glob>] [--resolve-origin]
 //   node scripts/learnings.mjs supersede <learnings.md> --id <L-xxx> --by <L-yyy> [--resolve-origin]
 //   node scripts/learnings.mjs consolidate <learnings.md> [--apply] [--resolve-origin]
+//   node scripts/learnings.mjs playbook <playbook.md> --category <PROBE|BASELINE|SEARCH|TRAP> --source <run-dir> --summary <text> [--scope <glob>] [--pin] [--prune] [--max-lines 80] [--resolve-origin]
 
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -16,12 +17,16 @@ import path from 'node:path';
 
 const VALID_TYPES = new Set(['VALIDATED', 'DEAD_END', 'DECISION', 'CORRECTION']);
 const PINNED_TYPES = new Set(['CORRECTION', 'DEAD_END']);
-const BOOLEAN_FLAGS = new Set(['resolve-origin', 'apply', 'pretty', 'help']);
+const PLAYBOOK_CATEGORIES = new Set(['PROBE', 'BASELINE', 'SEARCH', 'TRAP']);
+const BOOLEAN_FLAGS = new Set(['resolve-origin', 'apply', 'pin', 'prune', 'pretty', 'help']);
 const STALE_LOCK_MS = 30_000;
 const LOCK_TIMEOUT_MS = 45_000;
 const DEFAULT_MAX_TOKENS = 800;
+const DEFAULT_PLAYBOOK_MAX_LINES = 80;
 
 const LINE_RE = /^-\s+\[(\d{4}-\d{2}-\d{2})\](?:\s+\[(L-\d+)\])?\s+\[(VALIDATED|DEAD_END|DECISION|CORRECTION)\](?:\s+\[scope:([^\s\]]+)\])?\s+\(([^)]+)\)\s+(.+)$/;
+const PLAYBOOK_LINE_RE = /^-\s+\[(\d{4}-\d{2}-\d{2})\]\s+\[(PROBE|BASELINE|SEARCH|TRAP)\](?:\s+\[PIN\])?(?:\s+\[scope:([^\s\]]+)\])?\s+\(([^)]+)\)\s+(.+)$/;
+const PLAYBOOK_PIN_RE = /^-\s+\[\d{4}-\d{2}-\d{2}\]\s+\[(?:PROBE|BASELINE|SEARCH|TRAP)\]\s+\[PIN\](?:\s|$)/;
 const SUPERSEDED_RE = /\s*\[superseded_by:(L-\d+)\]\s*$/;
 const NEXT_ID_RE = /<!--\s*next_id:\s*(\d+)\s*-->/;
 
@@ -31,7 +36,8 @@ function usage() {
     '  learnings.mjs query <learnings.md> [--query <text>] [--scope <glob>] [--max-tokens 800] [--limit <N>] [--pretty]\n' +
     '  learnings.mjs append <learnings.md> --type <VALIDATED|DEAD_END|DECISION|CORRECTION> --source <run-dir> --summary <text> [--scope <glob>] [--resolve-origin] [--pretty]\n' +
     '  learnings.mjs supersede <learnings.md> --id <L-xxx> --by <L-yyy> [--resolve-origin] [--pretty]\n' +
-    '  learnings.mjs consolidate <learnings.md> [--apply] [--resolve-origin] [--pretty]'
+    '  learnings.mjs consolidate <learnings.md> [--apply] [--resolve-origin] [--pretty]\n' +
+    '  learnings.mjs playbook <playbook.md> --category <PROBE|BASELINE|SEARCH|TRAP> --source <run-dir> --summary <text> [--scope <glob>] [--pin] [--prune] [--max-lines 80] [--resolve-origin] [--pretty]'
   );
   process.exit(2);
 }
@@ -106,8 +112,14 @@ function existingAncestor(dirPath) {
   return cur;
 }
 
-function resolveOriginLearningsPath(filePath, resolveOrigin) {
-  if (!resolveOrigin) return filePath;
+function resolveOriginLearningsPath(filePath, targetRelPath = 'autoresearch/LEARNINGS.md') {
+  if (targetRelPath === false) return filePath;
+  const relPath =
+    typeof targetRelPath === 'string' && targetRelPath.trim()
+      ? targetRelPath.trim()
+      : 'autoresearch/LEARNINGS.md';
+  const relParts = relPath.split('/').filter(Boolean);
+
   const absTarget = path.resolve(filePath);
   const startCwd = existingAncestor(path.dirname(absTarget));
   if (!startCwd) return filePath;
@@ -120,8 +132,8 @@ function resolveOriginLearningsPath(filePath, resolveOrigin) {
   const gitTopLevel = topRes.stdout.trim();
   if (!gitTopLevel) return filePath;
 
-  const expectedWorktreeLearnings = path.join(gitTopLevel, 'autoresearch', 'LEARNINGS.md');
-  if (realpathSafe(absTarget) !== realpathSafe(expectedWorktreeLearnings)) {
+  const expectedWorktreeTarget = path.join(gitTopLevel, ...relParts);
+  if (realpathSafe(absTarget) !== realpathSafe(expectedWorktreeTarget)) {
     return filePath;
   }
 
@@ -142,7 +154,7 @@ function resolveOriginLearningsPath(filePath, resolveOrigin) {
   }
 
   const originRepoRoot = realpathSafe(path.dirname(commonDirAbs));
-  return path.join(originRepoRoot, 'autoresearch', 'LEARNINGS.md');
+  return path.join(originRepoRoot, ...relParts);
 }
 
 function lockFilePathFor(targetPath) {
@@ -606,7 +618,7 @@ async function appendLearning(filePath, flags) {
     throw new Error('Missing required --summary');
   }
 
-  const targetPath = resolveOriginLearningsPath(filePath, Boolean(flags['resolve-origin']));
+  const targetPath = flags['resolve-origin'] ? resolveOriginLearningsPath(filePath) : filePath;
 
   await withLock(targetPath, () => {
     const dir = path.dirname(targetPath);
@@ -679,7 +691,7 @@ async function supersedeLearning(filePath, flags) {
     throw new Error(`Cannot supersede entry ${targetId} by itself`);
   }
 
-  const targetPath = resolveOriginLearningsPath(filePath, Boolean(flags['resolve-origin']));
+  const targetPath = flags['resolve-origin'] ? resolveOriginLearningsPath(filePath) : filePath;
 
   await withLock(targetPath, () => {
     if (!fs.existsSync(targetPath)) {
@@ -777,7 +789,7 @@ function planConsolidation(content) {
 
 async function consolidateLearnings(filePath, flags) {
   const apply = Boolean(flags.apply);
-  const targetPath = resolveOriginLearningsPath(filePath, Boolean(flags['resolve-origin']));
+  const targetPath = flags['resolve-origin'] ? resolveOriginLearningsPath(filePath) : filePath;
   const archivePath = path.join(path.dirname(targetPath), 'LEARNINGS-archive.md');
 
   if (!apply) {
@@ -870,6 +882,168 @@ async function consolidateLearnings(filePath, flags) {
   });
 }
 
+function parsePlaybookEntries(content) {
+  const lines = content.split(/\r?\n/);
+  const entries = [];
+  lines.forEach((line, idx) => {
+    const trimmed = line.trim();
+    const m = trimmed.match(PLAYBOOK_LINE_RE);
+    if (!m) return;
+    entries.push({
+      line: trimmed,
+      date: m[1],
+      category: m[2],
+      pinned: PLAYBOOK_PIN_RE.test(trimmed),
+      scope: m[3] || '*',
+      source: m[4],
+      summary: m[5].trim(),
+      order: idx,
+    });
+  });
+  return entries;
+}
+
+function splitContentLines(content) {
+  if (!content) return [];
+  const normalized = content.replace(/\r\n/g, '\n');
+  const lines = normalized.split('\n');
+  if (normalized.endsWith('\n')) lines.pop();
+  return lines;
+}
+
+async function appendPlaybook(filePath, flags) {
+  const category = String(flags.category || '').trim().toUpperCase();
+  if (category === 'DEAD_END') {
+    throw new Error(
+      'Invalid --category "DEAD_END": keep [DEAD_END] entries in LEARNINGS.md via "learnings.mjs append --type DEAD_END"; playbook only accepts PROBE | BASELINE | SEARCH | TRAP'
+    );
+  }
+  if (!PLAYBOOK_CATEGORIES.has(category)) {
+    throw new Error(
+      `Invalid --category "${flags.category || ''}"; expected PROBE | BASELINE | SEARCH | TRAP`
+    );
+  }
+
+  const source = String(flags.source || '').trim();
+  const summary = String(flags.summary || '').replace(/\r?\n/g, ' ').trim();
+  const scope = validateScopeFlag(flags.scope);
+  const pin = Boolean(flags.pin);
+  const prune = Boolean(flags.prune);
+  const maxLines =
+    flags['max-lines'] !== undefined ? Number(flags['max-lines']) : DEFAULT_PLAYBOOK_MAX_LINES;
+
+  if (!source) {
+    throw new Error('Missing required --source');
+  }
+  if (!summary) {
+    throw new Error('Missing required --summary');
+  }
+  if (!Number.isInteger(maxLines) || maxLines < 1) {
+    throw new Error(`Invalid --max-lines: ${flags['max-lines']}`);
+  }
+
+  const targetPath = flags['resolve-origin']
+    ? resolveOriginLearningsPath(filePath, 'autoresearch/playbook.md')
+    : filePath;
+
+  await withLock(targetPath, () => {
+    const fileExists = fs.existsSync(targetPath);
+    const existingContent = fileExists
+      ? fs.readFileSync(targetPath, 'utf8')
+      : '# Autoresearch Playbook\n\n';
+
+    const existingEntries = parsePlaybookEntries(existingContent);
+    const baseLines =
+      existingContent.length > 0
+        ? splitContentLines(existingContent)
+        : ['# Autoresearch Playbook', ''];
+    const currentLines = fileExists && existingContent.length > 0 ? baseLines.length : 0;
+
+    const norm = normalizeSummary(summary);
+    const dup = existingEntries.find(
+      (e) =>
+        e.category === category &&
+        normalizeScope(e.scope) === scope &&
+        normalizeSummary(e.summary) === norm
+    );
+    if (dup) {
+      emitJson({
+        ok: true,
+        status: 'duplicate',
+        written: false,
+        file: targetPath,
+        entry: dup.line,
+        total: existingEntries.length,
+        current_lines: currentLines,
+        max_lines: maxLines,
+      }, flags);
+      return;
+    }
+
+    const today = new Date().toISOString().slice(0, 10);
+    const pinPart = pin ? ' [PIN]' : '';
+    const scopePart = scope !== '*' ? ` [scope:${scope}]` : '';
+    const newLine = `- [${today}] [${category}]${pinPart}${scopePart} (${source}) ${summary}`;
+
+    const projectedLines = baseLines.length + 1;
+    if (projectedLines > maxLines && !prune) {
+      emitJson({
+        ok: true,
+        status: 'cap_exceeded',
+        written: false,
+        file: targetPath,
+        current_lines: currentLines,
+        projected_lines: projectedLines,
+        max_lines: maxLines,
+      }, flags);
+      return;
+    }
+
+    const removeOrders = new Set();
+    const evicted = [];
+    if (projectedLines > maxLines && prune) {
+      const evictable = existingEntries.filter((e) => !e.pinned);
+      for (const candidate of evictable) {
+        if (baseLines.length - removeOrders.size + 1 <= maxLines) break;
+        removeOrders.add(candidate.order);
+        evicted.push(candidate.line);
+      }
+      const postPruneLines = baseLines.length - removeOrders.size + 1;
+      if (postPruneLines > maxLines) {
+        emitJson({
+          ok: true,
+          status: existingEntries.length > 0 ? 'cap_exceeded_all_pinned' : 'cap_exceeded',
+          written: false,
+          file: targetPath,
+          current_lines: currentLines,
+          projected_lines: postPruneLines,
+          max_lines: maxLines,
+          pinned_count: existingEntries.filter((e) => e.pinned).length,
+        }, flags);
+        return;
+      }
+    }
+
+    const updatedLines = baseLines.filter((_, idx) => !removeOrders.has(idx));
+    updatedLines.push(newLine);
+    writeAtomic(targetPath, updatedLines.join('\n') + '\n');
+
+    emitJson({
+      ok: true,
+      status: 'appended',
+      written: true,
+      file: targetPath,
+      entry: newLine,
+      total: existingEntries.length - evicted.length + 1,
+      pinned: pin,
+      current_lines: updatedLines.length,
+      max_lines: maxLines,
+      evicted_count: evicted.length,
+      evicted,
+    }, flags);
+  });
+}
+
 async function main() {
   const args = process.argv.slice(2);
   if (args.length < 2 || args[0] === '--help' || args[0] === '-h') usage();
@@ -887,6 +1061,8 @@ async function main() {
     await supersedeLearning(filePath, flags);
   } else if (cmd === 'consolidate') {
     await consolidateLearnings(filePath, flags);
+  } else if (cmd === 'playbook') {
+    await appendPlaybook(filePath, flags);
   } else {
     usage();
   }

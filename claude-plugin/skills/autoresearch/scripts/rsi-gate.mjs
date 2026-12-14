@@ -63,6 +63,7 @@ function isIgnoredMetaPath(relPath, runDirRel) {
   if (!norm) return false;
   if (runDirRel && (norm === runDirRel || norm.startsWith(runDirRel + '/'))) return true;
   if (norm === 'autoresearch/LEARNINGS.md') return true;
+  if (norm === 'autoresearch/playbook.md') return true;
   if (norm === 'autoresearch/sim' || norm.startsWith('autoresearch/sim/')) return true;
   if (norm === '.autoresearch-worktrees' || norm.startsWith('.autoresearch-worktrees/')) return true;
   if (isTransientCachePath(norm)) return true;
@@ -776,6 +777,7 @@ const DEFAULT_BOOLEAN_FLAGS = new Set([
   'shared-resource',
   'all',
   'all-superseded',
+  'force-order',
   'summary',
   'pretty',
   'help',
@@ -815,6 +817,7 @@ const SUBCOMMAND_HELP = {
     '  --policy <label>             Active model/policy label for SIM provenance',
     '  --carry-sim <auto|none|path> Carry prior SIM memory (default: auto)',
     '  --timeout <sec>              Per-command timeout in seconds (default: 300)',
+  '  --confirm-timeout <sec>      Confirm command timeout in seconds (default: --timeout)',
     '  --iterations <N>             Bounded iteration budget (default: 20)',
     '  --no-fork                    Disable automatic fork-and-flush triggers',
     '  --fork-after <N>             Trigger fork-and-flush after N consecutive non-keep iterations (default: 5)',
@@ -913,6 +916,14 @@ const SUBCOMMAND_HELP = {
     '  list   --manifest <path> [--format json|md]',
     '  prune  --manifest <path> [--sha <sha>] [--all-superseded]',
   ],
+  stage: [
+    'Usage: rsi-gate.mjs stage <register|complete|status> (--manifest <path> | --run-dir <dir>) [options]',
+    '',
+    'Subcommands:',
+    '  register  (--manifest <path> | --run-dir <dir>) --stage-id <id> --hypothesis <text> --axis <name> --pass-criteria <expr> --kill-criteria <expr> [--dumb-baseline <val>] [--dataset-hashes <json|csv>] [--budget <text>]',
+    '  complete  (--manifest <path> | --run-dir <dir>) --stage-id <id> --outcome <PASS|KILL_STAGE> --evidence <text> [--metrics-json <json>] [--force-order]',
+    '  status    (--manifest <path> | --run-dir <dir>) [--format json|md]',
+  ],
   'critic-packet': [
     'Usage: rsi-gate.mjs critic-packet --manifest <path> [--max-diff-chars 40000] [--max-verifier-chars 8000] [--max-sim-chars 12000]',
   ],
@@ -957,6 +968,7 @@ function printHelp(subcmd) {
     '  worktree-clean  Remove swarm worker worktrees and prune git worktree metadata',
     '  sim             Manage Self-Improvement Memory: show | merge | consolidate | publish | record-probe',
     '  stepping-stone  Manage Pareto Stepping-Stone Archive (max 4): add | list | prune',
+    '  stage           Manage TS-RSI stage-ledger.json: register | complete | status',
     '  critic-packet   Generate deterministic audit bundle for Independent Critic',
     '  brief           Generate 1-page promotion-brief.md',
     '  finalize        Execute optional paired holdout, close run, remove .ar-active, sync worktree ledger',
@@ -2527,7 +2539,7 @@ function cmdInit(argv) {
       'run-dir', 'goal', 'module', 'tier', 'scope', 'metric', 'direction',
       'min-delta', 'confirm-min-delta', 'verify', 'confirm', 'confirm-seeds',
       'guard', 'guard-metric', 'protect', 'holdout', 'holdout-cmd', 'dataset',
-      'policy', 'carry-sim', 'timeout', 'iterations', 'allow-dirty',
+      'policy', 'carry-sim', 'timeout', 'confirm-timeout', 'iterations', 'allow-dirty',
       'no-fork', 'fork-after', 'early-stop-after', 'post-fork-stop-after',
       'execution-mode', 'serial-reason',
     ],
@@ -2569,6 +2581,14 @@ function cmdInit(argv) {
     die(
       `Invalid --execution-mode: ${executionMode} (must be one of ${validExecutionModes.join(', ')})`
     );
+  }
+  let confirmTimeoutSec = null;
+  if (flags['confirm-timeout'] !== undefined) {
+    const rawCt = Number(flags['confirm-timeout']);
+    if (!Number.isInteger(rawCt) || rawCt <= 0) {
+      die(`Invalid --confirm-timeout: ${flags['confirm-timeout']} (must be a positive integer)`);
+    }
+    confirmTimeoutSec = rawCt;
   }
   const serialReason = flags['serial-reason'] !== undefined
     ? String(flags['serial-reason']).trim()
@@ -2725,6 +2745,7 @@ function cmdInit(argv) {
     initial_untracked_file: initialUntrackedFile,
     initial_untracked_count: initialUntracked.length,
     timeout_sec: Number(flags.timeout ?? 300),
+    confirm_timeout_sec: confirmTimeoutSec ?? null,
     max_iterations: maxIterations,
     execution_mode: executionMode,
     serial_reason: serialReason || null,
@@ -3208,21 +3229,29 @@ function cmdEvaluate(argv) {
   let confirmMetric = null;
   let confirmStats = null;
   const confirmMinDelta = Number(manifest.confirm_min_delta ?? 0);
+  const confirmTimeout = manifest.confirm_timeout_sec || manifest.timeout_sec;
 
   if (manifest.confirm_cmd) {
     const seeds = Array.isArray(manifest.confirm_seeds) ? manifest.confirm_seeds : [];
     if (seeds.length > 0 && manifest.confirm_cmd.includes('{seed}')) {
       const seedResults = [];
       const seedGuardValues = {};
-      let anySeedFailed = false;
+      let anySeedCrashed = false;
+      let anySeedNoise = false;
+      let crashDetail = null;
       let failDetail = null;
 
       for (const seed of seeds) {
         const seedCmd = manifest.confirm_cmd.replaceAll('{seed}', String(seed));
-        const cRun = runShellCmd(seedCmd, manifest.repo_root, manifest.timeout_sec);
+        const cRun = runShellCmd(seedCmd, manifest.repo_root, confirmTimeout);
         if (cRun.status !== 0 || cRun.timedOut) {
-          anySeedFailed = true;
-          failDetail = { seed, timed_out: cRun.timedOut, exit_code: cRun.status, stderr_tail: cRun.stderr.slice(-800) };
+          anySeedCrashed = true;
+          crashDetail = {
+            seed,
+            timed_out: cRun.timedOut,
+            exit_code: cRun.status,
+            stderr_tail: cRun.stderr.slice(-1200),
+          };
           break;
         }
         const cParsed = parseEvalOutput(cRun.stdout);
@@ -3233,19 +3262,49 @@ function cmdEvaluate(argv) {
             seedGuardValues[gk].push(gv);
           }
         }
-        if (
-          cParsed.passed === false ||
-          (cParsed.verdict && String(cParsed.verdict).toUpperCase() === 'DISCARD_NOISE') ||
-          cParsed.metric === null
-        ) {
-          anySeedFailed = true;
+        const verdictUpper = cParsed.verdict ? String(cParsed.verdict).toUpperCase() : '';
+        if (cParsed.passed === false || verdictUpper === 'DISCARD_NOISE') {
+          anySeedNoise = true;
           failDetail = { seed, parsed: cParsed };
+          break;
+        }
+        if (cParsed.metric === null || cParsed.metric === undefined) {
+          anySeedCrashed = true;
+          crashDetail = {
+            seed,
+            timed_out: false,
+            exit_code: cRun.status,
+            stderr_tail: cRun.stderr.slice(-1200),
+            stdout_tail: cRun.stdout.slice(-1200),
+            error: cParsed.error || 'unparseable-confirm-output',
+            parsed: cParsed,
+          };
           break;
         }
         seedResults.push({ seed, metric: cParsed.metric });
       }
 
-      if (anySeedFailed) {
+      if (anySeedCrashed) {
+        if (!isBaseline && !noRollback) performRollback(manifest);
+        maybeRecordSeen('crash');
+        appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', 'crash', description]);
+        emitJson({
+          status: 'crash',
+          stage: 'confirm-multi-seed',
+          iteration,
+          metric,
+          delta,
+          timed_out: Boolean(crashDetail?.timed_out),
+          exit_code: crashDetail?.exit_code ?? 0,
+          stderr_tail: crashDetail?.stderr_tail ?? '',
+          detail: crashDetail,
+          ...(!isBaseline ? { anti_gaming_warnings: antiGamingWarnings } : {}),
+          ...(simHint ? { sim_hint: simHint } : {}),
+        });
+        process.exit(isBaseline ? 1 : 0);
+      }
+
+      if (anySeedNoise) {
         if (!isBaseline && !noRollback) performRollback(manifest);
         const stLabel = isBaseline ? 'crash' : 'discard-noise';
         maybeRecordSeen(stLabel);
@@ -3314,40 +3373,61 @@ function cmdEvaluate(argv) {
         }
       }
     } else {
-      const cRun = runShellCmd(manifest.confirm_cmd, manifest.repo_root, manifest.timeout_sec);
+      const cRun = runShellCmd(manifest.confirm_cmd, manifest.repo_root, confirmTimeout);
       if (cRun.status !== 0 || cRun.timedOut) {
         if (!isBaseline && !noRollback) performRollback(manifest);
-        const stLabel = isBaseline ? 'crash' : 'discard-noise';
-        maybeRecordSeen(stLabel);
-        const simUpdate = stLabel === 'discard-noise'
-          ? maybeRecordSim('discard-noise', { metricAfter: metric, deltaVal: delta, currDiagnostics: vParsed.diagnostics })
-          : null;
-        const loopExtras = !isBaseline ? finishNonBaselineControl('discard-noise') : {};
-        appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', stLabel, description]);
+        maybeRecordSeen('crash');
+        appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', 'crash', description]);
         emitJson({
-          status: stLabel,
+          status: 'crash',
           stage: 'confirm',
           iteration,
           metric,
           delta,
           timed_out: cRun.timedOut,
+          exit_code: cRun.status,
           stderr_tail: cRun.stderr.slice(-1200),
           ...(!isBaseline ? { anti_gaming_warnings: antiGamingWarnings } : {}),
-          ...loopExtras,
-          ...(simUpdate ? { sim_update: simUpdate } : {}),
           ...(simHint ? { sim_hint: simHint } : {}),
         });
         process.exit(isBaseline ? 1 : 0);
       }
 
       const cParsed = parseEvalOutput(cRun.stdout);
+      const verdictUpper = cParsed.verdict ? String(cParsed.verdict).toUpperCase() : '';
+      if (
+        (cParsed.metric === null || cParsed.metric === undefined) &&
+        cParsed.passed !== false &&
+        cParsed.passed !== true &&
+        verdictUpper !== 'DISCARD_NOISE'
+      ) {
+        if (!isBaseline && !noRollback) performRollback(manifest);
+        maybeRecordSeen('crash');
+        appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', 'crash', description]);
+        emitJson({
+          status: 'crash',
+          stage: 'confirm',
+          iteration,
+          metric,
+          delta,
+          timed_out: false,
+          exit_code: cRun.status,
+          stderr_tail: cRun.stderr.slice(-1200),
+          error: cParsed.error || 'unparseable-confirm-output',
+          stdout_tail: cRun.stdout.slice(-1200),
+          ...(!isBaseline ? { anti_gaming_warnings: antiGamingWarnings } : {}),
+          ...(simHint ? { sim_hint: simHint } : {}),
+        });
+        process.exit(isBaseline ? 1 : 0);
+      }
+
       mergeStageGuardMetrics(mergedGuardMetrics, 'confirm', cParsed.guard_metrics, cParsed.metric);
       let confirmPassed = true;
-      if (cParsed.verdict && String(cParsed.verdict).toUpperCase() === 'DISCARD_NOISE') {
+      if (verdictUpper === 'DISCARD_NOISE') {
         confirmPassed = false;
       } else if (cParsed.passed === false) {
         confirmPassed = false;
-      } else if (cParsed.metric !== null) {
+      } else if (cParsed.metric !== null && cParsed.metric !== undefined) {
         confirmMetric = cParsed.metric;
         if (!isBaseline && manifest.incumbent.confirm_metric !== null && manifest.incumbent.confirm_metric !== undefined) {
           const cDelta = dir === 'lower_is_better'
@@ -4552,6 +4632,302 @@ function cmdSteppingStone(argv) {
   }
 }
 
+function resolveStageRunDir(flags) {
+  if (!flags.manifest && !flags['run-dir']) {
+    die('Either --manifest or --run-dir is required');
+  }
+  if (flags.manifest) {
+    const { manifest } = loadManifest(flags.manifest);
+    const runDirAbs = realpathSafe(path.resolve(manifest.repo_root, manifest.run_dir));
+    if (flags['run-dir']) {
+      const explicitAbs = realpathSafe(path.resolve(process.cwd(), flags['run-dir']));
+      if (runDirAbs !== explicitAbs) {
+        die(`--run-dir (${explicitAbs}) conflicts with manifest run_dir (${runDirAbs})`);
+      }
+    }
+    return {
+      runDirAbs,
+      runDirLabel: toPosix(manifest.run_dir),
+    };
+  }
+  const cwd = process.cwd();
+  const runDirAbs = realpathSafe(path.resolve(cwd, flags['run-dir']));
+  const topRes = runGit(['rev-parse', '--show-toplevel'], cwd);
+  let runDirLabel = toPosix(flags['run-dir']);
+  if (topRes.status === 0) {
+    const repoRoot = realpathSafe(topRes.stdout.trim());
+    const rel = toPosix(path.relative(repoRoot, runDirAbs));
+    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+      runDirLabel = rel;
+    }
+  }
+  return { runDirAbs, runDirLabel };
+}
+
+function loadStageLedger(ledgerPath, runDirLabel) {
+  if (!fs.existsSync(ledgerPath)) {
+    return {
+      exists: false,
+      ledger: {
+        schema_version: 1,
+        run_dir: runDirLabel,
+        stages: [],
+      },
+    };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
+  } catch (err) {
+    die(`Failed to parse stage-ledger.json (${ledgerPath}): ${err.message}`);
+  }
+  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.stages)) {
+    die(`Invalid stage-ledger.json schema in ${ledgerPath}`);
+  }
+  return {
+    exists: true,
+    ledger: {
+      schema_version: parsed.schema_version ?? 1,
+      run_dir: parsed.run_dir || runDirLabel,
+      stages: parsed.stages,
+    },
+  };
+}
+
+function saveStageLedgerAtomic(ledgerPath, ledger) {
+  fs.mkdirSync(path.dirname(ledgerPath), { recursive: true });
+  const tmpPath = `${ledgerPath}.tmp.${process.pid}`;
+  fs.writeFileSync(tmpPath, JSON.stringify(ledger, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmpPath, ledgerPath);
+}
+
+function parseStageDatasetHashes(raw) {
+  if (raw === undefined) return null;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      return JSON.parse(trimmed);
+    } catch (err) {
+      die(`Invalid --dataset-hashes JSON: ${err.message}`);
+    }
+  }
+  return splitListValues([trimmed], ',');
+}
+
+function parseStageDumbBaseline(raw) {
+  if (raw === undefined) return null;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      return JSON.parse(trimmed);
+    } catch (err) {
+      die(`Invalid --dumb-baseline JSON: ${err.message}`);
+    }
+  }
+  return trimmed;
+}
+
+function cmdStage(argv) {
+  const action = argv[0];
+  if (!action || action === '--help' || action === '-h' || action === 'help') {
+    printHelp('stage');
+    process.exit(0);
+  }
+  if (action.startsWith('--')) {
+    die('Usage: rsi-gate.mjs stage {register|complete|status} (--manifest <path> | --run-dir <dir>) [options]', 64);
+  }
+  const allowedByAction = {
+    register: [
+      'manifest', 'run-dir', 'stage-id', 'hypothesis', 'axis',
+      'pass-criteria', 'kill-criteria', 'dumb-baseline', 'dataset-hashes', 'budget',
+    ],
+    complete: [
+      'manifest', 'run-dir', 'stage-id', 'outcome', 'evidence', 'metrics-json', 'force-order',
+    ],
+    status: [
+      'manifest', 'run-dir', 'format',
+    ],
+  };
+  if (!Object.prototype.hasOwnProperty.call(allowedByAction, action)) {
+    die(`Unknown stage subcommand: ${action}. Expected register|complete|status`, 64);
+  }
+
+  const flags = parseCliFlags(argv.slice(1), {
+    subcommand: `stage ${action}`,
+    allowedKeys: allowedByAction[action],
+    booleanKeys: ['force-order', 'pretty', 'help'],
+  });
+  if (flags.help) {
+    printHelp('stage');
+    process.exit(0);
+  }
+
+  const { runDirAbs, runDirLabel } = resolveStageRunDir(flags);
+  const ledgerPath = path.join(runDirAbs, 'stage-ledger.json');
+
+  if (action === 'register') {
+    if (!flags['stage-id']) die('--stage-id is required for stage register');
+    if (!flags.hypothesis) die('--hypothesis is required for stage register');
+    if (!flags.axis) die('--axis is required for stage register');
+    if (!flags['pass-criteria']) die('--pass-criteria is required for stage register');
+    if (!flags['kill-criteria']) die('--kill-criteria is required for stage register');
+
+    const stageId = String(flags['stage-id']).trim();
+    if (!stageId) die('--stage-id must not be empty');
+
+    const { ledger } = loadStageLedger(ledgerPath, runDirLabel);
+    if (ledger.stages.some((s) => s && s.stage_id === stageId)) {
+      die(`Stage '${stageId}' is already registered in ${ledgerPath}; refusing overwrite`, 1);
+    }
+
+    const entry = {
+      stage_id: stageId,
+      hypothesis: String(flags.hypothesis).trim(),
+      axis: String(flags.axis).trim(),
+      pass_criteria: String(flags['pass-criteria']).trim(),
+      kill_criteria: String(flags['kill-criteria']).trim(),
+      dumb_baseline: parseStageDumbBaseline(flags['dumb-baseline']),
+      dataset_split_hashes: parseStageDatasetHashes(flags['dataset-hashes']),
+      compute_budget: flags.budget !== undefined ? String(flags.budget).trim() : null,
+      status: 'PRE_REGISTERED',
+      registered_at: new Date().toISOString(),
+      completed_at: null,
+      evidence: null,
+      metrics: null,
+    };
+
+    ledger.stages.push(entry);
+    saveStageLedgerAtomic(ledgerPath, ledger);
+    emitJson({
+      ok: true,
+      action: 'register',
+      ledger_path: ledgerPath,
+      run_dir: ledger.run_dir,
+      stage: entry,
+      stages_count: ledger.stages.length,
+    });
+    return;
+  }
+
+  if (action === 'complete') {
+    if (!flags['stage-id']) die('--stage-id is required for stage complete');
+    if (!flags.outcome) die('--outcome is required for stage complete');
+    if (!flags.evidence) die('--evidence is required for stage complete');
+
+    const stageId = String(flags['stage-id']).trim();
+    const outcome = String(flags.outcome).trim().toUpperCase();
+    if (outcome !== 'PASS' && outcome !== 'KILL_STAGE') {
+      die(`Invalid --outcome: ${flags.outcome} (must be PASS or KILL_STAGE)`);
+    }
+
+    if (!fs.existsSync(ledgerPath)) {
+      die(`Stage ledger not found at ${ledgerPath}; register stage '${stageId}' first`, 1);
+    }
+    const { ledger } = loadStageLedger(ledgerPath, runDirLabel);
+    const stage = ledger.stages.find((s) => s && s.stage_id === stageId);
+    if (!stage) {
+      die(`Stage '${stageId}' not found in ${ledgerPath}; register it first`, 1);
+    }
+    if (stage.status !== 'PRE_REGISTERED') {
+      die(`Stage '${stageId}' is already completed with status '${stage.status}'; refusing re-completion`, 1);
+    }
+
+    const forceOrder = Boolean(flags['force-order']);
+    if (!forceOrder) {
+      const upperId = stageId.toUpperCase();
+      if (upperId.startsWith('G1')) {
+        const hasG0Pass = ledger.stages.some(
+          (s) => s && String(s.stage_id || '').toUpperCase().startsWith('G0') && s.status === 'PASSED'
+        );
+        if (!hasG0Pass) {
+          die(`Sequential gate violation: cannot complete '${stageId}' before a G0* stage has status 'PASSED' (pass --force-order to override)`, 1);
+        }
+      } else if (upperId.startsWith('G2')) {
+        const hasG1Pass = ledger.stages.some(
+          (s) => s && String(s.stage_id || '').toUpperCase().startsWith('G1') && s.status === 'PASSED'
+        );
+        if (!hasG1Pass) {
+          die(`Sequential gate violation: cannot complete '${stageId}' before a G1* stage has status 'PASSED' (pass --force-order to override)`, 1);
+        }
+      }
+    }
+
+    let parsedMetrics = undefined;
+    if (flags['metrics-json'] !== undefined) {
+      try {
+        parsedMetrics = JSON.parse(String(flags['metrics-json']));
+      } catch (err) {
+        die(`Invalid --metrics-json: ${err.message}`);
+      }
+      if (!parsedMetrics || typeof parsedMetrics !== 'object' || Array.isArray(parsedMetrics)) {
+        die('--metrics-json must parse to a JSON object');
+      }
+    }
+
+    stage.status = outcome === 'PASS' ? 'PASSED' : 'KILLED';
+    stage.completed_at = new Date().toISOString();
+    stage.evidence = String(flags.evidence).trim();
+    if (parsedMetrics !== undefined) {
+      stage.metrics = parsedMetrics;
+    }
+
+    saveStageLedgerAtomic(ledgerPath, ledger);
+    emitJson({
+      ok: true,
+      action: 'complete',
+      ledger_path: ledgerPath,
+      run_dir: ledger.run_dir,
+      force_order: forceOrder,
+      stage,
+    });
+    return;
+  }
+
+  if (action === 'status') {
+    const fmt = String(flags.format || 'json').trim().toLowerCase();
+    if (fmt !== 'json' && fmt !== 'md') {
+      die(`Invalid --format: ${flags.format} (must be json or md)`);
+    }
+    const { exists, ledger } = loadStageLedger(ledgerPath, runDirLabel);
+    const stages = ledger.stages;
+    const summary = {
+      total: stages.length,
+      pre_registered: stages.filter((s) => s && s.status === 'PRE_REGISTERED').length,
+      passed: stages.filter((s) => s && s.status === 'PASSED').length,
+      killed: stages.filter((s) => s && s.status === 'KILLED').length,
+    };
+    if (fmt === 'md') {
+      if (stages.length === 0) {
+        console.log(`_No stages registered in ${ledger.run_dir}._`);
+        return;
+      }
+      const lines = [
+        `| Stage ID | Status | Axis | Registered | Completed | Evidence |`,
+        `|---|---|---|---|---|---|`,
+      ];
+      for (const s of stages) {
+        lines.push(
+          `| \`${sanitizeTsvCell(s.stage_id)}\` | ${sanitizeTsvCell(s.status)} | \`${sanitizeTsvCell(s.axis)}\` | ${sanitizeTsvCell(s.registered_at || '-')} | ${sanitizeTsvCell(s.completed_at || '-')} | ${sanitizeTsvCell(s.evidence || '-')} |`
+        );
+      }
+      console.log(lines.join('\n'));
+      return;
+    }
+    emitJson({
+      ok: true,
+      exists,
+      ledger_path: ledgerPath,
+      schema_version: ledger.schema_version,
+      run_dir: ledger.run_dir,
+      summary,
+      stages,
+    });
+    return;
+  }
+}
+
 function renderTsvTailForCritic(tsvPath, maxDataRows = 30) {
   if (!fs.existsSync(tsvPath)) return '';
   const nonEmpty = fs.readFileSync(tsvPath, 'utf8').split(/\r?\n/).filter((l) => l.trim().length > 0);
@@ -5311,6 +5687,12 @@ function cmdFinalize(argv) {
         : {}),
     }),
     synced_to: syncedTo,
+    distillation_hint: {
+      human_gated: true,
+      note: 'Read-only closeout suggestion (<=2 LEARNINGS.md entries including [DEAD_END]s, <=2 playbook.md entries; confirm with user unless --persist-memory; never auto-written).',
+      learnings_cmd: `node scripts/learnings.mjs append autoresearch/LEARNINGS.md --type <VALIDATED|DEAD_END|DECISION|CORRECTION> --source ${toPosix(manifest.run_dir)} --summary "<text>" --resolve-origin`,
+      playbook_cmd: `node scripts/learnings.mjs playbook autoresearch/playbook.md --category <PROBE|BASELINE|SEARCH|TRAP> --source ${toPosix(manifest.run_dir)} --summary "<text>" --resolve-origin`,
+    },
   });
 }
 
@@ -5353,6 +5735,9 @@ switch (subcmd) {
   case 'stepping-stone':
     cmdSteppingStone(rest);
     break;
+  case 'stage':
+    cmdStage(rest);
+    break;
   case 'critic-packet':
     cmdCriticPacket(rest);
     break;
@@ -5363,5 +5748,5 @@ switch (subcmd) {
     cmdFinalize(rest);
     break;
   default:
-    die('Usage: rsi-gate.mjs {init|check-scope|rollback|evaluate|fork-prep|worktree-prep|worktree-sync|worktree-clean|sim|critic-packet|brief|finalize} [options]', 64);
+    die('Usage: rsi-gate.mjs {init|check-scope|rollback|evaluate|fork-prep|worktree-prep|worktree-sync|worktree-clean|sim|stepping-stone|stage|critic-packet|brief|finalize} [options]', 64);
 }

@@ -60,6 +60,7 @@ For metric-driven goals:
 For performance, latency, throughput, runtime, CPU, memory, allocations, binary
 size, power, energy, bandwidth, or compute-cost goals, read
 `references/behavior-preserving-optimization.md` in the autoresearch skill directory.
+For Quant/Portfolio/Trading or CV/Detection/ML goals, read `references/domain-anti-goodhart.md` when drafting `Guard-Metric` and anti-Goodhart rules.
 Derive a behavior/resource Guard and a held-out confirmation plan separately
 from the headline metric; do not let the optimized metric certify itself.
 

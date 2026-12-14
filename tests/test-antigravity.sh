@@ -537,6 +537,17 @@ OUT=$(run_hook "iteration-context.cjs" "{\"cwd\":\"$TMP_V3_AGY\",\"invocationNum
 assert_contains 'probes=5/12.*local_discard_streak=5.*ACTION=PIVOT_RECOMMENDED.*stepping_stones=1' "$OUT" "agy iteration-context injects probes, local_discard_streak, PIVOT_RECOMMENDED, and stepping_stones"
 rm -rf "$TMP_V3_AGY"
 
+[[ -f "$SKILL_DIR/references/domain-anti-goodhart.md" ]] \
+  && grep -q 'Quant' "$SKILL_DIR/references/domain-anti-goodhart.md" \
+  && grep -q 'CV' "$SKILL_DIR/references/domain-anti-goodhart.md" \
+  && pass "antigravity bundles references/domain-anti-goodhart.md" \
+  || fail "antigravity missing references/domain-anti-goodhart.md"
+
+grep -q '\-\-audit-runs' "$SKILL_DIR/evals.md" \
+  && ! grep -q 'AskUserQuestion\|WebSearch' "$SKILL_DIR/evals.md" \
+  && pass "antigravity evals.md includes --audit-runs without AskUserQuestion leak" \
+  || fail "antigravity evals.md missing --audit-runs or leaked AskUserQuestion"
+
 rm -rf "$TMP_SCRIPTS"
 
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"

@@ -21,7 +21,7 @@ const fs = require('fs');
 const [pluginFile, hooksFile] = process.argv.slice(2);
 const plugin = JSON.parse(fs.readFileSync(pluginFile, 'utf8'));
 if (plugin.name !== 'autoresearch') throw new Error('bad plugin name');
-if (plugin.version !== '2.3.09-devin.1') throw new Error('bad plugin version');
+if (plugin.version !== '2.3.10-devin.1') throw new Error('bad plugin version');
 if (!Array.isArray(plugin.platforms) || !plugin.platforms.includes('local') || !plugin.platforms.includes('cloud')) throw new Error('bad platforms');
 const hooks = JSON.parse(fs.readFileSync(hooksFile, 'utf8'));
 if (hooks.hooks) throw new Error('hooks.json must not use a wrapper');
@@ -201,6 +201,8 @@ OUT=$(run_hook eval-guard.cjs "$(rsi_json edit "{\"file_path\":\"$TMP_RSI/src/ma
 assert_eq '{}' "$OUT" "eval-guard RSI: allows in-scope edit"
 OUT=$(run_hook eval-guard.cjs "$(rsi_json write "{\"file_path\":\"$TMP_RSI/autoresearch/LEARNINGS.md\"}")" "$TMP_RSI")
 assert_eq '{}' "$OUT" "eval-guard RSI: allows autoresearch/LEARNINGS.md"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json write "{\"file_path\":\"$TMP_RSI/autoresearch/playbook.md\"}")" "$TMP_RSI")
+assert_eq '{}' "$OUT" "eval-guard RSI: allows autoresearch/playbook.md"
 
 python3 - <<'PY' "$RUN_DIR/rsi-manifest.json"
 import json, sys
@@ -275,6 +277,8 @@ git -C "$WT_RUN_ORIGIN" worktree add -q -b wt-own-branch "$WT_OWN_RUN" HEAD
 
 OUT=$(run_hook eval-guard.cjs "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"write\",\"tool_input\":{\"file_path\":\"$WT_RUN_ORIGIN/autoresearch/LEARNINGS.md\"},\"cwd\":\"$WT_OWN_RUN\"}" "$WT_OWN_RUN")
 assert_eq '{}' "$OUT" "eval-guard origin_repo_root: allows write to origin autoresearch/LEARNINGS.md"
+OUT=$(run_hook eval-guard.cjs "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"write\",\"tool_input\":{\"file_path\":\"$WT_RUN_ORIGIN/autoresearch/playbook.md\"},\"cwd\":\"$WT_OWN_RUN\"}" "$WT_OWN_RUN")
+assert_eq '{}' "$OUT" "eval-guard origin_repo_root: allows write to origin autoresearch/playbook.md"
 OUT=$(run_hook eval-guard.cjs "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"write\",\"tool_input\":{\"file_path\":\"$WT_RUN_ORIGIN/holdout/sealed.json\"},\"cwd\":\"$WT_OWN_RUN\"}" "$WT_OWN_RUN")
 assert_contains 'holdout-guard' "$OUT" "eval-guard origin_repo_root: blocks write to origin holdout"
 OUT=$(run_hook eval-guard.cjs "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"write\",\"tool_input\":{\"file_path\":\"$WT_RUN_ORIGIN/autoresearch/sim/mod.json\"},\"cwd\":\"$WT_OWN_RUN\"}" "$WT_OWN_RUN")

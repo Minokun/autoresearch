@@ -15,7 +15,7 @@
 [![OpenCode](https://img.shields.io/badge/OpenCode-Skill-purple)](https://opencode.ai)
 [![Codex](https://img.shields.io/badge/Codex-Skill-green?logo=openai&logoColor=white)](https://developers.openai.com/codex)
 [![pi](https://img.shields.io/badge/pi-Extension-teal)](https://github.com/earendil-works/pi-coding-agent)
-[![Version](https://img.shields.io/badge/version-2.3.09-blue.svg)](https://github.com/Minokun/autoresearch/releases)
+[![Version](https://img.shields.io/badge/version-2.3.10-blue.svg)](https://github.com/Minokun/autoresearch/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Based on](https://img.shields.io/badge/Based_on-Karpathy's_Autoresearch-orange)](https://github.com/karpathy/autoresearch)
 
@@ -27,6 +27,8 @@
 
 **全面支持 Google Antigravity、Claude Code、DeepSeek Harness (DSH)、Devin、OpenCode、OpenAI Codex、pi 与 Muse，覆盖 16 个核心命令、确定性 CLI 工具链与验证体系；其中 Antigravity、Claude Code、DSH、Devin 与 pi 原生提供运行时安全护栏，Antigravity、Claude Code Agent Teams 与 DSH 原生支持三模式 Swarm 并行编排。**
 
+> **v2.3.10 (`v3.1`) — 领域防作弊按需清单 + 阶段门控台账 CLI + 复盘手册沉淀 + `Confirm` 崩溃归类 + 多运行晨间巡检：** 新增按需加载的 **`references/domain-anti-goodhart.md`**（覆盖量化组合交易与视觉检测两大领域常见作弊陷阱与守护指标，自动固化进研究任务书供盲审核查）；**`rsi-gate.mjs stage`**（`register` / `complete` / `status`）支持无运行清单前置注册、`G0 -> G1 -> G2` 顺序门控与防篡改校验；**`learnings.mjs playbook`** 补齐方法论手册（80 行上限、`[PIN]` 保留与 FIFO 淘汰、worktree 原仓解析）以及四宿主 `eval-guard` 与回滚保护、人工确认收尾沉淀；**`Confirm` 独立超时 `--confirm-timeout` 与基础设施崩溃归类** 彻底避免超时/环境异常污染去重黑名单与失败熔断计数；新增 **`eval-tsv.mjs audit-runs` / `/autoresearch:evals --audit-runs`** 一键汇总多运行与关联 worktree 状态。
+
 > **v2.3.09 (`v3`) — 专家研究任务书编译 + 实证破界挖掘 + 10 项盲审与实战控制面加固（`research-charter` + `discover` + `staged-research` + `reason` 收敛门禁）：** 针对非领域专家简短输入、算法/量化/ML/系统研究易困于“预置开关调参”，以及辩论模式范围蔓延/微差空转问题，新增 **Phase -1 专家研究任务书编译器（`research-charter-protocol.md`）**——自动读取仓库基线、历史 `SIM`/`LEARNINGS` 与领域知识后重写为 **6 块专家级研究任务书（`research-charter.md`）**（配大白话对齐、基线、`[DEAD_END]` 黑名单、痛点红线与正交方向）；新增 **`/autoresearch:discover`** 实证破界引擎（多维误差切片、Scope Oracle 上限与最简非 AI 结构对照 TS-RSI、强制 `WebSearch` + 本地 Wiki 检索、正交轴与反先验假设、`Propose–Probe–Compose` 轻量探针证伪、**探针到全真差异清单 + 指标自洽校验 + 强制三件套落盘**）；**`/autoresearch:reason`** 增加 **范围锚点 + 冻结副产物附录**、`[BLOCKING]`/`[MINOR]` 阻断分级与短路收敛、盲审保持隔离的 **实质改进门槛（`--incumbent` / `--min-score-delta 3`）**；控制面补齐 **`discard-local`** 与 **`sim record-probe`**、**分级新颖性门控**、**Pareto 垫脚石档案**、**Auto-Pivot**、Antigravity **零历史非 Swarm `wildcard`**、**重轨阶段门禁**、**10 项独立盲审**（含多杠杆消融/LOO 核查 `multi_lever_ablation_verified`）、**4 条件无缝交接 `discover → rsi`**，并修复 `rsi-gate.mjs` 简报嵌套对象展示、`checkDiffClaimConsistency` 上下文匹配、SIM 全量 `bucket_deltas` 与留出集规则强制校验。
 
 > **Fork-and-Flush 跳出局部最优：** 指标循环与 RSI 循环依据 [Cai et al. (arXiv:2610.07447)](https://arxiv.org/abs/2610.07447) 机制跳出平台期——在预算的 33%、66% 处或连续 5 轮未出现 `keep` 时，从当前最优提交派生 K 个**干净上下文**分支各自短跑并择优合并。默认一半分支随机探索，另一半由只读结果日志的无状态 Advisor 分配差异化实验（[Zhang et al., arXiv:2610.07625](https://arxiv.org/abs/2610.07625)），可通过 `Guided: R` 调节比例。详见 [guide/autoresearch.md](guide/autoresearch.md#getting-unstuck-fork-and-flush)。
@@ -35,7 +37,7 @@
 
 <br>
 
-[本 Fork 增强特性](#本-fork-核心增强-v2309) · [工作原理](#工作原理) · [命令总览](#命令总览) · [快速开始](#快速开始) · [RSI / CRSI 详解](#autoresearchrsi--rsi--crsi-模块自我进化闭环) · [指南目录](guide/) · [常见问题](#常见问题)
+[本 Fork 增强特性](#本-fork-核心增强-v2310) · [工作原理](#工作原理) · [命令总览](#命令总览) · [快速开始](#快速开始) · [RSI / CRSI 详解](#autoresearchrsi--rsi--crsi-模块自我进化闭环) · [指南目录](guide/) · [常见问题](#常见问题)
 
 </div>
 
@@ -70,11 +72,17 @@
 
 ---
 
-## 本 Fork 核心增强 (`v2.3.09`)
+## 本 Fork 核心增强 (`v2.3.10`)
 
-本仓库默认分支 `main`（原库对照镜像保存于 `upstream-master`）在默认开启的 Tri-Mode Swarm 并发引擎、`v2.3.08` 仓库感知深度分诊、`v2.3.07` Token 减法、`v2.3.06` 去重/自代谢记忆及 RSI/CRSI 控制面基础上，于 `v2.3.09` 完成 **`v3` 实证破界挖掘、10 项盲审与长程实战控制面加固**：
+本仓库默认分支 `main`（原库对照镜像保存于 `upstream-master`）在默认开启的 Tri-Mode Swarm 并发引擎、`v2.3.09` 实证破界与 10 项盲审、`v2.3.08` 仓库感知深度分诊、`v2.3.07` Token 减法、`v2.3.06` 去重/自代谢记忆及 RSI/CRSI 控制面基础上，于 `v2.3.10` 完成 **领域防作弊约束、阶段台账工具化、方法论手册闭环与多运行巡检强化**：
 
-1. **`v2.3.09` (`v3`) 专家研究任务书、实证破界挖掘、10 项盲审与收敛加固（`research-charter` / `discover` / `reason` / `staged-research`）**
+1. **`v2.3.10` (`v3.1`) 领域防作弊、阶段台账、方法论手册、`Confirm` 崩溃隔离与晨间巡检**
+   - **按需领域防作弊清单（`references/domain-anti-goodhart.md`）**：提炼量化/组合/交易与视觉/检测/机器学习两大通用领域的常见 Goodhart 陷阱与守护指标映射，仅在命中对应领域时按需加载并固化进 `research-charter.md` 由盲审自动核查，入口 `SKILL.md` 保持零膨胀。
+   - **分阶段门控台账 CLI（`rsi-gate.mjs stage`）**：新增 `stage register`、`complete` 与 `status` 子命令，支持无 `rsi-manifest.json` 场景前置预注册、标准锁定防事后修改以及 `G0 -> G1 -> G2` 顺序门控校验，匹配 `eval-guard` 禁止手写台账的保护策略。
+   - **结构化复盘手册与跨宿主护栏对齐（`learnings.mjs playbook`）**：补齐 `PROBE`/`BASELINE`/`SEARCH`/`TRAP` 方法论沉淀、默认 80 行上限、关键经验 `[PIN]` 防淘汰、`--prune` 自动裁剪与 `--resolve-origin` 跨 worktree 原仓解析；同步放行 `eval-guard`（Antigravity/Claude/DSH/Devin）与 `rsi-gate` 回滚白名单，并在 `discover` / `rsi` 收尾接入人工确认蒸馏步骤。
+   - **`Confirm` 阶段崩溃归类与独立超时（`rsi-gate.mjs`、`rsi.md`）**：新增可选 `--confirm-timeout <sec>`；确认阶段遇到超时、非零退出或无有效指标解析时统一记为 `crash` 并触发回滚，不写入 `discard-noise` 去重黑名单也不累增连续失败计数。
+   - **多运行晨间巡检（`eval-tsv.mjs audit-runs`、`evals.md --audit-runs`）**：支持时间窗口与类型过滤、关联 worktree 运行发现、损坏产物容错降级，并联合读取评测日志、盲审结论、Swarm 状态与阶段台账输出紧凑巡检汇总表。
+2. **`v2.3.09` (`v3`) 专家研究任务书、实证破界挖掘、10 项盲审与收敛加固（`research-charter` / `discover` / `reason` / `staged-research`）**
    - **Phase -1 专家研究任务书编译器（`references/research-charter-protocol.md`）**：自动把非专业/简短的用户输入结合代码、回测/评测历史与领域方法重写成 **6 块专家级研究任务书（`research-charter.md`）**（配大白话解读、基线、死路黑名单、痛点红线、正交方向与检索靶点），合并在同一次拍板里确认后由 `eval-guard` 与 10 项盲审全程锁定防跑偏（支持 `--no-charter` 跳过）。
    - **算法/量化/系统实证挖掘引擎（`/autoresearch:discover`）**：面向研究型任务（量化/ML/CV/系统自动默认路由），依次完成「多维误差切片（`discovery-state.json`）→ Scope Oracle 上限与最简非 AI 结构对照 → 强制外部 `WebSearch` 与本地 Wiki/记忆检索破界 → 正交结构轴 + 反先验假设 → `Propose–Probe–Compose` 轻量探针证伪」，并在收口前强制完成 **探针到全真差异清单（`probe_to_prod_gaps`）、指标自洽校验与三件套落盘检查**。
    - **辩论收敛门禁与范围防蔓延（`reason.md`、`scripts/blind-judge.mjs`）**：引入 **范围锚点 + 冻结副产物附录** 隔离无关内部问题（调研/决策类任务默认 `Iterations: 4, Convergence: 2`）；反方明确区分 `[BLOCKING]` / `[MINOR]` 缺陷，第 2 轮起无阻断缺陷直接短路收敛；盲审保持匿名评分并由 `tally --incumbent Candidate-A --min-score-delta 3` 判定实质升级，消除 1 分微差死循环与平票误翻盘。
@@ -264,7 +272,7 @@ ln -sfn "$(pwd)/autoresearch/antigravity-plugin" ~/.gemini/config/plugins/autore
 agy plugin list
 ```
 
-确认输出中包含 `autoresearch (enabled, 2.3.09-agy.1)` 即可生效（含 16 命令 Skill、`eval-guard` / `privacy-block` / `dangerous-cmd-block` / `iteration-context` 护栏以及原生 `swarm` 与 `run_workflow` 并行脚本）。由于是软链，日后在仓库目录 `git pull` 即可实时更新。
+确认输出中包含 `autoresearch (enabled, 2.3.10-agy.1)` 即可生效（含 16 命令 Skill、`eval-guard` / `privacy-block` / `dangerous-cmd-block` / `iteration-context` 护栏以及原生 `swarm` 与 `run_workflow` 并行脚本）。由于是软链，日后在仓库目录 `git pull` 即可实时更新。
 
 ### DeepSeek Harness (DSH)
 

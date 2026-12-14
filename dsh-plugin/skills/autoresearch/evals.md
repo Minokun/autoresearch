@@ -1,7 +1,7 @@
 ---
 name: autoresearch:evals
 description: "Analyze iteration results: trends, plateaus, regressions, recommendations"
-argument-hint: "[path/to/results.tsv] [--format text|json|md]"
+argument-hint: "[path/to/results.tsv] [--audit-runs [root_dir]] [--since <24h|7d|YYYY-MM-DD>] [--type <csv>] [--format text|json|md]"
 disable-model-invocation: true
 ---
 
@@ -13,8 +13,18 @@ Extract from $ARGUMENTS:
 - Positional path to a specific TSV file (or two paths when `--compare` is used)
 - `--format` — output format: text (default console), json, md (markdown file)
 - `--compare <baseline-tsv>` — compare the target TSV against `<baseline-tsv>` using `node scripts/eval-tsv.mjs compare <baseline-tsv> <candidate-tsv> --format <text|json|md>`
+- `--audit-runs [root_dir]` — audit all runs under `root_dir` (default `autoresearch`) for multi-run triage
+- `--since <24h|7d|YYYY-MM-DD>` / `--type <csv>` — optional time and run-type filters for `--audit-runs`
 
 ## Input Discovery
+
+### Fast-Path: `--audit-runs` (Multi-Run Morning Triage)
+
+If `--audit-runs` is present in `$ARGUMENTS`:
+- Run `node <skill_dir>/scripts/eval-tsv.mjs audit-runs [root_dir] [--since ...] [--type ...] --format md` (passing `--format json` or `--format text` if requested; omit `root_dir` to default to `autoresearch`).
+- Present the multi-run morning triage table directly (highlighting active runs, blockers/warnings, and next actions) without asking the user to pick a single TSV file.
+
+### Single-Run / Pairwise TSV Discovery
 
 1. If path provided → use that TSV directly
 2. If no path → scan current directory + `autoresearch/*/` for `*-results.tsv` files

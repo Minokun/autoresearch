@@ -310,6 +310,11 @@ for (const cpFile of [
   assert.equal(res.decision, 'allow');
   assert.equal(res.nextCalled, true);
 }
+{
+  const res = await runFor(mainSession, 'write', { file_path: 'autoresearch/playbook.md' });
+  assert.equal(res.decision, 'allow', 'main write autoresearch/playbook.md must allow');
+  assert.equal(res.nextCalled, true);
+}
 
 // Bash guards in main repo
 {
@@ -368,6 +373,16 @@ for (const cpFile of [
   const rAllow = await runFor(wtSession, 'edit', { file_path: path.join(wtPath, 'src/mod.json') });
   assert.equal(rAllow.decision, 'allow', 'worktree in-scope edit must allow');
   assert.equal(rAllow.nextCalled, true);
+  const rPlaybookOrigin = await runFor(wtSession, 'write', {
+    file_path: path.join(repo, 'autoresearch/playbook.md'),
+  });
+  assert.equal(rPlaybookOrigin.decision, 'allow', 'worktree write origin autoresearch/playbook.md must allow');
+  assert.equal(rPlaybookOrigin.nextCalled, true);
+  const rPlaybookWt = await runFor(wtSession, 'write', {
+    file_path: path.join(wtPath, 'autoresearch/playbook.md'),
+  });
+  assert.equal(rPlaybookWt.decision, 'allow', 'worktree write worktree autoresearch/playbook.md must allow');
+  assert.equal(rPlaybookWt.nextCalled, true);
   const rBashHoldout = await runFor(wtSession, 'bash', { command: 'head -n 5 holdout/sealed.json' });
   assert.equal(rBashHoldout.decision, 'deny', 'worktree bash holdout read must deny');
   const rBashVerify = await runFor(wtSession, 'bash', { command: 'node eval/verify.mjs' });
@@ -388,6 +403,47 @@ try {
 }
 
 execFileSync('git', ['worktree', 'remove', '--force', wtPath], { cwd: repo });
+
+// 5b. Run initialized inside a linked worktree sets origin_repo_root: origin playbook.md allowed
+{
+  const wtOriginRepo = path.join(tmpRoot, 'wt-origin-repo');
+  const wtOwnRun = path.join(tmpRoot, 'wt-own-run');
+  fs.mkdirSync(path.join(wtOriginRepo, 'src'), { recursive: true });
+  fs.mkdirSync(path.join(wtOriginRepo, 'eval'), { recursive: true });
+  fs.mkdirSync(path.join(wtOriginRepo, 'holdout'), { recursive: true });
+  fs.writeFileSync(path.join(wtOriginRepo, 'src', 'mod.json'), '{"score":0.5}\n');
+  fs.writeFileSync(path.join(wtOriginRepo, 'eval', 'verify.mjs'), 'console.log(JSON.stringify({metric:0.5,guard_passed:true}));\n');
+  fs.writeFileSync(path.join(wtOriginRepo, 'holdout', 'sealed.json'), '{"secret":true}\n');
+  execFileSync('git', ['init', '-q'], { cwd: wtOriginRepo });
+  execFileSync('git', ['config', 'user.email', 'dsh-test@example.com'], { cwd: wtOriginRepo });
+  execFileSync('git', ['config', 'user.name', 'DSH Test'], { cwd: wtOriginRepo });
+  execFileSync('git', ['add', '-A'], { cwd: wtOriginRepo });
+  execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: wtOriginRepo });
+  execFileSync('git', ['worktree', 'add', '-q', '-b', 'wt-own-dsh', wtOwnRun, 'HEAD'], { cwd: wtOriginRepo });
+  execFileSync(
+    'node',
+    [
+      rsiGatePath,
+      'init',
+      '--run-dir', 'autoresearch/rsi-wt-own',
+      '--goal', 'DSH origin_repo_root playbook test',
+      '--scope', 'src/**',
+      '--metric', 'score',
+      '--verify', 'node eval/verify.mjs',
+      '--holdout', 'holdout/**',
+    ],
+    { cwd: wtOwnRun }
+  );
+  const wtOwnSession = { id: 'wt-own-sess' };
+  sessionCwds.set(wtOwnSession, wtOwnRun);
+  const rOriginPlaybook = await runFor(wtOwnSession, 'write', {
+    file_path: path.join(wtOriginRepo, 'autoresearch', 'playbook.md'),
+  });
+  assert.equal(rOriginPlaybook.decision, 'allow', 'origin_repo_root write autoresearch/playbook.md must allow');
+  assert.equal(rOriginPlaybook.nextCalled, true);
+  execFileSync('git', ['worktree', 'remove', '--force', wtOwnRun], { cwd: wtOriginRepo });
+}
+
 console.log('UNIT_OK');
 NODE
 if [[ $? -eq 0 ]]; then

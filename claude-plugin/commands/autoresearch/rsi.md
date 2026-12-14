@@ -31,6 +31,7 @@ Extract from `$ARGUMENTS` (any missing required items are derived in Phases 0–
 - `Policy:` — active model/policy label for SIM provenance (optional, default `unspecified`)
 - `Carry-SIM:` — `auto` (default; inherits `autoresearch/sim/<module>.json` if present), `none` (cold start), or explicit path to a prior `sim-memory.json`
 - `Timeout:` — per-command timeout in seconds (default `300`)
+- `Confirm-Timeout:` or `--confirm-timeout <sec>` — optional timeout in seconds dedicated to `Confirm:` runs (defaults to `Timeout:` when omitted)
 - `Iterations:` or `--iterations` — bounded iteration count (default `20`)
 - `--allow-dirty` — allow starting on a dirty tracked tree (pre-existing edits are hashed and protected from rollback; default refuses dirty trees)
 - `--no-fork`, `--fork-after N` (default `5`), `--early-stop-after N` (default `8`), `--post-fork-stop-after N` (default `3`), `Forks: K`, `Guided: R`, `--shared-resource`, `--persist-memory`
@@ -49,7 +50,8 @@ When chained from `discover`, `plan`, `improve`, `reason`, `probe`, or Orchestra
 
 1. Load domain reference only if applicable:
    - `references/algorithm-experiment-protocol.md` if the goal targets ML, clustering, ranking, retrieval, prompts, or heuristics;
-   - `references/behavior-preserving-optimization.md` if the goal targets latency, throughput, memory, or runtime.
+   - `references/behavior-preserving-optimization.md` if the goal targets latency, throughput, memory, or runtime;
+   - `references/domain-anti-goodhart.md` if the goal targets Quant/Portfolio/Trading or CV/Detection/ML during Gate 1/2 guard setup.
 2. Inspect the target codebase and existing tests/evals to evaluate **Gate 0 (Upstream Input Sanity)** + **Gates 1–4**:
    - **Safe Auto-Discovery**: run `bash <skill_dir>/scripts/orchestrate.sh screen-cmd "<cmd>"` BEFORE probing/executing any auto-discovered repository test or benchmark command; check `baseline < 100%` headroom ONLY for pass-rate metrics (never reject 100%-passing test suites on latency, throughput, memory, or other behavior-preserving goals).
    - Gate 0 (Upstream Sanity, Oracle Headroom & Dumb Baseline): spot-check 10–20 real failure samples AND verify theoretical **Oracle Headroom** of the target `Scope` plus a minimal non-LLM **Dumb Structural Baseline** (if `Scope` headroom is exhausted, escalate to `/autoresearch:discover` / `references/staged-research-protocol.md` instead of tuning inside a dead-end cage).
@@ -91,7 +93,7 @@ When chained from `discover`, `plan`, `improve`, `reason`, `probe`, or Orchestra
      [--no-fork | --fork-after "<N>"] [--early-stop-after "<N>"] [--post-fork-stop-after "<N>"] \
      [--dataset "<dataset>"] [--policy "<policy>"] [--carry-sim "<auto|none|path>"] \
      [--execution-mode "<swarm|auto-serial|user-serial|host-fallback|multi-track-sharded>"] [--serial-reason "<reason>"] \
-     --timeout "<sec>" --iterations "<N>"
+     --timeout "<sec>" [--confirm-timeout "<sec>"] --iterations "<N>"
    ```
    (If verifier scripts were newly scaffolded, commit or `--protect` them before `init` so dual-domain locking pins their exact SHA256: `protected_hashes` pins repo-relative evaluator/fixture paths, while `external_tool_hashes` pins out-of-repo scripts/configs referenced by commands or `--protect`; `rsi-gate.mjs` verifies both domains on `evaluate`, `critic-packet`, and `finalize`. Note: `hooks/eval-guard.cjs` enforces at runtime that `read_file` on holdout paths is `deny`, `write_file`/`edit_file` on `rsi-manifest.json`/`rsi-results.tsv`/`sim-memory.json`/`swarm-state.json`/`swarm-board.jsonl`/`stepping-stones.json`/`probe-ledger.tsv`/verifiers/`autoresearch/sim/` is `deny`, and writes outside `Scope` trigger `ask`.)
 6. Run Iteration 0 Baseline:
@@ -159,7 +161,7 @@ For `iteration = 1 .. max_iterations`:
      [--predict-cases "<c1,c2>"] \
      --description "[Hypothesis] <why> | [Knob] <exact change>"
    ```
-   `rsi-gate.mjs` automatically enforces strict CLI flags (`--description` required; unknown flags like `--hypothesis` fail fast), scope check, SHA256 verifier integrity, Verify → Confirm → Guard/Guard-Metric, deterministic `fixed`/`missed`/`regressed` SIM attribution (workers/loop SHOULD pass `--predict-buckets` whenever `last_diagnostics.json` reports `top_error_buckets`), atomic commit on `keep`, and automatic rollback on `discard` / `discard-noise` / `guard-fail` / `scope-violation` / `verifier-tampered` / `crash`. Preserve this exact CLI flag template across plan/execute handoffs.
+   `rsi-gate.mjs` automatically enforces strict CLI flags (`--description` required; unknown flags like `--hypothesis` fail fast), scope check, SHA256 verifier integrity, Verify → Confirm → Guard/Guard-Metric, deterministic `fixed`/`missed`/`regressed` SIM attribution (workers/loop SHOULD pass `--predict-buckets` whenever `last_diagnostics.json` reports `top_error_buckets`), atomic commit on `keep`, and automatic rollback on `discard` / `discard-noise` / `guard-fail` / `scope-violation` / `verifier-tampered` / `crash`. Note: `Confirm` timeouts, non-zero exits, or unparseable output classify as `crash` (not `discard-noise`), rolling back without poisoning `seen-hashes.json` or incrementing `consecutive_non_keep`. Preserve this exact CLI flag template across plan/execute handoffs.
 4. **Escape Local Optima (`Fork-and-Flush`) & Plateau Stop**: unless `--no-fork`, follow `loop_control.recommended_action` emitted by `rsi-gate.mjs evaluate` (and `iteration-context` hook alerts):
    - Only when `recommended_action === "trigger_fork"` (default after 5 consecutive non-`keep` iterations, or at 33%/66% checkpoints): read `references/fork-and-flush.md`, run `node <skill_dir>/scripts/rsi-gate.mjs fork-prep --manifest <run_dir>/rsi-manifest.json --record-round` (pass `--shared-resource` if set) to get `fork_args`, and execute `workflows/fork-and-flush.py`. Bring any winner in via `git merge --squash <winner_sha>` and run `rsi-gate.mjs evaluate` (`--iteration <next_iter> ... --description "fork winner: ..."`).
    - When `recommended_action === "early_stop"`, stop the search loop cleanly and proceed to Phase 3 (Critic Audit).
@@ -188,4 +190,4 @@ When the loop finishes, if `incumbent.sha != baseline.sha` (OR whenever a standa
      - If `consolidation_recommended: true` (`> 30` problems or `> 60` attempts), run `node <skill_dir>/scripts/rsi-gate.mjs sim consolidate --manifest <run_dir>/rsi-manifest.json` first.
      - Confirm with the user via `AskUserQuestion` (unless `--persist-memory` was passed) and publish to `autoresearch/sim/<module>.json` (which persists `scope` for future exact-module or scope-overlap `--carry-sim auto`):
        `node <skill_dir>/scripts/rsi-gate.mjs sim publish --manifest <run_dir>/rsi-manifest.json`
-4. Run end-of-run knowledge distillation (`references/knowledge-loop.md` + `references/evolution-archive-protocol.md` Harness² Level-1 Playbook): persist up to 3 high-level `[VALIDATED]` / `[DEAD_END]` / `[DECISION]` entries to `autoresearch/LEARNINGS.md`, update project-local `autoresearch/playbook.md` with effective probes/baselines/search terms (with user confirmation unless `--persist-memory`), and write `<run_dir>/handoff.json`.
+4. **Human-Gated Knowledge Distillation (`LEARNINGS.md` + `playbook.md`)** (`references/knowledge-loop.md` + `references/evolution-archive-protocol.md` Harness² Level-1 Playbook): propose at most `<= 2` concise `autoresearch/LEARNINGS.md` entries (including `[DEAD_END]`s) and at most `<= 2` `autoresearch/playbook.md` entries (`PROBE` / `BASELINE` / `SEARCH` / `TRAP`), confirm via `AskUserQuestion` unless `--persist-memory` was passed, write approved entries via `node <skill_dir>/scripts/learnings.mjs append autoresearch/LEARNINGS.md --type <VALIDATED|DEAD_END|DECISION|CORRECTION> --source <run_dir> --summary "<text>" [--scope "<glob>"] --resolve-origin` and `node <skill_dir>/scripts/learnings.mjs playbook autoresearch/playbook.md --category <PROBE|BASELINE|SEARCH|TRAP> --source <run_dir> --summary "<text>" [--scope "<glob>"] [--pin] [--prune] --resolve-origin`, and write `<run_dir>/handoff.json`.

@@ -432,7 +432,10 @@ function checkRsiManifestGuard(activeDir, cwd, mode, targetPath) {
   }
   if (
     relTarget === 'autoresearch/LEARNINGS.md' ||
-    (originRepoRoot && absTarget === path.join(originRepoRoot, 'autoresearch', 'LEARNINGS.md'))
+    relTarget === 'autoresearch/playbook.md' ||
+    (originRepoRoot &&
+      (absTarget === path.join(originRepoRoot, 'autoresearch', 'LEARNINGS.md') ||
+        absTarget === path.join(originRepoRoot, 'autoresearch', 'playbook.md')))
   ) {
     return { decision: 'allow' };
   }

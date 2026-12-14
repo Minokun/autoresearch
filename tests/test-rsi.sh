@@ -1728,5 +1728,321 @@ if (!Array.isArray(hr.holdout_guard_rules) || hr.holdout_guard_rules.length !== 
   && assert_contains '"2024":0.11' "$BRIEF15" "brief formats nested guard_metrics without [object Object] and finalize enforces unprefixed holdout guard rules" \
   || fail "r15 finalize/brief checks failed"
 
+printf '\n=== 17. Confirm crash/timeout/unparseable, --confirm-timeout, stage ledger & playbook.md ===\n'
+
+# 17a. Confirm non-zero exit, --confirm-timeout, unparseable output, and retry without poisoning seen-hashes
+R16="$TMP_ROOT/repo_r16"
+init_test_repo "$R16"
+cat > "$R16/eval/verify16.mjs" <<'EOF'
+import fs from "node:fs";
+const cfg = JSON.parse(fs.readFileSync("src/mod.json", "utf8"));
+console.log(JSON.stringify({ metric: cfg.score, guard_passed: true }));
+EOF
+cat > "$R16/eval/confirm16.mjs" <<'EOF'
+import fs from "node:fs";
+const mode = fs.existsSync("autoresearch/rsi-r16/confirm_mode.txt") ? fs.readFileSync("autoresearch/rsi-r16/confirm_mode.txt", "utf8").trim() : "ok";
+if (mode === "nonzero") {
+  console.error("infra connection reset");
+  process.exit(2);
+}
+if (mode === "timeout") {
+  await new Promise((r) => setTimeout(r, 2500));
+  console.log(JSON.stringify({ metric: 0.90 }));
+  process.exit(0);
+}
+if (mode === "garbage") {
+  console.log("NOT_JSON_AND_NO_NUMBERS");
+  process.exit(0);
+}
+if (mode === "noise") {
+  console.log(JSON.stringify({ verdict: "DISCARD_NOISE", metric: 0.61 }));
+  process.exit(0);
+}
+const cfg = JSON.parse(fs.readFileSync("src/mod.json", "utf8"));
+console.log(JSON.stringify({ metric: cfg.score + 0.05 }));
+EOF
+git -C "$R16" add -A && git -C "$R16" commit -q -m "add eval16"
+
+BAD_CT_CODE=0
+(cd "$R16" && node "$RSI_GATE" init \
+  --run-dir autoresearch/rsi-r16-bad --goal "bad ct" --scope "src/**" \
+  --metric score --verify "node eval/verify16.mjs" --confirm-timeout 0 >/dev/null 2>&1) || BAD_CT_CODE=$?
+[[ "$BAD_CT_CODE" -ne 0 ]] && pass "init rejects non-positive --confirm-timeout" || fail "init accepted --confirm-timeout 0"
+
+(cd "$R16" && node "$RSI_GATE" init \
+  --run-dir autoresearch/rsi-r16 --goal "confirm crash checks" --module r16 --tier L2_GATED \
+  --scope "src/**" --metric score --direction higher_is_better \
+  --verify "node eval/verify16.mjs" --confirm "node eval/confirm16.mjs" \
+  --timeout 10 --confirm-timeout 1 >/dev/null)
+node -e '
+const fs = require("fs");
+const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+if (m.timeout_sec !== 10 || m.confirm_timeout_sec !== 1) process.exit(1);
+' "$R16/autoresearch/rsi-r16/rsi-manifest.json" \
+  && pass "--confirm-timeout persisted in rsi-manifest.json independently of --timeout" \
+  || fail "--confirm-timeout persistence check failed"
+
+(cd "$R16" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r16/rsi-manifest.json --baseline >/dev/null)
+
+# Check autoresearch/playbook.md is ignored by check-scope and preserved across rollback
+mkdir -p "$R16/autoresearch"
+printf '# Autoresearch Playbook\n\n- [2026-12-14] [PROBE] (autoresearch/rsi-r16) check confirm first\n' > "$R16/autoresearch/playbook.md"
+CS16=$(cd "$R16" && node "$RSI_GATE" check-scope --manifest autoresearch/rsi-r16/rsi-manifest.json)
+assert_contains '"ok":true' "$CS16" "check-scope ignores autoresearch/playbook.md"
+
+# Candidate edit that will be reused across Confirm crash -> retry keep
+write_cand16() {
+  cat > "$R16/src/mod.json" <<'EOF'
+{
+  "score": 0.78,
+  "guard_ok": true,
+  "mode": "cand"
+}
+EOF
+}
+
+# Non-zero exit in Confirm -> crash, rollback, consecutive_non_keep=0, playbook.md preserved
+write_cand16
+printf 'nonzero\n' > "$R16/autoresearch/rsi-r16/confirm_mode.txt"
+C16_NZ=$(cd "$R16" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r16/rsi-manifest.json --iteration 1 --no-sim --description "confirm nonzero")
+node -e '
+const fs = require("fs");
+const d = JSON.parse(process.argv[1]);
+const m = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const mod = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
+if (d.status !== "crash" || d.stage !== "confirm" || d.exit_code !== 2) process.exit(1);
+if (m.loop_control.consecutive_non_keep !== 0) process.exit(2);
+if (mod.score !== 0.60) process.exit(3);
+if (!fs.existsSync(process.argv[4])) process.exit(4);
+' "$C16_NZ" "$R16/autoresearch/rsi-r16/rsi-manifest.json" "$R16/src/mod.json" "$R16/autoresearch/playbook.md" \
+  && pass "Confirm non-zero exit returns crash, rolls back, preserves playbook.md, and keeps consecutive_non_keep=0" \
+  || fail "Confirm non-zero crash handling failed"
+
+# Confirm timeout (1s < 2.5s) -> crash with timed_out=true, consecutive_non_keep=0
+write_cand16
+printf 'timeout\n' > "$R16/autoresearch/rsi-r16/confirm_mode.txt"
+C16_TO=$(cd "$R16" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r16/rsi-manifest.json --iteration 2 --no-sim --description "confirm timeout")
+node -e '
+const fs = require("fs");
+const d = JSON.parse(process.argv[1]);
+const m = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+if (d.status !== "crash" || d.stage !== "confirm" || d.timed_out !== true) process.exit(1);
+if (m.loop_control.consecutive_non_keep !== 0) process.exit(2);
+' "$C16_TO" "$R16/autoresearch/rsi-r16/rsi-manifest.json" \
+  && pass "Confirm timeout enforces --confirm-timeout and returns crash with timed_out=true" \
+  || fail "Confirm timeout check failed"
+
+# Unparseable Confirm exit-0 output -> crash, not discard-noise, consecutive_non_keep=0
+write_cand16
+printf 'garbage\n' > "$R16/autoresearch/rsi-r16/confirm_mode.txt"
+C16_GB=$(cd "$R16" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r16/rsi-manifest.json --iteration 3 --no-sim --description "confirm garbage")
+node -e '
+const fs = require("fs");
+const d = JSON.parse(process.argv[1]);
+const m = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+if (d.status !== "crash" || d.stage !== "confirm") process.exit(1);
+if (m.loop_control.consecutive_non_keep !== 0) process.exit(2);
+' "$C16_GB" "$R16/autoresearch/rsi-r16/rsi-manifest.json" \
+  && pass "Confirm unparseable exit-0 output classifies as crash without incrementing consecutive_non_keep" \
+  || fail "Confirm unparseable output check failed"
+
+# Retry exact same candidate hash after fixing Confirm infra -> NOT blocked by seen-hashes.json, becomes keep!
+write_cand16
+printf 'ok\n' > "$R16/autoresearch/rsi-r16/confirm_mode.txt"
+C16_RETRY=$(cd "$R16" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r16/rsi-manifest.json --iteration 4 --no-sim --description "retry same candidate")
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.status !== "keep" || d.duplicate_of_iteration) process.exit(1);
+' "$C16_RETRY" \
+  && pass "Same candidate hash can be retried and kept after Confirm crash (seen-hashes not poisoned)" \
+  || fail "Confirm crash retry failed"
+
+# Valid DISCARD_NOISE still classifies as discard-noise and increments consecutive_non_keep
+cat > "$R16/src/mod.json" <<'EOF'
+{
+  "score": 0.82,
+  "guard_ok": true,
+  "mode": "cand2"
+}
+EOF
+printf 'noise\n' > "$R16/autoresearch/rsi-r16/confirm_mode.txt"
+C16_NOISE=$(cd "$R16" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r16/rsi-manifest.json --iteration 5 --no-sim --description "valid noise")
+node -e '
+const fs = require("fs");
+const d = JSON.parse(process.argv[1]);
+const m = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+if (d.status !== "discard-noise" || m.loop_control.consecutive_non_keep !== 1) process.exit(1);
+' "$C16_NOISE" "$R16/autoresearch/rsi-r16/rsi-manifest.json" \
+  && pass "Valid Confirm DISCARD_NOISE classifies as discard-noise and increments consecutive_non_keep" \
+  || fail "Confirm DISCARD_NOISE check failed"
+
+# Multi-seed Confirm crash + unparseable check
+R16M="$TMP_ROOT/repo_r16m"
+init_test_repo "$R16M"
+cat > "$R16M/eval/verify16m.mjs" <<'EOF'
+import fs from "node:fs";
+const cfg = JSON.parse(fs.readFileSync("src/mod.json", "utf8"));
+console.log(JSON.stringify({ metric: cfg.score, guard_passed: true }));
+EOF
+cat > "$R16M/eval/confirm16m.mjs" <<'EOF'
+import fs from "node:fs";
+const mode = fs.existsSync("autoresearch/rsi-r16m/mode.txt") ? fs.readFileSync("autoresearch/rsi-r16m/mode.txt", "utf8").trim() : "ok";
+const seed = process.argv[2];
+if (mode === "crash_s2" && seed === "2") { process.exit(1); }
+if (mode === "unparse_s2" && seed === "2") { console.log("unparseable"); process.exit(0); }
+const cfg = JSON.parse(fs.readFileSync("src/mod.json", "utf8"));
+console.log(JSON.stringify({ metric: cfg.score }));
+EOF
+git -C "$R16M" add -A && git -C "$R16M" commit -q -m "add multiseed"
+(cd "$R16M" && node "$RSI_GATE" init \
+  --run-dir autoresearch/rsi-r16m --goal "ms crash" --scope "src/**" \
+  --metric score --verify "node eval/verify16m.mjs" \
+  --confirm "node eval/confirm16m.mjs {seed}" --confirm-seeds "1,2" --confirm-timeout 2 >/dev/null)
+(cd "$R16M" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r16m/rsi-manifest.json --baseline >/dev/null)
+cat > "$R16M/src/mod.json" <<'EOF'
+{"score":0.75,"guard_ok":true,"mode":"c1"}
+EOF
+printf 'crash_s2\n' > "$R16M/autoresearch/rsi-r16m/mode.txt"
+MS_CR=$(cd "$R16M" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r16m/rsi-manifest.json --iteration 1 --no-sim)
+cat > "$R16M/src/mod.json" <<'EOF'
+{"score":0.75,"guard_ok":true,"mode":"c1"}
+EOF
+printf 'unparse_s2\n' > "$R16M/autoresearch/rsi-r16m/mode.txt"
+MS_UP=$(cd "$R16M" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r16m/rsi-manifest.json --iteration 2 --no-sim)
+cat > "$R16M/src/mod.json" <<'EOF'
+{"score":0.75,"guard_ok":true,"mode":"c1"}
+EOF
+printf 'ok\n' > "$R16M/autoresearch/rsi-r16m/mode.txt"
+MS_OK=$(cd "$R16M" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r16m/rsi-manifest.json --iteration 3 --no-sim)
+node -e '
+const fs = require("fs");
+const a = JSON.parse(process.argv[1]);
+const b = JSON.parse(process.argv[2]);
+const c = JSON.parse(process.argv[3]);
+const m = JSON.parse(fs.readFileSync(process.argv[4], "utf8"));
+if (a.status !== "crash" || a.stage !== "confirm-multi-seed") process.exit(1);
+if (b.status !== "crash" || b.stage !== "confirm-multi-seed") process.exit(2);
+if (c.status !== "keep" || m.loop_control.consecutive_non_keep !== 0) process.exit(3);
+' "$MS_CR" "$MS_UP" "$MS_OK" "$R16M/autoresearch/rsi-r16m/rsi-manifest.json" \
+  && pass "Multi-seed Confirm non-zero and unparseable output classify as crash and allow clean retry" \
+  || fail "Multi-seed Confirm crash check failed"
+
+# 17b. finalize emits read-only distillation_hint (never auto-writing LEARNINGS.md or playbook.md)
+FIN16=$(cd "$R16" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-r16/rsi-manifest.json --skip-holdout)
+node -e '
+const fs = require("fs");
+const f = JSON.parse(process.argv[1]);
+const txt = JSON.stringify(f.distillation_hint || {});
+if (!f.distillation_hint || !txt.includes("learnings.mjs append") || !txt.includes("--type <VALIDATED|DEAD_END|DECISION|CORRECTION>") || !txt.includes("learnings.mjs playbook")) process.exit(1);
+if (fs.existsSync(process.argv[2])) process.exit(2);
+' "$FIN16" "$R16/autoresearch/LEARNINGS.md" \
+  && pass "finalize emits read-only distillation_hint without auto-writing LEARNINGS.md" \
+  || fail "finalize distillation_hint check failed"
+
+# 17c. stage <register|complete|status> (works with --run-dir before rsi-manifest.json exists)
+STAGE_RUN="$R16/autoresearch/discover-261214"
+ST_EMPTY=$(cd "$R16" && node "$RSI_GATE" stage status --run-dir "$STAGE_RUN")
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (!d.ok || d.exists !== false || !Array.isArray(d.stages) || d.stages.length !== 0) process.exit(1);
+' "$ST_EMPTY" \
+  && pass "stage status on missing ledger returns empty stages cleanly" \
+  || fail "stage status missing ledger failed"
+
+ST_REG0=$(cd "$R16" && node "$RSI_GATE" stage register \
+  --run-dir "$STAGE_RUN" \
+  --stage-id G0_data_probe \
+  --hypothesis "Clean split raises oracle_r75 >= 0.45" \
+  --axis representation_model \
+  --pass-criteria "oracle_r75 >= 0.45" \
+  --kill-criteria "oracle_r75 < 0.35" \
+  --dumb-baseline '{"name":"frozen_sam","metric":0.28}' \
+  --dataset-hashes '{"train":"abc123","dev":"def456"}' \
+  --budget "1x4090 30m")
+node -e '
+const fs = require("fs");
+const d = JSON.parse(process.argv[1]);
+if (!d.ok || d.stage.status !== "PRE_REGISTERED" || !d.stage.registered_at) process.exit(1);
+const ledger = JSON.parse(fs.readFileSync(d.ledger_path, "utf8"));
+if (ledger.schema_version !== 1 || ledger.stages.length !== 1) process.exit(2);
+if (fs.existsSync(process.argv[2])) process.exit(3);
+' "$ST_REG0" "$STAGE_RUN/rsi-manifest.json" \
+  && pass "stage register creates stage-ledger.json with --run-dir without rsi-manifest.json" \
+  || fail "stage register failed"
+
+# Duplicate stage_id refused
+DUP_ST_CODE=0
+(cd "$R16" && node "$RSI_GATE" stage register \
+  --run-dir "$STAGE_RUN" \
+  --stage-id G0_data_probe \
+  --hypothesis "mutated" --axis other --pass-criteria "x" --kill-criteria "y" >/dev/null 2>&1) || DUP_ST_CODE=$?
+[[ "$DUP_ST_CODE" -ne 0 ]] && pass "stage register refuses duplicate stage_id overwrite" || fail "duplicate stage_id allowed"
+
+# Register G1 and G2
+(cd "$R16" && node "$RSI_GATE" stage register \
+  --run-dir "$STAGE_RUN" --stage-id G1_fast_subset \
+  --hypothesis "Subset ablation beats dumb baseline" --axis training \
+  --pass-criteria "dev_ap >= 0.60" --kill-criteria "dev_ap < 0.45" >/dev/null)
+(cd "$R16" && node "$RSI_GATE" stage register \
+  --run-dir "$STAGE_RUN" --stage-id G2_full_train \
+  --hypothesis "Full train generalizes" --axis scaling \
+  --pass-criteria "dev_ap >= 0.70" --kill-criteria "dev_ap < 0.60" >/dev/null)
+
+# Completing G1 before G0 passes fails without --force-order
+G1_EARLY_CODE=0
+(cd "$R16" && node "$RSI_GATE" stage complete \
+  --run-dir "$STAGE_RUN" --stage-id G1_fast_subset \
+  --outcome PASS --evidence "early run" >/dev/null 2>&1) || G1_EARLY_CODE=$?
+[[ "$G1_EARLY_CODE" -ne 0 ]] && pass "stage complete enforces G0 -> G1 ordering without --force-order" || fail "G1 completed out of order without --force-order"
+
+# Complete G0 -> PASS (does not mutate criteria), then G1 -> PASS
+(cd "$R16" && node "$RSI_GATE" stage complete \
+  --run-dir "$STAGE_RUN" --stage-id G0_data_probe \
+  --outcome PASS --evidence "oracle_r75=0.52, zero overlap" --metrics-json '{"oracle_r75":0.52}' >/dev/null)
+
+# Re-completing G0 refused
+RECOMP_CODE=0
+(cd "$R16" && node "$RSI_GATE" stage complete \
+  --run-dir "$STAGE_RUN" --stage-id G0_data_probe \
+  --outcome KILL_STAGE --evidence "oops" >/dev/null 2>&1) || RECOMP_CODE=$?
+[[ "$RECOMP_CODE" -ne 0 ]] && pass "stage complete refuses re-completing already completed stage" || fail "re-completing stage allowed"
+
+ST_G1_OK=$(cd "$R16" && node "$RSI_GATE" stage complete \
+  --run-dir "$STAGE_RUN" --stage-id G1_fast_subset \
+  --outcome KILL_STAGE --evidence "dev_ap=0.41 < 0.45" --metrics-json '{"dev_ap":0.41}')
+node -e '
+const fs = require("fs");
+const d = JSON.parse(process.argv[1]);
+if (!d.ok || d.stage.status !== "KILLED" || d.stage.metrics.dev_ap !== 0.41) process.exit(1);
+const ledger = JSON.parse(fs.readFileSync(d.ledger_path, "utf8"));
+const g0 = ledger.stages.find(s => s.stage_id === "G0_data_probe");
+const g1 = ledger.stages.find(s => s.stage_id === "G1_fast_subset");
+if (g0.hypothesis !== "Clean split raises oracle_r75 >= 0.45" || g0.pass_criteria !== "oracle_r75 >= 0.45" || g0.kill_criteria !== "oracle_r75 < 0.35") process.exit(2);
+if (g1.pass_criteria !== "dev_ap >= 0.60" || g1.kill_criteria !== "dev_ap < 0.45") process.exit(3);
+' "$ST_G1_OK" \
+  && pass "stage complete succeeds after G0 passes without mutating pre-registered criteria" \
+  || fail "stage complete criteria immutability check failed"
+
+# G2 fails because G1 is KILLED (not PASSED), then succeeds with --force-order
+G2_BLOCK_CODE=0
+(cd "$R16" && node "$RSI_GATE" stage complete \
+  --run-dir "$STAGE_RUN" --stage-id G2_full_train \
+  --outcome PASS --evidence "override test" >/dev/null 2>&1) || G2_BLOCK_CODE=$?
+[[ "$G2_BLOCK_CODE" -ne 0 ]] && pass "stage complete blocks G2 when G1 status is KILLED" || fail "G2 allowed despite G1 KILLED"
+
+ST_G2_FORCE=$(cd "$R16" && node "$RSI_GATE" stage complete \
+  --run-dir "$STAGE_RUN" --stage-id G2_full_train \
+  --outcome PASS --evidence "forced pass" --force-order)
+assert_contains '"status":"PASSED"' "$ST_G2_FORCE" "stage complete --force-order overrides sequential gate order"
+
+ST_JSON=$(cd "$R16" && node "$RSI_GATE" stage status --run-dir "$STAGE_RUN" --format json)
+ST_MD=$(cd "$R16" && node "$RSI_GATE" stage status --run-dir "$STAGE_RUN" --format md)
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (!d.ok || d.summary.total !== 3 || d.summary.passed !== 2 || d.summary.killed !== 1) process.exit(1);
+' "$ST_JSON" \
+  && assert_contains 'G0_data_probe.*PASSED' "$ST_MD" "stage status outputs accurate JSON summary and Markdown table" \
+  || fail "stage status output check failed"
+
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

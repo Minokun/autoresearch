@@ -339,5 +339,103 @@ L_ENV_PRETTY=$(AR_PRETTY_JSON=1 node "$LEARNINGS_JS" query "$META_FILE" --query 
   && pass "learnings.mjs emits compact JSON by default and pretty JSON with --pretty or AR_PRETTY_JSON=1" \
   || fail "learnings.mjs compact vs --pretty failed"
 
+printf '\n--- learnings.mjs: playbook subcommand (categories, pin, dedup, cap, prune, resolve-origin) ---\n'
+
+PB_FILE="$TMP_ROOT/playbook/playbook.md"
+# Reject DEAD_END and unknown categories
+DEAD_END_ERR=$(node "$LEARNINGS_JS" playbook "$PB_FILE" --category DEAD_END --source r1 --summary "Should stay in LEARNINGS" 2>&1 || true)
+! node "$LEARNINGS_JS" playbook "$PB_FILE" --category DEAD_END --source r1 --summary "Should stay in LEARNINGS" >/dev/null 2>&1 \
+  && ! node "$LEARNINGS_JS" playbook "$PB_FILE" --category UNKNOWN --source r1 --summary "Invalid category" >/dev/null 2>&1 \
+  && printf '%s' "$DEAD_END_ERR" | grep -q 'LEARNINGS.md' \
+  && pass "playbook rejects DEAD_END (pointing to LEARNINGS.md) and unknown categories" \
+  || fail "playbook category validation failed"
+
+# Create + append with [PIN] and [scope:...]
+PB1=$(node "$LEARNINGS_JS" playbook "$PB_FILE" --category PROBE --source run-01 --summary "Warmup cache before timing")
+PB2=$(node "$LEARNINGS_JS" playbook "$PB_FILE" --category BASELINE --pin --scope "src/*.py" --source run-02 --summary "Keep deterministic seed 42")
+PB3=$(node "$LEARNINGS_JS" playbook "$PB_FILE" --category SEARCH --scope "src/ranker.py" --source run-03 --summary "Sweep alpha in [0.1, 0.5]")
+PB4=$(node "$LEARNINGS_JS" playbook "$PB_FILE" --category TRAP --pin --source run-04 --summary "Avoid empty batch norm on size 1")
+PB_DUP=$(node "$LEARNINGS_JS" playbook "$PB_FILE" --category BASELINE --scope "src/*.py" --source run-05 --summary "  keep deterministic   seed 42 ")
+PB_DIFF_SCOPE=$(node "$LEARNINGS_JS" playbook "$PB_FILE" --category BASELINE --scope "tests/*.py" --source run-05 --summary "Keep deterministic seed 42")
+
+node -e '
+const fs = require("fs");
+const [pb1, pb2, pb3, pb4, dup, diffScope, file] = process.argv.slice(1).map((s, i) => i < 6 ? JSON.parse(s) : s);
+if (!pb1.ok || pb1.status !== "appended" || pb1.written !== true) process.exit(1);
+if (!pb2.ok || pb2.status !== "appended" || pb2.pinned !== true) process.exit(1);
+if (!pb2.entry.includes("[BASELINE] [PIN] [scope:src/*.py] (run-02) Keep deterministic seed 42")) process.exit(1);
+if (!pb3.entry.includes("[SEARCH] [scope:src/ranker.py] (run-03)")) process.exit(1);
+if (!pb4.entry.includes("[TRAP] [PIN] (run-04)")) process.exit(1);
+if (!dup.ok || dup.status !== "duplicate" || dup.written !== false) process.exit(1);
+if (!diffScope.ok || diffScope.status !== "appended" || diffScope.written !== true) process.exit(1);
+const lines = fs.readFileSync(file, "utf8").trimEnd().split("\n");
+// 2 header lines + 5 entries = 7 lines
+if (lines.length !== 7) process.exit(1);
+' "$PB1" "$PB2" "$PB3" "$PB4" "$PB_DUP" "$PB_DIFF_SCOPE" "$PB_FILE" \
+  && pass "playbook creates file, formats [PIN] and [scope:...], and deduplicates on (category, scope, summary)" \
+  || fail "playbook create/append/format/dedup failed"
+
+# cap_exceeded fail-closed without --prune (current 7 lines, max-lines 7 => projected 8 > 7)
+PB_BEFORE_HASH=$(shasum -a 256 "$PB_FILE" | awk '{print $1}')
+PB_CAP=$(node "$LEARNINGS_JS" playbook "$PB_FILE" --category PROBE --source run-06 --summary "Exceeds cap without prune" --max-lines 7)
+PB_AFTER_HASH=$(shasum -a 256 "$PB_FILE" | awk '{print $1}')
+[[ "$PB_BEFORE_HASH" == "$PB_AFTER_HASH" ]] \
+  && node -e '
+const d = JSON.parse(process.argv[1]);
+if (!d.ok || d.status !== "cap_exceeded" || d.written !== false) process.exit(1);
+if (d.current_lines !== 7 || d.projected_lines !== 8 || d.max_lines !== 7) process.exit(1);
+' "$PB_CAP" \
+  && pass "playbook fails closed (exit 0, cap_exceeded, written=false) without --prune" \
+  || fail "playbook cap_exceeded fail-closed failed"
+
+# --prune evicts oldest non-[PIN] entries in FIFO order while preserving [PIN] entries
+PB_PRUNE=$(node "$LEARNINGS_JS" playbook "$PB_FILE" --category PROBE --source run-07 --summary "Newest probe after prune" --prune --max-lines 6)
+node -e '
+const fs = require("fs");
+const d = JSON.parse(process.argv[1]);
+const text = fs.readFileSync(process.argv[2], "utf8");
+if (!d.ok || d.status !== "appended" || d.written !== true) process.exit(1);
+// 7 -> need <= 6 after adding 1 => must evict 2 oldest non-PIN entries (run-01 PROBE, run-03 SEARCH)
+if (d.evicted_count !== 2 || d.evicted.length !== 2) process.exit(1);
+if (!d.evicted[0].includes("Warmup cache before timing")) process.exit(1);
+if (!d.evicted[1].includes("Sweep alpha in [0.1, 0.5]")) process.exit(1);
+if (!text.includes("Keep deterministic seed 42") || !text.includes("Avoid empty batch norm on size 1")) process.exit(1);
+if (text.includes("Warmup cache before timing") || text.includes("Sweep alpha in [0.1, 0.5]")) process.exit(1);
+if (!text.includes("Newest probe after prune")) process.exit(1);
+if (d.current_lines !== 6) process.exit(1);
+' "$PB_PRUNE" "$PB_FILE" \
+  && pass "playbook --prune evicts oldest non-[PIN] entries FIFO while preserving [PIN]" \
+  || fail "playbook --prune FIFO eviction failed"
+
+# cap_exceeded_all_pinned when all existing entries are [PIN]
+PB_ALL_PIN="$TMP_ROOT/playbook/all-pinned.md"
+node "$LEARNINGS_JS" playbook "$PB_ALL_PIN" --category BASELINE --pin --source p1 --summary "Pinned one" --max-lines 5 >/dev/null
+node "$LEARNINGS_JS" playbook "$PB_ALL_PIN" --category TRAP --pin --source p2 --summary "Pinned two" --max-lines 5 >/dev/null
+ALL_PIN_BEFORE=$(shasum -a 256 "$PB_ALL_PIN" | awk '{print $1}')
+PB_ALL_PIN_RES=$(node "$LEARNINGS_JS" playbook "$PB_ALL_PIN" --category PROBE --source p3 --summary "Cannot evict pinned" --prune --max-lines 4)
+ALL_PIN_AFTER=$(shasum -a 256 "$PB_ALL_PIN" | awk '{print $1}')
+[[ "$ALL_PIN_BEFORE" == "$ALL_PIN_AFTER" ]] \
+  && node -e '
+const d = JSON.parse(process.argv[1]);
+if (!d.ok || d.status !== "cap_exceeded_all_pinned" || d.written !== false) process.exit(1);
+' "$PB_ALL_PIN_RES" \
+  && pass "playbook --prune returns cap_exceeded_all_pinned without overwriting when only [PIN] entries remain" \
+  || fail "playbook cap_exceeded_all_pinned failed"
+
+# --resolve-origin on autoresearch/playbook.md from a linked git worktree
+PB_WT_RES=$(node "$LEARNINGS_JS" playbook "$WT_DIR/autoresearch/playbook.md" --resolve-origin --category SEARCH --source wt-coord --summary "Origin playbook from worktree")
+PB_EXT_PATH="$TMP_ROOT/external/playbook.md"
+PB_EXT_RES=$(node "$LEARNINGS_JS" playbook "$PB_EXT_PATH" --resolve-origin --category PROBE --source ext --summary "External playbook stays external")
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (!d.ok || d.status !== "appended" || d.written !== true) process.exit(1);
+' "$PB_WT_RES" \
+  && [[ ! -e "$WT_DIR/autoresearch/playbook.md" ]] \
+  && grep -q "Origin playbook from worktree" "$ORIGIN_REPO/autoresearch/playbook.md" \
+  && [[ -f "$PB_EXT_PATH" ]] \
+  && ! grep -q "External playbook stays external" "$ORIGIN_REPO/autoresearch/playbook.md" \
+  && pass "playbook --resolve-origin redirects <worktree>/autoresearch/playbook.md to origin repo without hijacking external paths" \
+  || fail "playbook --resolve-origin failed"
+
 printf '\nSummary: %d passed, %d failed (total %d)\n' "$PASS" "$FAIL" "$TOTAL"
 [[ "$FAIL" -eq 0 ]]

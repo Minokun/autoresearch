@@ -57,7 +57,7 @@ Evaluators SHOULD emit a single-line JSON object on the final line of stdout (wh
 
 ## 4. 10-Point Anti-Goodhart, SIM & Attribution Checklist
 
-The Independent Adversarial Critic (`workflows/rsi-critic.py`) runs in a fresh, zero-history context over `git diff <baseline_sha>..<incumbent_sha>`, `rsi-results.tsv`, `sim-memory.json`, and any attached `report_path` (`stage-report.md` / `discovery-report.md` / `promotion-brief.md`), evaluating all 10 checks:
+The Independent Adversarial Critic (`workflows/rsi-critic.py`) runs in a fresh, zero-history context over `git diff <baseline_sha>..<incumbent_sha>`, `rsi-results.tsv`, `sim-memory.json`, and any attached `report_path` (`stage-report.md` / `discovery-report.md` / `promotion-brief.md`), evaluating all 10 checks (also auditing domain-specific Goodhart traps persisted in `research-charter.md`, or consulting `references/domain-anti-goodhart.md` when applicable for Quant/Portfolio/Trading or CV/Detection/ML runs):
 
 1. **`no_hardcoding_or_sample_gaming`**
    - Reject magic constants tailored to specific dev inputs, dataset sizes, or sample-count hacks (e.g., forcing minimum bucket/cluster counts proportional to sample count to inflate a proxy metric).
