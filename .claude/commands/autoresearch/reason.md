@@ -14,8 +14,9 @@ Extract from $ARGUMENTS:
 - `Domain:` or `--domain` — software, product, business, security, research, content
 - `Mode:` or `--mode` — convergent (default), creative, debate
 - `--judges N` or `Judges:` — blind judge count (3 default, 5 thorough, 7 deep)
-- `--convergence N` or `Convergence:` — stop when incumbent wins N consecutive rounds (default 3)
-- `Iterations:` or `--iterations` — default 8. "unlimited" for unbounded.
+- `--convergence N` or `Convergence:` — stop when incumbent holds `N` consecutive rounds (default `2` for evaluation/research/decision tasks unless overridden; `3` for open-ended design refinement)
+- `Iterations:` or `--iterations` — default `4` for evaluation/research/decision tasks unless overridden; `8` for open-ended design refinement; `"unlimited"` for unbounded.
+- `--min-score-delta N` — minimum 0–100 mean score delta over incumbent required to unseat incumbent (default `3`)
 - `--judge-personas` — custom judge persona overrides
 - `--no-synthesis` — skip synthesis, pure debate only
 - `--temperature` — generation temperature hint
@@ -36,15 +37,16 @@ AskUserQuestion (single batch):
   Q2 (Domain): "What domain?" — software architecture, product strategy, business decision, security, research, content
   Q3 (Mode): "Refinement mode?" — convergent (stop when winner repeats), creative (never auto-stop), debate (no synthesis)
   Q4 (Judges): "How many blind judges?" — 3 (default), 5 (thorough), 7 (deep)
-If all provided → skip.
+If all provided → skip. When calling `AskUserQuestion`, keep 2–4 concise option labels and put longer details in descriptions.
 
 ## Setup Phase
 
 1. Load `references/reason-judge-protocol.md` for judge and convergence specs
-2. Parse domain → select domain-specific judge criteria
+2. Parse domain → select domain-specific judge criteria (`eval` / `research` / `decision` tasks default to `Iterations: 4`, `Convergence: 2` unless explicitly overridden)
 3. Create output directory: `autoresearch/reason-{YYMMDD}-{HHMM}/`
-4. TSV header: `round\ttimestamp\tcandidate_label\tjudge_verdict\tconvergence_count\tdescription`
-5. Initialize: incumbent = null, convergence_count = 0
+4. **Scope Anchor & Side-Findings Isolation (`task-brief.md`)**: Write a 1-sentence `Scope Anchor` and explicit `Out-of-Scope` boundary in `<run_dir>/task-brief.md` before Round 1. Any out-of-scope internal bugs or codebase refactoring ideas discovered while verifying claims MUST be logged to a frozen `Side Findings` appendix in `summary.md` and NEVER promoted into Critic `[BLOCKING]` objections or Author-B/Synthesizer expansion.
+5. TSV header: `round\ttimestamp\tcandidate_label\tjudge_verdict\tconvergence_count\tdescription`
+6. Initialize: incumbent = null, convergence_count = 0, incumbent_changes = 0
 
 ## Round Loop
 
@@ -54,32 +56,36 @@ If all provided → skip.
 - Cold-start: Author-A sees ONLY task description + domain context
 
 ### Phase 2: Critic
-- Critic receives candidate-A (cold-start, no shared session; on platforms supporting subagents such as Antigravity `invoke_subagent` or Claude `Agent`, launch a fresh subagent passing ONLY task + candidate-A)
-- MUST find at least 3 specific weaknesses
-- MUST suggest what a superior candidate would do differently
+- Critic receives ONLY `task-brief.md` (`Scope Anchor` + `Out-of-Scope`) + candidate-A (cold-start, no shared session; on platforms supporting subagents such as Antigravity `invoke_subagent` or Claude `Agent`, launch a fresh subagent passing ONLY task + Scope Anchor + candidate-A)
+- Tag every weakness explicitly as `[BLOCKING]` (architectural flaw, security bypass, false claim, failed test contract within `Scope Anchor`) or `[MINOR]` (editorial polish, line-number nit, formatting, or phrasing)
+- Out-of-scope issues MUST be routed to the frozen `Side Findings` note — never count them as `[BLOCKING]`
+- Round 1 MUST find at least 3 concrete weaknesses; Round ≥2 MUST report `0 [BLOCKING]` honestly if only `[MINOR]` polish nits remain (and suggest what a superior candidate would do differently when `[BLOCKING]` items exist)
+- **Pre-Judge Short-Circuit (Round ≥2)**: if Critic finds `0 [BLOCKING]` weaknesses, skip Phases 3–5 (do not run Author-B, Synthesizer, or Blind Judges), keep the current incumbent (`Candidate-A`), increment `convergence_count++`, log `winner (no-blocking)`, and if `convergence_count >= target`, stop with `CONVERGED_NO_BLOCKING`
 - Role is purely adversarial — never compliment
 
 ### Phase 3: Generate-B
-- Author-B receives: task + candidate-A + critique (cold-start)
-- Produces candidate-B addressing critique while preserving A's strengths
+- Author-B receives: task + `Scope Anchor` + candidate-A + critique (cold-start)
+- Produces candidate-B addressing `[BLOCKING]` critique within scope while preserving A's strengths
 
 ### Phase 4: Synthesize (unless --no-synthesis or debate mode)
-- Synthesizer receives: task + A + B (cold-start)
-- Produces hybrid candidate-AB merging best of both
+- Synthesizer receives: task + `Scope Anchor` + A + B (cold-start)
+- Produces hybrid candidate-AB merging best of both within `Scope Anchor`
 
 ### Phase 5: Blind Judge Panel
 - Run `node scripts/blind-judge.mjs prepare <candidates.json>` (relative to the installed autoresearch skill directory) to randomize labels (`Label-X`, `Label-Y`, `Label-Z`) and persist `mapping.json`
-- Dispatch each judge in an isolated cold-start context (e.g., parallel `invoke_subagent` calls in Antigravity, passing ONLY task + domain criteria + anonymized `Label-X/Y/Z` texts — never share prior rounds or candidate origins)
-- Each judge evaluates independently and produces `{"judge": N, "winner": "Label-?", "ranking": [...]}` + one-paragraph justification
-- Run `node scripts/blind-judge.mjs tally <mapping.json> <votes.json>` to de-anonymize votes, compute majority vote + `agreement_rate`, and apply tie-break (`Candidate-AB` wins ties cleanly regardless of which randomized label it received)
+- Dispatch each judge in an isolated cold-start context (e.g., parallel subagent calls passing ONLY task + `Scope Anchor` + domain criteria + anonymized `Label-X/Y/Z` texts — never share prior rounds, candidate origins, or which label is incumbent)
+- Each judge evaluates independently and produces `{"judge": N, "winner": "Label-?", "ranking": [...], "scores": {"Label-?": <0-100>, ...}, "margin_class": "decisive" | "marginal"}` + one-paragraph justification
+- Run `node scripts/blind-judge.mjs tally <mapping.json> <votes.json>` (and in Round ≥2 MUST pass `--incumbent Candidate-A --min-score-delta 3`) to de-anonymize votes, enforce tie-breaking / materiality gating, and emit `winner`, `material_upgrade`, `effective_incumbent`, and `agreement_rate`
 
 > **Swarm Mode (Mode B Default-ON; `references/swarm-protocol.md`):** Unless `--no-swarm`/`--serial`/`--dry-run` or unavailable, initialize `swarm-ctl.mjs init --mode debate` (read-only `workspace:"inherit"`): run Author-A/Critic/Author-B/Synthesizer across `#control`/`#debate` (max 2 rounds).
 > **Hard Non-Swarm `#blind` Rule:** Blind Judges (`scripts/blind-judge.mjs`) MUST NEVER be spawned as Swarm or Team members (`swarm.add` / `Agent(team_name=...)` / team `subagent` FORBIDDEN) — dispatch judges strictly in isolated zero-history `#blind` (`run_workflow` / standalone non-team `Agent` / `workflow`).
 
 ### Phase 6: Convergence Check
-- If winner == incumbent → convergence_count++
-- If winner != incumbent → convergence_count = 1, winner becomes incumbent
-- **Convergent mode**: convergence_count >= N → CONVERGED, stop
+- In Round 1: `winner` becomes `incumbent`, `convergence_count = 1`.
+- In Round ≥2 (using `--incumbent Candidate-A` output from `tally`):
+  - If `winner == "Candidate-A"` OR `material_upgrade == false` (tie with incumbent, score delta `< min_score_delta`, or majority `marginal` polish) → hold `incumbent` (`effective_incumbent == "Candidate-A"`), increment `convergence_count++` (annotate verdict `winner (marginal)` when unseating was blocked by the materiality gate)
+  - Else (`material_upgrade == true` and `winner != "Candidate-A"`) → `winner` becomes new `incumbent`, `convergence_count = 1`, `incumbent_changes++`
+- **Convergent mode**: `convergence_count >= N` → stop (`CONVERGED_MARGINAL` if last hold was marginal polish, `CONVERGED_NO_BLOCKING` if skipped via Critic short-circuit, otherwise `CONVERGED`)
 - **Creative mode**: never auto-stop
 - **Debate mode**: same as convergent, no synthesis
 

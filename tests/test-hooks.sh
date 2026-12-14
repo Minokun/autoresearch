@@ -1259,6 +1259,65 @@ else
 fi
 
 # ============================================================================
+# v3 Hook Extensions: eval-guard playbook/stones & iteration-context pivot
+# ============================================================================
+
+V3_WS=$(mktemp -d)
+mkdir -p "$V3_WS/src" "$V3_WS/autoresearch/rsi-v3"
+printf '{"score":0.5}\n' > "$V3_WS/src/mod.json"
+printf '{"run_dir":"autoresearch/rsi-v3","repo_root":"%s","status":"active","scope":["src/**"],"protected_hashes":{},"holdout_patterns":[]}\n' "$V3_WS" \
+  > "$V3_WS/autoresearch/rsi-v3/rsi-manifest.json"
+touch "$V3_WS/autoresearch/rsi-v3/.ar-active"
+printf 'iteration\tstatus\tmetric\n0\tbaseline\t0.5\n' > "$V3_WS/autoresearch/rsi-v3/rsi-results.tsv"
+printf '{"status":"active","probes_used":3,"probe_budget":10,"local_discard_streak":5,"pivot_after":5}\n' \
+  > "$V3_WS/autoresearch/rsi-v3/swarm-state.json"
+printf '{"stones":[{"sha":"abc"}]}\n' > "$V3_WS/autoresearch/rsi-v3/stepping-stones.json"
+
+EG_STONE_OUT=$(cd "$V3_WS" && printf '{"tool_name":"Write","tool_input":{"file_path":"%s/autoresearch/rsi-v3/stepping-stones.json"}}' "$V3_WS" | node "$HOOKS_DIR/eval-guard.cjs")
+if printf '%s' "$EG_STONE_OUT" | grep -q '"permissionDecision":"deny"'; then
+  printf '  PASS: %s\n' "eval-guard: denies Write to stepping-stones.json in active RSI run"
+  PASS=$((PASS + 1))
+else
+  printf '  FAIL: %s (got: %s)\n' "eval-guard: denies Write to stepping-stones.json in active RSI run" "$EG_STONE_OUT"
+  FAIL=$((FAIL + 1))
+fi
+TOTAL=$((TOTAL + 1))
+
+EG_PB_OUT=$(cd "$V3_WS" && printf '{"tool_name":"Write","tool_input":{"file_path":"%s/autoresearch/playbook.md"}}' "$V3_WS" | node "$HOOKS_DIR/eval-guard.cjs")
+if [[ -z "$EG_PB_OUT" || "$EG_PB_OUT" == *'"allow"'* ]]; then
+  printf '  PASS: %s\n' "eval-guard: allows Write to autoresearch/playbook.md in active RSI run"
+  PASS=$((PASS + 1))
+else
+  printf '  FAIL: %s (got: %s)\n' "eval-guard: allows Write to autoresearch/playbook.md in active RSI run" "$EG_PB_OUT"
+  FAIL=$((FAIL + 1))
+fi
+TOTAL=$((TOTAL + 1))
+
+EG_CHARTER_OUT=$(cd "$V3_WS" && printf '{"tool_name":"Write","tool_input":{"file_path":"%s/autoresearch/rsi-v3/research-charter.md"}}' "$V3_WS" | node "$HOOKS_DIR/eval-guard.cjs")
+if printf '%s' "$EG_CHARTER_OUT" | grep -q '"permissionDecision":"deny"'; then
+  printf '  PASS: %s\n' "eval-guard: denies Write to research-charter.md in active RSI run"
+  PASS=$((PASS + 1))
+else
+  printf '  FAIL: %s (got: %s)\n' "eval-guard: denies Write to research-charter.md in active RSI run" "$EG_CHARTER_OUT"
+  FAIL=$((FAIL + 1))
+fi
+TOTAL=$((TOTAL + 1))
+
+IC_V3_OUT=""
+for _ in 1 2 3 4 5; do
+  IC_V3_OUT=$(cd "$V3_WS" && printf '{"session_id":"v3-hook-test","prompt":"/autoresearch rsi"}' | node "$HOOKS_DIR/iteration-context.cjs")
+done
+if printf '%s' "$IC_V3_OUT" | grep -q 'probes=3/10' && printf '%s' "$IC_V3_OUT" | grep -q 'ACTION=PIVOT_RECOMMENDED' && printf '%s' "$IC_V3_OUT" | grep -q 'stepping_stones=1'; then
+  printf '  PASS: %s\n' "iteration-context: injects probes, ACTION=PIVOT_RECOMMENDED, and stepping_stones"
+  PASS=$((PASS + 1))
+else
+  printf '  FAIL: %s (got: %s)\n' "iteration-context: injects v3 probe/pivot/stepping_stone telemetry" "$IC_V3_OUT"
+  FAIL=$((FAIL + 1))
+fi
+TOTAL=$((TOTAL + 1))
+rm -rf "$V3_WS"
+
+# ============================================================================
 # Summary
 # ============================================================================
 

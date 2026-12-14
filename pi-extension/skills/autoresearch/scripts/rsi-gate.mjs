@@ -775,6 +775,7 @@ const DEFAULT_BOOLEAN_FLAGS = new Set([
   'record-round',
   'shared-resource',
   'all',
+  'all-superseded',
   'summary',
   'pretty',
   'help',
@@ -895,13 +896,22 @@ const SUBCOMMAND_HELP = {
     '  --base-sha <sha>             Target commit SHA (default: incumbent.sha or baseline_sha)',
   ],
   sim: [
-    'Usage: rsi-gate.mjs sim <show|merge|consolidate|publish> --manifest <path> [options]',
+    'Usage: rsi-gate.mjs sim <show|merge|consolidate|publish|record-probe> --manifest <path> [options]',
     '',
     'Subcommands:',
     '  show         --manifest <path> [--format md|json] [--max-attempts 6] [--since-round <N>] [--summary] [--problem-id <P_k>]',
     '  merge        --manifest <path> --from <P_a> --into <P_b>',
     '  consolidate  --manifest <path> [--max-attempts-per-problem 6]',
     '  publish      --manifest <path> [--out <path>] [--force]',
+    '  record-probe --manifest <path> --what <text> --reason <text> [--problem-id <P_k|new>] [--problem-name <text>] [--metric <num>] [--axis <name>] [--change-kind <kind>] [--worker <name>] [--files <list>] [--predict-buckets <list>] [--evidence <text>]',
+  ],
+  'stepping-stone': [
+    'Usage: rsi-gate.mjs stepping-stone <add|list|prune> --manifest <path> [options]',
+    '',
+    'Subcommands:',
+    '  add    --manifest <path> --sha <sha> --metric <num> --orthogonal-metric <name=val> --axis <name> --summary <text> --guard-passed true [--files <list>] [--max-drop <num>] [--worker <name>]',
+    '  list   --manifest <path> [--format json|md]',
+    '  prune  --manifest <path> [--sha <sha>] [--all-superseded]',
   ],
   'critic-packet': [
     'Usage: rsi-gate.mjs critic-packet --manifest <path> [--max-diff-chars 40000] [--max-verifier-chars 8000] [--max-sim-chars 12000]',
@@ -945,7 +955,8 @@ function printHelp(subcmd) {
     '  worktree-prep   Create detached linked worktree for a swarm worker',
     '  worktree-sync   Sync existing swarm worker worktrees to incumbent/base SHA (preserves symlinks)',
     '  worktree-clean  Remove swarm worker worktrees and prune git worktree metadata',
-    '  sim             Manage Self-Improvement Memory: show | merge | consolidate | publish',
+    '  sim             Manage Self-Improvement Memory: show | merge | consolidate | publish | record-probe',
+    '  stepping-stone  Manage Pareto Stepping-Stone Archive (max 4): add | list | prune',
     '  critic-packet   Generate deterministic audit bundle for Independent Critic',
     '  brief           Generate 1-page promotion-brief.md',
     '  finalize        Execute optional paired holdout, close run, remove .ar-active, sync worktree ledger',
@@ -1488,7 +1499,7 @@ function inspectCandidateDiff(manifest, changedFiles, trackedChanged, newUntrack
         if (m[2] !== '-') linesDeleted += Number(m[2]);
       }
     }
-    const diffRes = runGit(['diff', '-U0', 'HEAD', '--', ...tracked], repoRoot);
+    const diffRes = runGit(['diff', '-U3', 'HEAD', '--', ...tracked], repoRoot);
     if (diffRes.status === 0 && diffRes.stdout) {
       diffBody = diffRes.stdout;
       for (const line of diffBody.split(/\r?\n/)) {
@@ -1542,6 +1553,14 @@ const CLAIM_ID_STOPWORDS = new Set([
   'rsi_gate', 'no_op', 'min_delta', 'confirm_min_delta', 'baseline_sha', 'incumbent_sha',
 ]);
 
+const GENERIC_STEM_WORDS = new Set([
+  'def', 'get', 'set', 'new', 'run', 'val', 'key', 'arg', 'tmp', 'var', 'let', 'fn', 'str', 'int', 'num',
+]);
+
+function escapeRegex(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function checkDiffClaimConsistency(description, diffInfo) {
   const warnings = [];
   const desc = String(description || '');
@@ -1555,8 +1574,33 @@ function checkDiffClaimConsistency(description, diffInfo) {
       if (tok.includes('_')) return true;
       return /[a-z][A-Z]/.test(tok);
     })));
+    const knobAssignments = new Map();
+    const assignRe = /\b([A-Za-z_][A-Za-z0-9_]{3,})\s*=\s*(['"]?)([A-Za-z0-9_.-]+)\2/g;
+    let am;
+    while ((am = assignRe.exec(knobText)) !== null) {
+      const k = am[1];
+      const v = am[3];
+      if (!knobAssignments.has(k)) knobAssignments.set(k, new Set());
+      knobAssignments.get(k).add(v);
+    }
     const haystack = `${diffInfo.diff_text || ''}\n${(diffInfo.changed_files || []).join(' ')}`;
-    const missing = codeIds.filter((id) => !haystack.includes(id));
+    const isIdMatched = (id) => {
+      if (haystack.includes(id)) return true;
+      if (!id.includes('_')) return false;
+      const assignedVals = knobAssignments.get(id);
+      if (!assignedVals || assignedVals.size === 0) return false;
+      const parts = id.split('_').filter(Boolean);
+      const tail = parts.length > 1 ? parts[parts.length - 1] : '';
+      if (!tail || tail.length < 3 || GENERIC_STEM_WORDS.has(tail.toLowerCase())) return false;
+      if (!new RegExp(`\\b${escapeRegex(tail)}\\b`).test(haystack)) return false;
+      for (const v of assignedVals) {
+        if ((v.length >= 3 || /^[-+]?\d+(?:\.\d+)?$/.test(v)) && haystack.includes(v)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const missing = codeIds.filter((id) => !isIdMatched(id));
     if (missing.length > 0) {
       warnings.push({
         type: 'claim_diff_mismatch',
@@ -1638,8 +1682,9 @@ function extractDiagnosticsIndex(diag) {
         if (!name) continue;
         const count = typeof item.count === 'number' && Number.isFinite(item.count) ? item.count : null;
         const share = typeof item.share === 'number' && Number.isFinite(item.share) ? item.share : null;
-        if (count === null && share === null) continue;
-        buckets.set(name.toLowerCase(), { name, count, share });
+        const value = typeof item.value === 'number' && Number.isFinite(item.value) ? item.value : null;
+        if (count === null && share === null && value === null) continue;
+        buckets.set(name.toLowerCase(), { name, count, share, value });
       }
     }
     if (diag.case_outcomes && typeof diag.case_outcomes === 'object' && !Array.isArray(diag.case_outcomes)) {
@@ -1682,8 +1727,11 @@ function pickBucketMetricPair(prevObj, currObj) {
   if (prevObj.share !== null && (!currObj || currObj.share !== null)) {
     return { before: prevObj.share, after: currObj ? currObj.share : 0 };
   }
-  const before = prevObj.count ?? prevObj.share;
-  const after = currObj ? (currObj.count ?? currObj.share ?? 0) : 0;
+  if (prevObj.value !== null && (!currObj || currObj.value !== null)) {
+    return { before: prevObj.value, after: currObj ? currObj.value : 0 };
+  }
+  const before = prevObj.count ?? prevObj.share ?? prevObj.value;
+  const after = currObj ? (currObj.count ?? currObj.share ?? currObj.value ?? 0) : 0;
   return { before, after };
 }
 
@@ -1758,6 +1806,7 @@ function computePredictionOutcomes(predictedList, prevDiag, currDiag) {
     unverified.push(target);
   }
 
+  const recordedKeys = new Set(Object.keys(bucketDeltas).map((k) => k.toLowerCase()));
   const regressedSet = new Set();
   if (prevIdx.hasCases && currIdx.hasCases) {
     for (const [key, currCase] of currIdx.cases.entries()) {
@@ -1768,13 +1817,35 @@ function computePredictionOutcomes(predictedList, prevDiag, currDiag) {
     }
   }
   if (prevIdx.hasBucketList && currIdx.hasBucketList) {
+    for (const [key, prevBucket] of prevIdx.buckets.entries()) {
+      const currBucket = currIdx.buckets.get(key) || null;
+      if (!recordedKeys.has(key)) {
+        const { before, after } = pickBucketMetricPair(prevBucket, currBucket);
+        bucketDeltas[prevBucket.name] = {
+          before,
+          after,
+          delta: Number((after - before).toFixed(6)),
+          ...(currBucket ? {} : { inferred_zero: true }),
+        };
+        recordedKeys.add(key);
+      }
+    }
     for (const [key, currBucket] of currIdx.buckets.entries()) {
       const prevBucket = prevIdx.buckets.get(key);
       if (prevBucket) {
         const { before, after } = pickBucketMetricPair(prevBucket, currBucket);
         if (after > before) regressedSet.add(currBucket.name);
       } else {
-        const currVal = currBucket.count ?? currBucket.share ?? 0;
+        const currVal = currBucket.count ?? currBucket.share ?? currBucket.value ?? 0;
+        if (!recordedKeys.has(key)) {
+          bucketDeltas[currBucket.name] = {
+            before: 0,
+            after: currVal,
+            delta: Number(currVal.toFixed(6)),
+            newly_appeared: true,
+          };
+          recordedKeys.add(key);
+        }
         if (currVal > 0) regressedSet.add(currBucket.name);
       }
     }
@@ -3050,6 +3121,15 @@ function cmdEvaluate(argv) {
     return update;
   }
 
+  const simHint = (!isBaseline && !noSim && predictedTargets.length === 0 && prevDiagnostics)
+    ? (() => {
+        const idx = extractDiagnosticsIndex(prevDiagnostics);
+        if (!idx.hasBucketList || idx.buckets.size === 0) return null;
+        const names = Array.from(idx.buckets.values()).map((b) => b.name).slice(0, 8);
+        return `prev_diagnostics had top_error_buckets (${names.join(', ')}); pass --predict-buckets on future iterations for causal SIM verification`;
+      })()
+    : null;
+
   function finishNonBaselineControl(status) {
     return applyLoopControl(manifest, manifestPath, status);
   }
@@ -3116,6 +3196,7 @@ function cmdEvaluate(argv) {
       anti_gaming_warnings: antiGamingWarnings,
       ...loopExtras,
       ...(simUpdate ? { sim_update: simUpdate } : {}),
+      ...(simHint ? { sim_hint: simHint } : {}),
     });
     process.exit(0);
   }
@@ -3227,6 +3308,7 @@ function cmdEvaluate(argv) {
             anti_gaming_warnings: antiGamingWarnings,
             ...loopExtras,
             ...(simUpdate ? { sim_update: simUpdate } : {}),
+            ...(simHint ? { sim_hint: simHint } : {}),
           });
           process.exit(0);
         }
@@ -3253,6 +3335,7 @@ function cmdEvaluate(argv) {
           ...(!isBaseline ? { anti_gaming_warnings: antiGamingWarnings } : {}),
           ...loopExtras,
           ...(simUpdate ? { sim_update: simUpdate } : {}),
+          ...(simHint ? { sim_hint: simHint } : {}),
         });
         process.exit(isBaseline ? 1 : 0);
       }
@@ -3297,6 +3380,7 @@ function cmdEvaluate(argv) {
           ...(!isBaseline ? { anti_gaming_warnings: antiGamingWarnings } : {}),
           ...loopExtras,
           ...(simUpdate ? { sim_update: simUpdate } : {}),
+          ...(simHint ? { sim_hint: simHint } : {}),
         });
         process.exit(isBaseline ? 1 : 0);
       }
@@ -3351,6 +3435,7 @@ function cmdEvaluate(argv) {
       ...(!isBaseline ? { anti_gaming_warnings: antiGamingWarnings } : {}),
       ...loopExtras,
       ...(simUpdate ? { sim_update: simUpdate } : {}),
+      ...(simHint ? { sim_hint: simHint } : {}),
     });
     process.exit(isBaseline ? 1 : 0);
   }
@@ -3447,6 +3532,7 @@ function cmdEvaluate(argv) {
     anti_gaming_warnings: antiGamingWarnings,
     loop_control: lcKeep,
     ...(simUpdate ? { sim_update: simUpdate } : {}),
+    ...(simHint ? { sim_hint: simHint } : {}),
   });
 }
 
@@ -3877,16 +3963,30 @@ function cmdSim(argv) {
     process.exit(0);
   }
   if (action.startsWith('--')) {
-    die('Usage: rsi-gate.mjs sim {show|merge|consolidate|publish} --manifest <path> [options]', 64);
+    die('Usage: rsi-gate.mjs sim {show|merge|consolidate|publish|record-probe} --manifest <path> [options]', 64);
   }
   const simAllowedByAction = {
     show: ['manifest', 'format', 'max-attempts', 'since-round', 'summary', 'problem-id'],
     merge: ['manifest', 'from', 'into'],
     consolidate: ['manifest', 'max-attempts-per-problem'],
     publish: ['manifest', 'out', 'force'],
+    'record-probe': [
+      'manifest',
+      'problem-id',
+      'problem-name',
+      'what',
+      'reason',
+      'metric',
+      'axis',
+      'change-kind',
+      'worker',
+      'files',
+      'predict-buckets',
+      'evidence',
+    ],
   };
   if (!Object.prototype.hasOwnProperty.call(simAllowedByAction, action)) {
-    die(`Unknown sim subcommand: ${action}. Expected show|merge|consolidate|publish`, 64);
+    die(`Unknown sim subcommand: ${action}. Expected show|merge|consolidate|publish|record-probe`, 64);
   }
   const flags = parseCliFlags(argv.slice(1), {
     subcommand: `sim ${action}`,
@@ -4034,6 +4134,420 @@ function cmdSim(argv) {
       process.exit(1);
     }
     emitJson(pub);
+    return;
+  }
+
+  if (action === 'record-probe') {
+    const whatRaw = flags.what !== undefined ? String(flags.what).trim() : '';
+    const reasonRaw = flags.reason !== undefined ? String(flags.reason).trim() : '';
+    const whatStr = whatRaw || reasonRaw;
+    const reasonStr = reasonRaw || whatRaw;
+    if (!whatStr || !reasonStr) {
+      die('--what and --reason are required for sim record-probe');
+    }
+    const sim = loadSim(simPath, manifest.module);
+    const explicitId = flags['problem-id'] !== undefined ? String(flags['problem-id']).trim() : '';
+    const problemNameRaw = flags['problem-name'] !== undefined ? String(flags['problem-name']).trim() : '';
+    const predictBuckets = splitListValues(flags['predict-buckets'] ? [flags['predict-buckets']] : []);
+    const files = splitListValues(flags.files ? [flags.files] : []);
+    const nowIso = new Date().toISOString();
+    const roundNum = Number.isInteger(manifest.last_iteration)
+      ? manifest.last_iteration
+      : (Number(manifest.evaluations_count) || 0);
+
+    let targetProblem = null;
+    let createdNew = false;
+    if (explicitId && explicitId.toLowerCase() !== 'new') {
+      const resolvedId = resolveProblemId(sim, explicitId);
+      targetProblem = (sim.problems || []).find((p) => p.id === resolvedId) || null;
+    }
+    if (!targetProblem) {
+      const candidateName = deriveRootCauseName(problemNameRaw, `[Hypothesis] ${whatStr}`, predictBuckets);
+      const normName = normalizeRootCause(candidateName);
+      targetProblem = (sim.problems || []).find((p) => normalizeRootCause(p.name) === normName) || null;
+      if (!targetProblem) {
+        const nextNum = Number.isInteger(sim.next_id) && sim.next_id >= 1 ? sim.next_id : (sim.problems.length + 1);
+        const newId = `P${nextNum}`;
+        sim.next_id = nextNum + 1;
+        targetProblem = {
+          id: newId,
+          name: candidateName,
+          opened_round: roundNum,
+          opened_in_run: manifest.run_dir,
+          attempts: [],
+        };
+        sim.problems.push(targetProblem);
+        createdNew = true;
+      }
+      if (explicitId && explicitId.toLowerCase() !== 'new' && explicitId !== targetProblem.id) {
+        sim.aliases = sim.aliases || {};
+        sim.aliases[explicitId] = targetProblem.id;
+      }
+    }
+
+    let parsedMetric = null;
+    if (flags.metric !== undefined && String(flags.metric).trim() !== '') {
+      const num = Number(flags.metric);
+      if (!Number.isFinite(num)) die(`Invalid --metric: ${flags.metric}`);
+      parsedMetric = num;
+    }
+    const metricBefore = manifest.incumbent?.metric ?? manifest.baseline?.metric ?? null;
+    const delta = (typeof metricBefore === 'number' && parsedMetric !== null)
+      ? Number((manifest.direction === 'lower_is_better' ? metricBefore - parsedMetric : parsedMetric - metricBefore).toFixed(6))
+      : null;
+
+    const attempt = {
+      round: roundNum,
+      run_dir: manifest.run_dir,
+      status: 'discard-local',
+      accepted: false,
+      action: 'probe',
+      what: sanitizeTsvCell(whatStr),
+      reason: sanitizeTsvCell(reasonStr),
+      ...(flags.axis ? { axis: String(flags.axis).trim() } : {}),
+      ...(flags['change-kind'] ? { change_kind: String(flags['change-kind']).trim() } : {}),
+      ...(flags.worker ? { worker: String(flags.worker).trim() } : {}),
+      files,
+      commit: null,
+      metric_before: metricBefore,
+      metric_after: parsedMetric,
+      delta,
+      guard_passed: false,
+      predicted: predictBuckets,
+      fixed: [],
+      missed: predictBuckets,
+      unverified: [],
+      regressed: [],
+      outcome_basis: 'local_probe',
+      ...(flags.evidence ? { evidence: sanitizeTsvCell(flags.evidence) } : {}),
+      provenance: {
+        domain: manifest.module,
+        dataset: manifest.dataset || 'default',
+        policy: manifest.policy || 'unspecified',
+        metric: manifest.metric,
+        verify_sha: computeVerifyFingerprint(manifest),
+      },
+      timestamp: nowIso,
+    };
+
+    targetProblem.attempts = Array.isArray(targetProblem.attempts) ? targetProblem.attempts : [];
+    targetProblem.attempts.push(attempt);
+    sim.last_run_dir = manifest.run_dir;
+    if (Array.isArray(manifest.scope)) sim.scope = [...manifest.scope];
+    saveSim(simPath, sim);
+
+    const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
+    const probeLedgerPath = path.join(runDirAbs, 'probe-ledger.tsv');
+    if (!fs.existsSync(probeLedgerPath)) {
+      fs.writeFileSync(
+        probeLedgerPath,
+        'timestamp\tround\tproblem_id\tworker\taxis\tchange_kind\tmetric\tstatus\twhat\treason\n',
+        'utf8'
+      );
+    }
+    const row = [
+      nowIso,
+      String(roundNum),
+      targetProblem.id,
+      sanitizeTsvCell(flags.worker || '-'),
+      sanitizeTsvCell(flags.axis || '-'),
+      sanitizeTsvCell(flags['change-kind'] || '-'),
+      parsedMetric !== null ? String(parsedMetric) : '-',
+      'probe-discard',
+      sanitizeTsvCell(whatStr),
+      sanitizeTsvCell(reasonStr),
+    ].join('\t') + '\n';
+    fs.appendFileSync(probeLedgerPath, row, 'utf8');
+
+    emitJson({
+      ok: true,
+      problem_id: targetProblem.id,
+      created_new: createdNew,
+      attempt_count: targetProblem.attempts.length,
+      sim_path: simPath,
+      probe_ledger: probeLedgerPath,
+    });
+    return;
+  }
+}
+
+function inferOrthogonalDirection(metricName, explicitDir, sampleVal = null) {
+  if (explicitDir === 'lower' || explicitDir === 'lower_is_better') return 'lower_is_better';
+  if (explicitDir === 'higher' || explicitDir === 'higher_is_better') return 'higher_is_better';
+  const low = String(metricName || '').toLowerCase();
+  if (/(dd|drawdown)/.test(low) && typeof sampleVal === 'number' && sampleVal < 0) {
+    return 'higher_is_better';
+  }
+  if (/(recall|f1|miou|iou|cagr|sharpe|calmar|precision|pass|acc|coverage|score|return)/.test(low)) {
+    return 'higher_is_better';
+  }
+  if (/(dd|drawdown|latency|ms|sec|runtime|error|loss|oversize|partial|fp|fn|nnr|turnover|cost)/.test(low)) {
+    return 'lower_is_better';
+  }
+  return 'higher_is_better';
+}
+
+function parseOrthogonalMetricSpec(rawSpec) {
+  const s = String(rawSpec || '').trim();
+  const eqIdx = s.indexOf('=');
+  if (eqIdx <= 0) {
+    die(`Invalid --orthogonal-metric "${s}". Expected <name>=<num>[:higher|:lower]`);
+  }
+  const name = s.slice(0, eqIdx).trim();
+  const rest = s.slice(eqIdx + 1).trim();
+  const parts = rest.split(':');
+  const numVal = Number(parts[0]);
+  if (!Number.isFinite(numVal)) {
+    die(`Invalid numeric value in --orthogonal-metric "${s}"`);
+  }
+  const direction = inferOrthogonalDirection(name, parts[1] ? parts[1].trim().toLowerCase() : '', numVal);
+  return { name, value: numVal, direction };
+}
+
+function isStrictlyBetterOrthogonal(candVal, existingVal, direction) {
+  return direction === 'lower_is_better' ? candVal < existingVal : candVal > existingVal;
+}
+
+function loadSteppingStones(archivePath, moduleName) {
+  if (!fs.existsSync(archivePath)) {
+    return {
+      version: '1.0.0',
+      module: moduleName,
+      max_capacity: 4,
+      stones: [],
+    };
+  }
+  const raw = JSON.parse(fs.readFileSync(archivePath, 'utf8'));
+  return {
+    version: raw.version || '1.0.0',
+    module: raw.module || moduleName,
+    max_capacity: Number.isInteger(raw.max_capacity) ? raw.max_capacity : 4,
+    stones: Array.isArray(raw.stones) ? raw.stones : [],
+  };
+}
+
+function saveSteppingStones(archivePath, archive) {
+  fs.mkdirSync(path.dirname(archivePath), { recursive: true });
+  const tmpPath = `${archivePath}.tmp.${process.pid}`;
+  fs.writeFileSync(tmpPath, JSON.stringify(archive, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmpPath, archivePath);
+}
+
+function computeDisjointStonePairs(stones) {
+  const pairs = [];
+  for (let i = 0; i < stones.length; i += 1) {
+    for (let j = i + 1; j < stones.length; j += 1) {
+      const fA = new Set(stones[i].files || []);
+      const fB = stones[j].files || [];
+      const overlaps = fB.filter((f) => fA.has(f));
+      pairs.push({
+        a: stones[i].sha,
+        b: stones[j].sha,
+        axes: [stones[i].axis, stones[j].axis],
+        disjoint: overlaps.length === 0 && (fA.size > 0 || fB.length > 0),
+        overlapping_files: overlaps,
+      });
+    }
+  }
+  return pairs;
+}
+
+function cmdSteppingStone(argv) {
+  const action = argv[0];
+  if (!action || action === '--help' || action === '-h' || action === 'help') {
+    printHelp('stepping-stone');
+    process.exit(0);
+  }
+  if (action.startsWith('--')) {
+    die('Usage: rsi-gate.mjs stepping-stone {add|list|prune} --manifest <path> [options]', 64);
+  }
+  const allowedByAction = {
+    add: ['manifest', 'sha', 'metric', 'orthogonal-metric', 'axis', 'summary', 'files', 'guard-passed', 'max-drop', 'worker'],
+    list: ['manifest', 'format'],
+    prune: ['manifest', 'sha', 'all-superseded'],
+  };
+  if (!Object.prototype.hasOwnProperty.call(allowedByAction, action)) {
+    die(`Unknown stepping-stone subcommand: ${action}. Expected add|list|prune`, 64);
+  }
+  const flags = parseCliFlags(argv.slice(1), {
+    subcommand: `stepping-stone ${action}`,
+    allowedKeys: allowedByAction[action],
+    booleanKeys: ['all-superseded', 'pretty', 'help'],
+  });
+  if (flags.help) {
+    printHelp('stepping-stone');
+    process.exit(0);
+  }
+  if (!flags.manifest) die('--manifest is required');
+  const { manifest } = loadManifest(flags.manifest);
+  const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
+  const archivePath = path.join(runDirAbs, 'stepping-stones.json');
+
+  if (action === 'add') {
+    if (!flags.sha || !flags.metric || !flags['orthogonal-metric'] || !flags.axis || !flags.summary) {
+      die('--sha, --metric, --orthogonal-metric, --axis, and --summary are required for stepping-stone add');
+    }
+    const guardStr = String(flags['guard-passed'] ?? '').trim().toLowerCase();
+    if (guardStr !== 'true' && guardStr !== '1') {
+      emitJson({
+        ok: false,
+        reason: 'guard_required',
+        error: 'Stepping stone requires --guard-passed true',
+      });
+      process.exit(3);
+    }
+    const sha = String(flags.sha).trim();
+    const metricVal = Number(flags.metric);
+    if (!Number.isFinite(metricVal)) die(`Invalid --metric: ${flags.metric}`);
+    const orth = parseOrthogonalMetricSpec(flags['orthogonal-metric']);
+    const axis = String(flags.axis).trim();
+    const summary = sanitizeTsvCell(flags.summary);
+    const files = splitListValues(flags.files ? [flags.files] : []);
+    const incMetric = manifest.incumbent?.metric ?? manifest.baseline?.metric ?? null;
+
+    if (flags['max-drop'] !== undefined && typeof incMetric === 'number') {
+      const maxDrop = Number(flags['max-drop']);
+      if (!Number.isFinite(maxDrop) || maxDrop < 0) die(`Invalid --max-drop: ${flags['max-drop']}`);
+      const drop = manifest.direction === 'lower_is_better'
+        ? metricVal - incMetric
+        : incMetric - metricVal;
+      if (drop > maxDrop) {
+        emitJson({
+          ok: false,
+          reason: 'exceeds_max_drop',
+          drop: Number(drop.toFixed(6)),
+          max_drop: maxDrop,
+        });
+        process.exit(3);
+      }
+    }
+
+    const archive = loadSteppingStones(archivePath, manifest.module);
+    const nowIso = new Date().toISOString();
+    const stone = {
+      sha,
+      axis,
+      primary_metric: metricVal,
+      orthogonal_metric_name: orth.name,
+      orthogonal_metric_value: orth.value,
+      orthogonal_direction: orth.direction,
+      files,
+      summary,
+      ...(flags.worker ? { worker: String(flags.worker).trim() } : {}),
+      guard_passed: true,
+      recorded_at: nowIso,
+    };
+
+    const sameShaIdx = archive.stones.findIndex((s) => s.sha === sha);
+    if (sameShaIdx >= 0) {
+      archive.stones[sameShaIdx] = stone;
+    } else {
+      const sameNicheIdx = archive.stones.findIndex(
+        (s) => s.axis === axis && s.orthogonal_metric_name === orth.name
+      );
+      if (sameNicheIdx >= 0) {
+        const existing = archive.stones[sameNicheIdx];
+        if (!isStrictlyBetterOrthogonal(orth.value, existing.orthogonal_metric_value, orth.direction)) {
+          emitJson({
+            ok: false,
+            reason: 'dominated_stepping_stone',
+            existing_sha: existing.sha,
+            existing_value: existing.orthogonal_metric_value,
+            candidate_value: orth.value,
+          });
+          process.exit(3);
+        }
+        archive.stones[sameNicheIdx] = stone;
+      } else {
+        archive.stones.push(stone);
+      }
+    }
+
+    const maxCap = archive.max_capacity || 4;
+    if (archive.stones.length > maxCap) {
+      // Sort so best stones stay; prioritize unique axes & primary metric proximity to incumbent.
+      const axisCounts = {};
+      for (const s of archive.stones) axisCounts[s.axis] = (axisCounts[s.axis] || 0) + 1;
+      archive.stones.sort((a, b) => {
+        const uniqA = (axisCounts[a.axis] || 1) === 1 ? 1 : 0;
+        const uniqB = (axisCounts[b.axis] || 1) === 1 ? 1 : 0;
+        if (uniqA !== uniqB) return uniqB - uniqA;
+        return manifest.direction === 'lower_is_better'
+          ? a.primary_metric - b.primary_metric
+          : b.primary_metric - a.primary_metric;
+      });
+      archive.stones = archive.stones.slice(0, maxCap);
+    }
+
+    saveSteppingStones(archivePath, archive);
+    emitJson({
+      ok: true,
+      added: stone,
+      stones_count: archive.stones.length,
+      max_capacity: maxCap,
+      archive_path: archivePath,
+    });
+    return;
+  }
+
+  if (action === 'list') {
+    const archive = loadSteppingStones(archivePath, manifest.module);
+    const fmt = (flags.format || 'json').toLowerCase();
+    const disjointPairs = computeDisjointStonePairs(archive.stones);
+    if (fmt === 'md') {
+      if (archive.stones.length === 0) {
+        console.log('_No stepping stones recorded._');
+        return;
+      }
+      const lines = [
+        '| SHA | Axis | Primary | Orthogonal | Files | Summary |',
+        '|---|---|---:|---:|---|---|',
+      ];
+      for (const s of archive.stones) {
+        lines.push(`| \`${String(s.sha).slice(0, 12)}\` | \`${s.axis}\` | ${s.primary_metric} | \`${s.orthogonal_metric_name}=${s.orthogonal_metric_value}\` | ${(s.files || []).join(', ') || '-'} | ${s.summary} |`);
+      }
+      console.log(lines.join('\n'));
+      return;
+    }
+    emitJson({
+      ok: true,
+      stones: archive.stones,
+      stones_count: archive.stones.length,
+      disjoint_pairs: disjointPairs,
+      archive_path: archivePath,
+    });
+    return;
+  }
+
+  if (action === 'prune') {
+    const archive = loadSteppingStones(archivePath, manifest.module);
+    const before = archive.stones.length;
+    if (flags.sha) {
+      const targetSha = String(flags.sha).trim();
+      archive.stones = archive.stones.filter((s) => s.sha !== targetSha && !String(s.sha).startsWith(targetSha));
+    } else if (flags['all-superseded']) {
+      const incSha = manifest.incumbent?.sha || manifest.baseline?.sha;
+      const incMetric = manifest.incumbent?.metric;
+      archive.stones = archive.stones.filter((s) => {
+        if (s.sha === incSha) return false;
+        if (typeof incMetric === 'number') {
+          const worsePrimary = manifest.direction === 'lower_is_better'
+            ? s.primary_metric > incMetric
+            : s.primary_metric < incMetric;
+          if (worsePrimary) return false;
+        }
+        return true;
+      });
+    } else {
+      die('Specify --sha <sha> or --all-superseded for stepping-stone prune');
+    }
+    saveSteppingStones(archivePath, archive);
+    emitJson({
+      ok: true,
+      removed: before - archive.stones.length,
+      stones_count: archive.stones.length,
+      archive_path: archivePath,
+    });
     return;
   }
 }
@@ -4235,6 +4749,21 @@ function formatNumericDelta(baseVal, incVal) {
   return rounded > 0 ? `+${str}` : str;
 }
 
+function formatGuardValue(val, maxLen = 140) {
+  if (val === null || val === undefined) return '-';
+  if (typeof val !== 'object') return String(val);
+  let serialized;
+  try {
+    serialized = JSON.stringify(val);
+  } catch {
+    serialized = String(val);
+  }
+  if (serialized === undefined) return '-';
+  const sanitized = serialized.replace(/\r?\n/g, ' ').replace(/\|/g, '\\|');
+  if (sanitized.length <= maxLen) return sanitized;
+  return `${sanitized.slice(0, Math.max(0, maxLen - 1))}…`;
+}
+
 function generateBrief(manifest, opts = {}) {
   const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
   const tsvPath = path.join(runDirAbs, 'rsi-results.tsv');
@@ -4308,9 +4837,11 @@ function generateBrief(manifest, opts = {}) {
   }
   const allGmKeys = Array.from(new Set([...Object.keys(base.guard_metrics || {}), ...Object.keys(inc.guard_metrics || {})]));
   for (const k of allGmKeys) {
-    const bv = base.guard_metrics?.[k] ?? '-';
-    const iv = inc.guard_metrics?.[k] ?? '-';
-    linesOut.push(`| Guard \`${k}\` | ${bv} | ${iv} | ${formatNumericDelta(bv, iv)} |`);
+    const rawBv = base.guard_metrics?.[k];
+    const rawIv = inc.guard_metrics?.[k];
+    const bv = formatGuardValue(rawBv);
+    const iv = formatGuardValue(rawIv);
+    linesOut.push(`| Guard \`${k}\` | ${bv} | ${iv} | ${formatNumericDelta(rawBv, rawIv)} |`);
   }
   if (manifest.guard_metric_rules?.length) {
     linesOut.push('');
@@ -4331,7 +4862,7 @@ function generateBrief(manifest, opts = {}) {
       }
       const gmEntries = Object.entries(hr.guard_metrics || {});
       if (gmEntries.length > 0) {
-        linesOut.push(`- **Holdout Guard Metrics**: ${gmEntries.map(([k, v]) => `\`${k}=${v}\``).join(', ')}`);
+        linesOut.push(`- **Holdout Guard Metrics**: ${gmEntries.map(([k, v]) => `\`${k}=${formatGuardValue(v)}\``).join(', ')}`);
       }
       if (hr.baseline && !hr.baseline.skipped) {
         const hb = hr.baseline;
@@ -4345,9 +4876,11 @@ function generateBrief(manifest, opts = {}) {
         linesOut.push(`| Holdout \`${manifest.metric}\` (${manifest.direction}) | ${hb.metric ?? 'N/A'} | ${hr.metric ?? 'N/A'} | ${hDeltaStr} |`);
         const hGmKeys = Array.from(new Set([...Object.keys(hb.guard_metrics || {}), ...Object.keys(hr.guard_metrics || {})]));
         for (const k of hGmKeys) {
-          const bv = hb.guard_metrics?.[k] ?? '-';
-          const iv = hr.guard_metrics?.[k] ?? '-';
-          linesOut.push(`| Holdout Guard \`${k}\` | ${bv} | ${iv} | ${formatNumericDelta(bv, iv)} |`);
+          const rawBv = hb.guard_metrics?.[k];
+          const rawIv = hr.guard_metrics?.[k];
+          const bv = formatGuardValue(rawBv);
+          const iv = formatGuardValue(rawIv);
+          linesOut.push(`| Holdout Guard \`${k}\` | ${bv} | ${iv} | ${formatNumericDelta(rawBv, rawIv)} |`);
         }
         if (hr.regression) {
           linesOut.push('');
@@ -4358,11 +4891,31 @@ function generateBrief(manifest, opts = {}) {
       }
     }
   }
+  const probeLedgerPath = path.join(runDirAbs, 'probe-ledger.tsv');
+  let probeCount = 0;
+  if (fs.existsSync(probeLedgerPath)) {
+    const pLines = fs.readFileSync(probeLedgerPath, 'utf8').split(/\r?\n/).filter((l) => l.trim() && !l.startsWith('#'));
+    probeCount = Math.max(0, pLines.length - 1);
+  }
+  const steppingStonesPath = path.join(runDirAbs, 'stepping-stones.json');
+  let steppingStones = [];
+  if (fs.existsSync(steppingStonesPath)) {
+    try {
+      const parsedStones = JSON.parse(fs.readFileSync(steppingStonesPath, 'utf8'));
+      if (Array.isArray(parsedStones?.stones)) steppingStones = parsedStones.stones;
+    } catch {
+      steppingStones = [];
+    }
+  }
+
   linesOut.push('');
   linesOut.push('## 2. Iteration Ledger');
   linesOut.push('');
   const statPairs = Object.entries(counts).map(([k, v]) => `${k}: ${v}`).join(' | ') || 'none';
   linesOut.push(`- **Counts**: ${statPairs}`);
+  if (probeCount > 0) {
+    linesOut.push(`- **Local Probes Recorded**: ${probeCount} (\`probe-ledger.tsv\`)`);
+  }
   linesOut.push('');
   if (keptRows.length > 0) {
     linesOut.push('| Iter | Commit | Metric | Delta | Description |');
@@ -4405,6 +4958,16 @@ function generateBrief(manifest, opts = {}) {
       linesOut.push(`| \`${p.id}\` | ${sanitizeTsvCell(p.name)} | ${p.kept_count} / ${p.attempts_total} | ${p.fixed_total} / ${p.missed_total} / ${p.regressed_total} | ${p.latest_status} (${p.latest_action}) |`);
     }
   }
+  if (steppingStones.length > 0) {
+    linesOut.push('');
+    linesOut.push('## Stepping-Stone Archive');
+    linesOut.push('');
+    linesOut.push('| SHA | Axis | Primary | Orthogonal | Files | Summary |');
+    linesOut.push('|---|---|---:|---:|---|---|');
+    for (const s of steppingStones) {
+      linesOut.push(`| \`${String(s.sha).slice(0, 12)}\` | \`${s.axis}\` | ${s.primary_metric} | \`${s.orthogonal_metric_name}=${s.orthogonal_metric_value}\` | ${(s.files || []).join(', ') || '-'} | ${sanitizeTsvCell(s.summary)} |`);
+    }
+  }
   linesOut.push('');
   linesOut.push('## 4. Independent Adversarial Critic Audit');
   linesOut.push('');
@@ -4414,6 +4977,17 @@ function generateBrief(manifest, opts = {}) {
     linesOut.push(`- **Verdict**: \`${critic.verdict}\` (confidence: \`${critic.confidence || 'unknown'}\`)`);
     linesOut.push(`- **Summary**: ${critic.summary || ''}`);
     if (Array.isArray(critic.checks) && critic.checks.length > 0) {
+      const failedEpistemic = critic.checks.filter(
+        (c) =>
+          (c.name === 'attribution_evidence_verified' ||
+            c.name === 'structural_baseline_checked' ||
+            c.name === 'multi_lever_ablation_verified') &&
+          c.passed === false
+      );
+      if (failedEpistemic.length > 0) {
+        linesOut.push('');
+        linesOut.push(`> **Epistemic / Attribution Audit Warning**: Critic flagged \`${failedEpistemic.map((c) => c.name).join(', ')}\` as FAILED. Verify empirical slice data and minimal structural controls before accepting conclusions.`);
+      }
       linesOut.push('');
       linesOut.push('| Anti-Goodhart Check | Passed | Evidence |');
       linesOut.push('|---|---|---|');
@@ -4492,16 +5066,33 @@ function copyRunLedger(srcDir, dstDir) {
 function runHoldoutOnce(holdoutCmd, manifest) {
   const hRun = runShellCmd(holdoutCmd, manifest.repo_root, manifest.timeout_sec);
   const hParsed = parseEvalOutput(hRun.stdout);
-  const guardPassed = hParsed.guard_passed !== null
+  const hGm = hParsed.guard_metrics || {};
+  let guardPassed = hParsed.guard_passed !== null
     ? hParsed.guard_passed
     : (hParsed.passed !== null ? hParsed.passed : (hRun.status === 0 && !hRun.timedOut));
+
+  const applicableRules = (manifest.guard_metric_rules || []).filter((rawRule) => {
+    const m = String(rawRule || '').trim().match(/^([A-Za-z0-9_.:-]+)\s*(<=|>=|==|!=|<|>)\s*([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)$/);
+    if (!m) return false;
+    const key = m[1];
+    return !key.includes('.') && Object.prototype.hasOwnProperty.call(hGm, key);
+  });
+  let holdoutRulesEval = null;
+  if (applicableRules.length > 0) {
+    holdoutRulesEval = evaluateGuardRules(applicableRules, hGm);
+    if (!holdoutRulesEval.passed) {
+      guardPassed = false;
+    }
+  }
+
   return {
     exit_code: hRun.status,
     timed_out: Boolean(hRun.timedOut),
     ok: hRun.status === 0 && !hRun.timedOut && Boolean(hParsed.ok) && guardPassed !== false,
     metric: hParsed.ok ? hParsed.metric : null,
     guard_passed: guardPassed,
-    guard_metrics: hParsed.guard_metrics || {},
+    guard_metrics: hGm,
+    ...(holdoutRulesEval ? { holdout_guard_rules: holdoutRulesEval.details } : {}),
     runtime_sec: Number(((hRun.elapsedMs || 0) / 1000).toFixed(2)),
   };
 }
@@ -4758,6 +5349,9 @@ switch (subcmd) {
     break;
   case 'sim':
     cmdSim(rest);
+    break;
+  case 'stepping-stone':
+    cmdSteppingStone(rest);
     break;
   case 'critic-packet':
     cmdCriticPacket(rest);

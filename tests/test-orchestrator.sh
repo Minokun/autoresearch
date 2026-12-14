@@ -1033,15 +1033,15 @@ for mirror in .claude claude-plugin .agents .opencode plugins/autoresearch; do
   fi
 done
 
-# Every skill distribution carries the canonical 2.3.08 version stamp.
+# Every skill distribution carries the canonical 2.3.09 version stamp.
 for skill in \
   .claude/skills/autoresearch/SKILL.md \
   claude-plugin/skills/autoresearch/SKILL.md \
   .opencode/skills/autoresearch/SKILL.md \
   .agents/skills/autoresearch/SKILL.md \
   plugins/autoresearch/skills/autoresearch/SKILL.md; do
-  assert_eq "version: 2.3.08" "$(grep -m1 '^version:' "$REPO_ROOT/$skill")" \
-    "parity: $skill version is 2.3.08"
+  assert_eq "version: 2.3.09" "$(grep -m1 '^version:' "$REPO_ROOT/$skill")" \
+    "parity: $skill version is 2.3.09"
 done
 
 VERSION_SURFACES=$(node - "$REPO_ROOT" <<'NODE'
@@ -1055,11 +1055,11 @@ console.log([
 ].join('\n'));
 NODE
 )
-assert_eq $'2.3.08\n2.3.08\n2.3.08\n2.3.08-codex.0' "$VERSION_SURFACES" \
+assert_eq $'2.3.09\n2.3.09\n2.3.09\n2.3.09-codex.0' "$VERSION_SURFACES" \
   "parity: release manifests use canonical and Codex package versions"
 for badge in README.md guide/README.md; do
-  assert_contains "version-2.3.08-blue" "$(grep -m1 'img.shields.io/badge/version-' "$REPO_ROOT/$badge")" \
-    "parity: $badge badge is 2.3.08"
+  assert_contains "version-2.3.09-blue" "$(grep -m1 'img.shields.io/badge/version-' "$REPO_ROOT/$badge")" \
+    "parity: $badge badge is 2.3.09"
 done
 
 # Every routed reference resolves inside its own distribution.
@@ -1236,7 +1236,7 @@ console.log([
   d.repo_signals?.is_git_repo === true,
   d.repo_signals?.has_holdout_or_splits === true,
   Array.isArray(d.repo_signals?.eval_or_backtest_files) && d.repo_signals.eval_or_backtest_files.includes('backtest_eval.py'),
-  JSON.stringify(d.suggested_pipeline) === JSON.stringify(['improve', 'reason', 'plan', 'rsi']),
+  d.discovery_mode === 'discover' && JSON.stringify(d.suggested_pipeline) === JSON.stringify(['discover', 'reason', 'plan', 'rsi']),
 ].join(','));
 NODE
 )
@@ -1317,6 +1317,23 @@ for mirror in .claude claude-plugin .agents .opencode plugins/autoresearch antig
     fail "parity: $mirror swarm-protocol.md missing Same-Family Default or worktree-sync"
   fi
 done
+
+run_classify "使用 discover 挖掘缺陷并突破边界提升算法准确率"
+assert_eq "discover-system" "$C_OUT" "classify: Chinese discover goal → discover-system"
+run_classify "discover new bottlenecks in retrieval"
+assert_eq "discover-system" "$C_OUT" "classify: English discover goal → discover-system"
+
+DISC_TMP=$(mktemp -d "${TMPDIR:-/tmp}/orch-disc-XXXXXX")
+mkdir -p "$DISC_TMP/autoresearch"
+printf '# Playbook\n' > "$DISC_TMP/autoresearch/playbook.md"
+printf 'def run(): pass\n' > "$DISC_TMP/backtest_eval.py"
+DISC_TR=$(bash "$ORCH" triage "用 discover 挖掘量化策略边界提升空间" "$DISC_TMP" 2>/dev/null)
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.classify_hint !== "discover-system" || d.discovery_mode !== "discover" || d.repo_signals?.prior_autoresearch?.has_playbook !== true) process.exit(1);
+if (JSON.stringify(d.suggested_pipeline) !== JSON.stringify(["discover", "reason", "plan", "rsi"])) process.exit(1);
+' "$DISC_TR" && pass "triage discover-system emits discovery_mode=discover, has_playbook=true, and discover->reason->plan->rsi" || fail "triage discover-system failed"
+rm -rf "$DISC_TMP"
 
 # ============================================================================
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"

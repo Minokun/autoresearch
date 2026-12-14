@@ -216,6 +216,15 @@ git -C "$TMP_ORIGIN_REPO" worktree add -q -b agy-own-wt "$TMP_OWN_WT" HEAD
 OUT=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$TMP_OWN_WT\",\"toolCall\":{\"name\":\"write_file\",\"args\":{\"Path\":\"$TMP_ORIGIN_REPO/autoresearch/LEARNINGS.md\"}}}")
 assert_eq '{"decision":"allow"}' "$OUT" "eval-guard origin_repo_root: allows write_file to origin autoresearch/LEARNINGS.md"
 
+OUT=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$TMP_OWN_WT\",\"toolCall\":{\"name\":\"write_file\",\"args\":{\"Path\":\"$TMP_ORIGIN_REPO/autoresearch/playbook.md\"}}}")
+assert_eq '{"decision":"allow"}' "$OUT" "eval-guard origin_repo_root: allows write_file to origin autoresearch/playbook.md"
+
+OUT=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$TMP_OWN_WT\",\"toolCall\":{\"name\":\"write_file\",\"args\":{\"Path\":\"$TMP_ORIGIN_REPO/autoresearch/rsi-wt-own/stepping-stones.json\"}}}")
+assert_contains '"decision":"deny"' "$OUT" "eval-guard: denies write_file to stepping-stones.json"
+
+OUT=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$TMP_OWN_WT\",\"toolCall\":{\"name\":\"write_file\",\"args\":{\"Path\":\"$TMP_ORIGIN_REPO/autoresearch/rsi-wt-own/research-charter.md\"}}}")
+assert_contains '"decision":"deny"' "$OUT" "eval-guard: denies write_file to research-charter.md"
+
 OUT=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$TMP_OWN_WT\",\"toolCall\":{\"name\":\"write_file\",\"args\":{\"Path\":\"$TMP_ORIGIN_REPO/holdout/sealed.json\"}}}")
 assert_contains '"decision":"deny"' "$OUT" "eval-guard origin_repo_root: denies write_file to origin holdout"
 
@@ -460,6 +469,73 @@ grep -q 'Explicit Skill Authorization' "$SKILL_DIR/references/swarm-protocol.md"
   && grep -q 'Multi-Track / Multi-Milestone Parallelism' "$SKILL_DIR/references/swarm-protocol.md" \
   && pass "antigravity swarm-protocol.md includes Explicit Skill Authorization and Multi-Track Parallelism" \
   || fail "antigravity swarm-protocol.md missing Explicit Skill Authorization or Multi-Track Parallelism"
+
+# v3 checks: discover.md, new references, non-swarm wildcard isolation, 9-point critic, and pivot hook alert
+[[ -f "$SKILL_DIR/discover.md" ]] \
+  && grep -q 'Propose–Probe–Compose' "$SKILL_DIR/discover.md" \
+  && grep -q 'SCOPE_EXHAUSTED' "$SKILL_DIR/discover.md" \
+  && pass "antigravity discover.md exists with Oracle headroom and Propose-Probe-Compose" \
+  || fail "antigravity discover.md missing or incomplete"
+
+[[ -f "$SKILL_DIR/references/staged-research-protocol.md" ]] \
+  && [[ -f "$SKILL_DIR/references/evolution-archive-protocol.md" ]] \
+  && [[ -f "$SKILL_DIR/references/research-charter-protocol.md" ]] \
+  && pass "antigravity bundles staged-research-protocol.md, evolution-archive-protocol.md, and research-charter-protocol.md" \
+  || fail "antigravity missing v3 protocol references"
+
+! grep -q 'AskUserQuestion\|WebSearch' "$SKILL_DIR/references/research-charter-protocol.md" \
+  && grep -q 'ask_question' "$SKILL_DIR/references/research-charter-protocol.md" \
+  && grep -q 'search_web' "$SKILL_DIR/references/research-charter-protocol.md" \
+  && pass "antigravity research-charter-protocol.md adapts ask_question and search_web" \
+  || fail "antigravity research-charter-protocol.md tool adaptation failed"
+
+grep -q 'research-charter-protocol.md' "$SKILL_DIR/discover.md" \
+  && grep -q 'research-charter-protocol.md' "$SKILL_DIR/references/orchestrator-routing.md" \
+  && pass "antigravity discover.md and orchestrator-routing.md wire Phase -1 Research Charter" \
+  || fail "antigravity missing Research Charter wiring"
+
+[[ "$(wc -l < "$SKILL_DIR/SKILL.md" | tr -d ' ')" -le 135 ]] \
+  && pass "antigravity SKILL.md stays concise (<= 135 lines)" \
+  || fail "antigravity SKILL.md exceeded 135 lines"
+
+grep -q 'research-charter.md' "$SKILL_DIR/workflows/rsi-critic.py" \
+  && pass "antigravity rsi-critic.py loads research-charter.md" \
+  || fail "antigravity rsi-critic.py missing research-charter.md support"
+
+grep -q 'Flushed Wildcard Isolation' "$SKILL_DIR/references/swarm-protocol.md" \
+  && grep -q 'discard-local' "$SKILL_DIR/references/swarm-protocol.md" \
+  && pass "antigravity swarm-protocol.md enforces non-swarm wildcard isolation and discard-local" \
+  || fail "antigravity swarm-protocol.md missing non-swarm wildcard isolation or discard-local"
+
+grep -q 'attribution_evidence_verified' "$SKILL_DIR/workflows/rsi-critic.py" \
+  && grep -q 'structural_baseline_checked' "$SKILL_DIR/workflows/rsi-critic.py" \
+  && grep -q 'multi_lever_ablation_verified' "$SKILL_DIR/workflows/rsi-critic.py" \
+  && grep -q 'report_path' "$SKILL_DIR/workflows/rsi-critic.py" \
+  && pass "antigravity rsi-critic.py includes 10-point epistemic & multi-lever checks and report_path audit" \
+  || fail "antigravity rsi-critic.py missing 10-point checks or report_path audit"
+
+grep -q 'probe_to_prod_gaps' "$SKILL_DIR/discover.md" \
+  && grep -q 'user_approved_launch' "$SKILL_DIR/discover.md" \
+  && grep -q 'Scope Anchor' "$SKILL_DIR/reason.md" \
+  && grep -q 'material_upgrade' "$SKILL_DIR/reason.md" \
+  && grep -q 'user_approved_launch' "$SKILL_DIR/rsi.md" \
+  && grep -q 'multi_lever_ablation_verified' "$SKILL_DIR/rsi.md" \
+  && ! grep -q 'AskUserQuestion\|WebSearch' "$SKILL_DIR/discover.md" \
+  && ! grep -q 'AskUserQuestion\|WebSearch' "$SKILL_DIR/reason.md" \
+  && ! grep -q 'AskUserQuestion\|WebSearch' "$SKILL_DIR/rsi.md" \
+  && pass "antigravity discover/reason/rsi include P0-P1 gates and clean tool adaptation" \
+  || fail "antigravity discover/reason/rsi missing P0-P1 gates or tool adaptation leaked"
+
+TMP_V3_AGY=$(mktemp -d /tmp/agy-hook-v3-XXXXXX)
+mkdir -p "$TMP_V3_AGY/autoresearch/rsi-v3"
+printf '{"run_dir":"autoresearch/rsi-v3","repo_root":"%s","status":"active","execution_mode":"swarm","scope":["src/**"]}\n' "$TMP_V3_AGY" > "$TMP_V3_AGY/autoresearch/rsi-v3/rsi-manifest.json"
+touch "$TMP_V3_AGY/autoresearch/rsi-v3/.ar-active"
+printf 'iteration\tstatus\tmetric\n0\tbaseline\t0.5\n' > "$TMP_V3_AGY/autoresearch/rsi-v3/rsi-results.tsv"
+printf '{"status":"active","probes_used":5,"probe_budget":12,"local_discard_streak":5,"pivot_after":5}\n' > "$TMP_V3_AGY/autoresearch/rsi-v3/swarm-state.json"
+printf '{"stones":[{"sha":"abc"}]}\n' > "$TMP_V3_AGY/autoresearch/rsi-v3/stepping-stones.json"
+OUT=$(run_hook "iteration-context.cjs" "{\"cwd\":\"$TMP_V3_AGY\",\"invocationNum\":2}")
+assert_contains 'probes=5/12.*local_discard_streak=5.*ACTION=PIVOT_RECOMMENDED.*stepping_stones=1' "$OUT" "agy iteration-context injects probes, local_discard_streak, PIVOT_RECOMMENDED, and stepping_stones"
+rm -rf "$TMP_V3_AGY"
 
 rm -rf "$TMP_SCRIPTS"
 

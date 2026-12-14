@@ -91,7 +91,7 @@ Used for `/autoresearch:rsi` (unless Auto-Scale Guard triggers on `Iterations <=
 | **`diagnostician`** | Read-only (`inherit`) | Analyzes `last_diagnostics.json`, `rsi-results.tsv`, `sim-memory.json`, and `LEARNINGS.md` to emit a `<=400 tok` `<run_dir>/diag-digest.md` (mapping `top_error_buckets`, `P_k` IDs, concrete `case_id` samples, and `guard` margins) onto `#control`/`#debate` | Never edits files |
 | **`explorer-1..M`** | Isolated (`share` / worktree) | Proposes scoped hypotheses on `#debate` (`--write-scopes`), implements on its own worktree from `incumbent_sha`, runs fast `Verify`, submits candidate SHA via `swarm-ctl.mjs submit` | Never writes outside assigned `--write-scopes`; never runs `rsi-gate.mjs evaluate` |
 | **`wildcard`** | Isolated (`share` / worktree) | Flushed independent explorer excluded from `#debate` (`board --exclude-channel debate`). Proposes via `--channel wildcard` (enters `IMPLEMENTING` directly), undergoes periodic Wildcard Flush | Never reads `#debate` |
-| **`live-critic`** | Read-only (`inherit`) | Reviews `#debate` proposals against SIM dead-ends, Goodhart risks, and `Guard-Metric` constraints (`critique_cap = 1`) | Never edits files; never enters `#blind` |
+| **`live-critic`** | Read-only (`inherit`) | Reviews `#debate` proposals against SIM dead-ends, Goodhart risks, `Guard-Metric`, **premise-probe readiness**, and **Tiered Novelty (`param_tweak` cap=1/axis)** (`critique_cap = 1`) | Never edits files; never enters `#blind` |
 | **`evaluator`** *(optional)* | Shared host (`--shared-resource`) | Spawned when `--shared-resource` is set; serializes GPU / single-DB / port-bound `Verify` and `Confirm` runs across workers | Never invents hypotheses |
 
 #### Candidate Lifecycle (Mode A)
@@ -100,9 +100,10 @@ Used for `/autoresearch:rsi` (unless Auto-Scale Guard triggers on `Iterations <=
 PROPOSED ──(critique: approve)────────────────────────┐
    │                                                  ▼
    ├──(critique: challenge, cap=1)──► REVISED ──► IMPLEMENTING ──► FAST_VERIFY
-   │                                    │                              │
-   ├──(critique: block_cheat)──► REJECTED_CHEAT   └──(drop)──► DROPPED │
-   │                                                                   ▼
+   │                                    │                │              │
+   │                                    └──(drop)──► DROPPED   (local fail) ──► DISCARDED_LOCAL (+ SIM probe)
+   ├──(critique: block_cheat)──► REJECTED_CHEAT                         │
+   │                                                                    ▼
 wildcard ─────────────────────────(bypass #debate)──────────────► QUEUED_FOR_GATE
                                                                        │
         ┌───(base_sha != incumbent_sha)─── STALE_BASE ◄─────────────────┤
@@ -133,35 +134,45 @@ All `scripts/...` paths resolve relative to `<skill_dir>`. Pass `--slim` on writ
    ```
 2. **Propose & Critique (`#debate` vs `wildcard`)**:
    ```bash
-   # Explorer proposal (starts PROPOSED; checked for active scope_conflict):
+   # Explorer proposal (starts PROPOSED; checked for scope_conflict & param_tweak novelty):
    node <skill_dir>/scripts/swarm-ctl.mjs propose --slim \
      --state <run_dir>/swarm-state.json --worker explorer-1 --channel debate \
-     --problem-id <P_k|new> --hypothesis "<text>" --write-scopes "<glob1,glob2>" --base-sha <sha>
+     --problem-id <P_k|new> --hypothesis "<text>" --write-scopes "<glob1,glob2>" \
+     --axis <axis_name> --change-kind <structural_new|bugfix_on_prior|param_tweak> --base-sha <sha>
 
    # Wildcard proposal (starts IMPLEMENTING; excludes #debate):
    node <skill_dir>/scripts/swarm-ctl.mjs board --state <run_dir>/swarm-state.json --exclude-channel debate --since <last_seq> --limit 20
    node <skill_dir>/scripts/swarm-ctl.mjs propose --slim \
      --state <run_dir>/swarm-state.json --worker wildcard --channel wildcard \
-     --problem-id <P_k|new> --hypothesis "<text>" --write-scopes "<glob1>" --base-sha <sha>
+     --problem-id <P_k|new> --hypothesis "<text>" --write-scopes "<glob1>" \
+     --axis <axis_name> --change-kind structural_new --base-sha <sha>
 
    # Live-critic single-round review (enforces critique_cap=1):
    node <skill_dir>/scripts/swarm-ctl.mjs critique \
      --state <run_dir>/swarm-state.json --proposal <P-001> --critic live-critic \
      --verdict <challenge|approve|block_cheat> --notes "<evidence or risk>"
 
-   # Author response after challenge:
+   # Author response after challenge (revise --action drop also allowed from IMPLEMENTING):
    node <skill_dir>/scripts/swarm-ctl.mjs revise \
      --state <run_dir>/swarm-state.json --proposal <P-001> --worker explorer-1 \
      --action <implement|drop> [--notes "<text>"]
+
+   # MANDATORY on local fast-verify failure (unlocks scopes + feeds SIM + tracks pivot streak):
+   node <skill_dir>/scripts/swarm-ctl.mjs discard-local --slim \
+     --state <run_dir>/swarm-state.json --proposal <P-001> --worker explorer-1 \
+     --reason "<mechanism>" [--fast-metric <num>] [--axis <axis>] [--change-kind <kind>]
+   node <skill_dir>/scripts/rsi-gate.mjs sim record-probe \
+     --manifest <run_dir>/rsi-manifest.json --problem-id <P_k|new> \
+     --what "<hypothesis>" --reason "<mechanism>" --axis <axis> --worker explorer-1 [--metric <num>]
    ```
-3. **Fast Verify & Submit (`#submit`)**:
+3. **Fast Verify & Submit (`#submit`)** *(workers SHOULD pass `--predict-buckets` whenever `last_diagnostics.json` reports `top_error_buckets`)*:
    ```bash
    node <skill_dir>/scripts/swarm-ctl.mjs submit --slim \
      --state <run_dir>/swarm-state.json --proposal <P-001> --worker explorer-1 \
      --sha <candidate_sha> --base-sha <base_sha> --fast-metric <num> \
      [--predict-buckets "<b1,b2>"] [--description "[Hypothesis] ... | [Knob] ..."]
    ```
-4. **Coordinator Single-Writer Gate (`#submit` -> `#control`)**:
+4. **Coordinator Single-Writer Gate (`#submit` -> `#control`)** *(propagate `--predict-buckets` from the worker proposal / `last_diagnostics.json` when available)*:
    ```bash
    node <skill_dir>/scripts/swarm-ctl.mjs next-eval --slim --state <run_dir>/swarm-state.json
 
@@ -301,6 +312,7 @@ Mode C is designed for high-throughput parallel sharding and race-to-repro workf
 | **Dual-Winner / `STALE_BASE`** | `swarm-ctl.mjs next-eval` and `resolve --outcome promoted` automatically move older-base queued candidates to `STALE_BASE`. Stack valid runner-ups via `git cherry-pick <sha>` onto the new `incumbent_sha`, re-verify, and re-submit. |
 | **Squash `merge-conflict` at Gate** | Mode A-RSI `rsi-gate.mjs evaluate --from-sha` automatically runs `performRollback`, records a `merge-conflict` row in `rsi-results.tsv`, and returns `{ ok: false, status: "merge-conflict" }`. Mode A-Classic / Mode C `fix` resets cleanly (`git reset --hard HEAD`) and resolves `discarded`. |
 | **Worker Stall or Quota / Capacity Error** | Monitor/coordinator checks `swarm-ctl.mjs status --stall-sec 300`. On quota exhaustion or capacity errors, switch the waiting worker's model in place (preserving its conversation) rather than discarding its context. |
+| **Local Exploration Stall / Scope Exhaustion** | When `discard-local` / `status` returns `pivot_recommended: true` (`local_discard_streak >= 5` or `probe_budget` hit), close with `swarm-ctl.mjs close --reason pivot_scope`, summarize failure mechanisms, and escalate to `/autoresearch:discover` (references/evolution-archive-protocol.md). |
 | **Endless Debate / Token Runaway** | `critique_cap = 1` (Mode A / Mode C) or `2` (Mode B) prevents challenge loops (`critique_cap_reached` exit 3); `evaluations_used >= budget` enforces the evaluation token bucket (`budget_exhausted` exit 3); `[FOUND_REPRO]` (`close --reason found_repro`) halts redundant `debug` scouts immediately. |
 | **Shared GPU / Single-DB Contention (`--shared-resource`)** | Spawn a single `evaluator` worker (or serialize evaluation in `coordinator`) and pass `--shared-resource` to `swarm-ctl.mjs init`. Explorers only edit/commit in worktrees and queue fast-verify requests through `evaluator`. |
 | **Two Workers Editing Same Files** | `swarm-ctl.mjs propose` (in `debate`, `wildcard`, AND `pipeline` modes) checks active `PROPOSED`/`REVISED`/`IMPLEMENTING` proposals for `problem_id` or overlapping `--write-scopes` and rejects collisions with `scope_conflict` (exit 3) unless `--force` is explicit. |

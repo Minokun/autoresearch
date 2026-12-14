@@ -1,5 +1,6 @@
 'use strict';
 
+const fs = require('fs');
 const path = require('path');
 
 const {
@@ -79,6 +80,33 @@ try {
   // Append loop state info when prompt contains autoresearch command content
   if (hasArCommand(stdin.prompt || '')) {
     text += `\n\n**Loop state:** active — ${tsv.total} iterations recorded, latest row above`;
+  }
+
+  const runDir = path.dirname(tsvPath);
+  const swarmStatePath = path.join(runDir, 'swarm-state.json');
+  if (fs.existsSync(swarmStatePath)) {
+    try {
+      const ss = JSON.parse(fs.readFileSync(swarmStatePath, 'utf8'));
+      const probesUsed = Number(ss?.probes_used) || 0;
+      const probeBudget = Number(ss?.probe_budget) || 0;
+      const localStreak = Number(ss?.local_discard_streak) || 0;
+      const pivotAfter = Number(ss?.pivot_after) || 5;
+      const extras = [];
+      if (probesUsed > 0) extras.push(probeBudget > 0 ? `probes=${probesUsed}/${probeBudget}` : `probes=${probesUsed}`);
+      if (localStreak > 0) extras.push(`local_discard_streak=${localStreak}`);
+      if (ss?.status === 'active' && (localStreak >= pivotAfter || (probeBudget > 0 && probesUsed >= probeBudget))) {
+        extras.push('ACTION=PIVOT_RECOMMENDED (local exploration stalled; summarize failure mechanism and pivot scope/axis via discover)');
+      }
+      if (extras.length > 0) text += `\n${extras.join(' | ')}`;
+    } catch { /* ignore */ }
+  }
+  const stonesPath = path.join(runDir, 'stepping-stones.json');
+  if (fs.existsSync(stonesPath)) {
+    try {
+      const st = JSON.parse(fs.readFileSync(stonesPath, 'utf8'));
+      const stones = Array.isArray(st?.stones) ? st.stones : [];
+      if (stones.length > 0) text += `\nstepping_stones=${stones.length}`;
+    } catch { /* ignore */ }
   }
 
   log('iteration-context', { action: 'inject', iterationCount, tsvRows: tsv.total });

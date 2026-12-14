@@ -223,6 +223,7 @@ transform_opencode() {
       -e 's|/autoresearch:probe|/autoresearch_probe|g' \
       -e 's|/autoresearch:evals|/autoresearch_evals|g' \
       -e 's|/autoresearch:improve|/autoresearch_improve|g' \
+      -e 's|/autoresearch:discover|/autoresearch_discover|g' \
       -e 's|/autoresearch:regression|/autoresearch_regression|g' \
       -e 's|name: autoresearch:plan|name: autoresearch_plan|g' \
       -e 's|name: autoresearch:rsi|name: autoresearch_rsi|g' \
@@ -237,6 +238,7 @@ transform_opencode() {
       -e 's|name: autoresearch:probe|name: autoresearch_probe|g' \
       -e 's|name: autoresearch:evals|name: autoresearch_evals|g' \
       -e 's|name: autoresearch:improve|name: autoresearch_improve|g' \
+      -e 's|name: autoresearch:discover|name: autoresearch_discover|g' \
       -e 's|\.\./\.\./commands/autoresearch/<name>\.md|../../commands/autoresearch_<name>.md|g' \
       -e 's|\.claude/skills/|.opencode/skills/|g' \
       -e 's|\.claude/commands/|.opencode/commands/|g'
@@ -295,6 +297,7 @@ transform_codex() {
       -e 's|/autoresearch:probe|\$autoresearch probe|g' \
       -e 's|/autoresearch:evals|\$autoresearch evals|g' \
       -e 's|/autoresearch:improve|\$autoresearch improve|g' \
+      -e 's|/autoresearch:discover|\$autoresearch discover|g' \
       -e 's|/autoresearch:regression|\$autoresearch regression|g' \
       -e 's|/autoresearch|\$autoresearch|g' \
       -e 's|\.claude/skills/|skills/autoresearch/|g' \
@@ -376,6 +379,7 @@ transform_muse() {
       -e 's|/autoresearch:probe|autoresearch probe|g' \
       -e 's|/autoresearch:evals|autoresearch evals|g' \
       -e 's|/autoresearch:improve|autoresearch improve|g' \
+      -e 's|/autoresearch:discover|autoresearch discover|g' \
       -e 's|/autoresearch:regression|autoresearch regression|g' \
       -e 's|/autoresearch|autoresearch|g' \
       -e 's|@@MUSE_SKILL@@|skills/autoresearch|g'
@@ -466,6 +470,7 @@ transform_pi() {
       -e 's|/autoresearch:probe|/autoresearch_probe|g' \
       -e 's|/autoresearch:evals|/autoresearch_evals|g' \
       -e 's|/autoresearch:improve|/autoresearch_improve|g' \
+      -e 's|/autoresearch:discover|/autoresearch_discover|g' \
       -e 's|/autoresearch:regression|/autoresearch_regression|g' \
       -e 's|name: autoresearch:plan|name: autoresearch_plan|g' \
       -e 's|name: autoresearch:rsi|name: autoresearch_rsi|g' \
@@ -480,6 +485,7 @@ transform_pi() {
       -e 's|name: autoresearch:probe|name: autoresearch_probe|g' \
       -e 's|name: autoresearch:evals|name: autoresearch_evals|g' \
       -e 's|name: autoresearch:improve|name: autoresearch_improve|g' \
+      -e 's|name: autoresearch:discover|name: autoresearch_discover|g' \
       -e 's|name: autoresearch:regression|name: autoresearch_regression|g' \
       -e 's|\.claude/skills/|pi-extension/skills/|g' \
       -e 's|\.claude/commands/|pi-extension/prompts/|g' \
@@ -544,6 +550,7 @@ transform_antigravity() {
       -e 's|/autoresearch:probe|autoresearch probe|g' \
       -e 's|/autoresearch:evals|autoresearch evals|g' \
       -e 's|/autoresearch:improve|autoresearch improve|g' \
+      -e 's|/autoresearch:discover|autoresearch discover|g' \
       -e 's|/autoresearch:regression|autoresearch regression|g' \
       -e 's|/autoresearch|autoresearch|g' \
       -e 's|@@AGY_SKILL@@|skills/autoresearch|g'
@@ -617,6 +624,7 @@ transform_devin() {
       -e 's|/autoresearch:probe|/autoresearch probe|g' \
       -e 's|/autoresearch:evals|/autoresearch evals|g' \
       -e 's|/autoresearch:improve|/autoresearch improve|g' \
+      -e 's|/autoresearch:discover|/autoresearch discover|g' \
       -e 's|/autoresearch:regression|/autoresearch regression|g' \
       -e 's|@@DEVIN_SKILL@@|skills/autoresearch|g'
   }
@@ -678,6 +686,7 @@ transform_dsh() {
       -e 's|/autoresearch:probe|autoresearch probe|g' \
       -e 's|/autoresearch:evals|autoresearch evals|g' \
       -e 's|/autoresearch:improve|autoresearch improve|g' \
+      -e 's|/autoresearch:discover|autoresearch discover|g' \
       -e 's|/autoresearch:regression|autoresearch regression|g' \
       -e 's|/autoresearch|autoresearch|g' \
       -e 's|@@DSH_SKILL@@|skills/autoresearch|g'

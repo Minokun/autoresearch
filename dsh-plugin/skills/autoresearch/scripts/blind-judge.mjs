@@ -12,7 +12,7 @@ function usage() {
   console.error(
     'Usage:\n' +
     '  blind-judge.mjs prepare <candidates.json> [--seed N] [--pretty]\n' +
-    '  blind-judge.mjs tally <mapping.json> <votes.json> [--pretty]'
+    '  blind-judge.mjs tally <mapping.json> <votes.json> [--incumbent <name>] [--min-score-delta <num>] [--pretty]'
   );
   process.exit(2);
 }
@@ -74,7 +74,7 @@ function prepare(candidatesPath, seedArg) {
   return { mapping, anonymized };
 }
 
-function tally(mappingPath, votesPath) {
+function tally(mappingPath, votesPath, options = {}) {
   const mapRaw = JSON.parse(fs.readFileSync(mappingPath, 'utf8'));
   const mapping = mapRaw && typeof mapRaw.mapping === 'object' && !Array.isArray(mapRaw.mapping)
     ? mapRaw.mapping
@@ -93,9 +93,17 @@ function tally(mappingPath, votesPath) {
 
   const voteCounts = {};
   const bordaScores = {};
+  const scoreSums = {};
+  const scoreCounts = {};
+  let decisiveVotes = 0;
+  let marginalVotes = 0;
+  let hasAnyScores = false;
+
   for (const name of Object.values(mapping)) {
     voteCounts[name] = 0;
     bordaScores[name] = 0;
+    scoreSums[name] = 0;
+    scoreCounts[name] = 0;
   }
 
   const resolvedVotes = votes.map((v, idx) => {
@@ -120,11 +128,43 @@ function tally(mappingPath, votesPath) {
       });
     }
 
+    let realScores;
+    if (v && v.scores && typeof v.scores === 'object' && !Array.isArray(v.scores)) {
+      realScores = {};
+      for (const [sLabel, rawScore] of Object.entries(v.scores)) {
+        if (!Object.prototype.hasOwnProperty.call(mapping, sLabel)) {
+          throw new Error(`Vote #${idx + 1} has unknown scores label: ${sLabel}`);
+        }
+        const num = Number(rawScore);
+        if (!Number.isFinite(num)) {
+          throw new Error(`Vote #${idx + 1} has invalid score for ${sLabel}: ${rawScore}`);
+        }
+        const candName = mapping[sLabel];
+        realScores[candName] = num;
+        scoreSums[candName] = (scoreSums[candName] || 0) + num;
+        scoreCounts[candName] = (scoreCounts[candName] || 0) + 1;
+        hasAnyScores = true;
+      }
+    }
+
+    let marginClass;
+    if (v && v.margin_class !== undefined && v.margin_class !== null) {
+      const normalizedMargin = String(v.margin_class).trim().toLowerCase();
+      if (normalizedMargin !== 'decisive' && normalizedMargin !== 'marginal') {
+        throw new Error(`Vote #${idx + 1} has invalid margin_class: ${v.margin_class}`);
+      }
+      marginClass = normalizedMargin;
+      if (marginClass === 'decisive') decisiveVotes += 1;
+      else marginalVotes += 1;
+    }
+
     return {
       judge: v.judge !== undefined ? v.judge : idx + 1,
       winner_label: label,
       winner: realWinner,
-      ranking: realRanking
+      ranking: realRanking,
+      ...(realScores ? { scores: realScores } : {}),
+      ...(marginClass ? { margin_class: marginClass } : {}),
     };
   });
 
@@ -144,17 +184,61 @@ function tally(mappingPath, votesPath) {
     }
   }
 
+  let candidateScores = null;
+  if (hasAnyScores) {
+    candidateScores = {};
+    for (const cand of Object.keys(scoreCounts)) {
+      if (scoreCounts[cand] > 0) {
+        candidateScores[cand] = Number((scoreSums[cand] / scoreCounts[cand]).toFixed(3));
+      }
+    }
+  }
+
   const agreementRate = Number((maxVotes / votes.length).toFixed(3));
-  return {
+  const tie = leaders.length > 1;
+  const result = {
     winner,
-    tie: leaders.length > 1,
+    tie,
     tie_broken: tieBroken,
-    tied_candidates: leaders.length > 1 ? leaders : [],
+    tied_candidates: tie ? leaders : [],
     agreement_rate: agreementRate,
     vote_counts: voteCounts,
     borda_scores: bordaScores,
+    ...(candidateScores ? { candidate_scores: candidateScores } : {}),
     resolved_votes: resolvedVotes
   };
+
+  if (options.incumbent !== undefined && options.incumbent !== null && String(options.incumbent).trim() !== '') {
+    const incumbent = String(options.incumbent).trim();
+    const minScoreDelta = options.minScoreDelta !== undefined ? options.minScoreDelta : 3;
+    const scoreDeltaVsIncumbent = (
+      candidateScores &&
+      Object.prototype.hasOwnProperty.call(candidateScores, winner) &&
+      Object.prototype.hasOwnProperty.call(candidateScores, incumbent)
+    )
+      ? Number((candidateScores[winner] - candidateScores[incumbent]).toFixed(3))
+      : null;
+
+    let materialUpgrade = true;
+    if (winner === incumbent) {
+      materialUpgrade = false;
+    } else if (tie && leaders.includes(incumbent)) {
+      materialUpgrade = false;
+    } else if (scoreDeltaVsIncumbent !== null && scoreDeltaVsIncumbent < minScoreDelta) {
+      materialUpgrade = false;
+    } else if (marginalVotes > 0 && marginalVotes > decisiveVotes) {
+      materialUpgrade = false;
+    }
+
+    result.incumbent = incumbent;
+    result.material_upgrade = materialUpgrade;
+    result.effective_incumbent = materialUpgrade ? winner : incumbent;
+    result.score_delta_vs_incumbent = scoreDeltaVsIncumbent;
+    result.min_score_delta = minScoreDelta;
+    result.margin_votes = { decisive: decisiveVotes, marginal: marginalVotes };
+  }
+
+  return result;
 }
 
 try {
@@ -181,10 +265,16 @@ try {
     process.stdout.write(stringifyJson(prepare(positional[0], seed), pretty) + '\n');
   } else if (cmd === 'tally') {
     if (args.length < 3) usage();
+    let incumbent;
+    let minScoreDelta;
     const positional = [];
     for (let i = 1; i < args.length; i++) {
       const tok = args[i];
-      if (tok === '--pretty') prettyFlag = true;
+      if (tok === '--incumbent' && args[i + 1] !== undefined) incumbent = args[++i];
+      else if (tok.startsWith('--incumbent=')) incumbent = tok.slice('--incumbent='.length);
+      else if (tok === '--min-score-delta' && args[i + 1] !== undefined) minScoreDelta = args[++i];
+      else if (tok.startsWith('--min-score-delta=')) minScoreDelta = tok.slice('--min-score-delta='.length);
+      else if (tok === '--pretty') prettyFlag = true;
       else if (tok.startsWith('--pretty=')) {
         const v = tok.slice('--pretty='.length);
         prettyFlag = v === 'true' || v === '1';
@@ -192,8 +282,15 @@ try {
       else positional.push(tok);
     }
     if (positional.length !== 2) usage();
+    let parsedMinDelta;
+    if (minScoreDelta !== undefined) {
+      parsedMinDelta = Number(minScoreDelta);
+      if (!Number.isFinite(parsedMinDelta) || parsedMinDelta < 0) {
+        throw new Error(`Invalid --min-score-delta: ${minScoreDelta}`);
+      }
+    }
     const pretty = isPrettyEnabled(prettyFlag);
-    process.stdout.write(stringifyJson(tally(positional[0], positional[1]), pretty) + '\n');
+    process.stdout.write(stringifyJson(tally(positional[0], positional[1], { incumbent, minScoreDelta: parsedMinDelta }), pretty) + '\n');
   } else {
     usage();
   }

@@ -1,0 +1,55 @@
+# Staged Research Protocol (Heavy Track: Remote GPU, Data Construction & Architecture Replacement)
+
+Load this reference when `discover` or `Pivot` selects a breakthrough track that cannot fit inside a single 300s local code-edit commit loop (e.g., constructing pole-disjoint datasets, running remote GPU training/ablations, or swapping core model architectures).
+
+This keeps heavy multi-stage experiments inside the **same Autoresearch control plane, SIM memory, and leakage firewall** instead of dropping out to ad-hoc manual runs.
+
+---
+
+## 1. Stage Pre-Registration (`stage-ledger.json` — TS-RSI Standard)
+
+Before launching ANY stage (`Gate 0` / `Gate 1` / `Gate 2`), register it in `<run_dir>/stage-ledger.json` (lock hypothesis and criteria *before* seeing results):
+
+```json
+{
+  "stage_id": "G0_data_and_probe",
+  "hypothesis": "Pole-disjoint 1280 tile dataset + YOLOE-L open-vocab raises Oracle@0.75 >= 0.45 without oversize collapse",
+  "axis": "representation_model",
+  "dumb_baseline": { "name": "frozen_sam_e4", "metric": 0.2805 },
+  "pass_criteria": "oracle_r75 >= 0.45 AND zero_pole_overlap == true",
+  "kill_criteria": "oracle_r75 < 0.35 -> abort architecture and pivot",
+  "dataset_split_hashes": { "train_manifest_sha": "...", "search_dev_sha": "..." },
+  "compute_budget": "1x RTX 4090, <= 45 min",
+  "status": "PRE_REGISTERED"
+}
+```
+
+**Hard Rule:** Never edit `pass_criteria` or `kill_criteria` post-hoc after inspecting stage outputs.
+
+---
+
+## 2. Standard 3-Stage Heavy Gate Flow
+
+| Stage | Purpose | Cheap Falsification & Guardrails | Next Action |
+|---|---|---|---|
+| **Stage G0: Data Integrity & Smoke Probe** | Build/audit clean splits (zero entity/pole/time leakage), run minimal sanity probe on a tiny sample | Verify zero train/dev/holdout overlap hashes, confirm target branch fires (`active_branch_coverage > 0`), check dumb baseline | Pass → unlock G1; Fail → `KILL_STAGE` & fix data/assumptions first |
+| **Stage G1: Fast Subset Training / Ablation** | Train/evaluate on representative fast slice (or remote GPU node) against pre-registered `pass_criteria` | Enforce `Guard-Metric` on speed, output count, and user pain-point metrics (e.g. `oversize_rate`, `confirm_recall_50`) | Pass → unlock G2; Fail → record failure mechanism via `sim record-probe`, do NOT burn full GPU budget |
+| **Stage G2: Full Training, Multi-Slice Eval & Report Audit** | Full training + multi-slice eval across all dev domains (never touching sealed holdout until Critic passes) | Measure per-domain/per-attribute slices empirically (brightness, scale, regime, OOD lines); write `<run_dir>/stage-report.md` | Mandatory Blind Critic Audit before Holdout or Promotion |
+
+---
+
+## 3. Control-Plane & SIM Integration (Zero Lost History)
+
+1. **Sync Remote/Stage Outcomes into SIM**: After every completed stage (pass OR kill), record the concrete mechanism, hypothesis, metric, and failure/success slice evidence into `sim-memory.json` and `probe-ledger.tsv` via:
+   ```bash
+   node <skill_dir>/scripts/rsi-gate.mjs sim record-probe \
+     --manifest <run_dir>/rsi-manifest.json \
+     --problem-id <P_k|new> --what "<stage hypothesis>" --reason "<measured outcome & mechanism>" \
+     --axis "<axis>" --change-kind structural_new --metric <val> --evidence "<slice metrics>"
+   ```
+2. **Mandatory Blind Report Audit (Even Without Local Git Diff)**:
+   When a heavy stage runs remotely or changes data/weights rather than local `Scope` files (`baseline_sha == incumbent_sha`), still run `workflows/rsi-critic.py` with `report_path` pointing to `<run_dir>/stage-report.md`:
+   - Enforces **Check 8 (`attribution_evidence_verified`)**: every claimed degradation cause (e.g. "low-light vs domain OOD") must match measured slice numbers (`luminance median`, per-line counts), blocking intuition-based misdiagnosis.
+   - Enforces **Check 9 (`structural_baseline_checked`)**: verifies improvement exceeds the minimal non-LLM structural control.
+3. **One-Shot Sealed Holdout**: Only execute the sealed holdout (`rsi-gate.mjs finalize --holdout-cmd ...`) AFTER G2 passes AND the Blind Critic returns `APPROVE` (or user explicitly overrides `NEEDS_HUMAN_REVIEW`).
+4. **Handoff Between Tracks**: When a Staged Research run establishes a new model/pipeline baseline, emit `handoff.json` pointing downstream to a Quick RSI run (`autoresearch:rsi`) for fine-grained policy/post-processing evolution with `--carry-sim`.

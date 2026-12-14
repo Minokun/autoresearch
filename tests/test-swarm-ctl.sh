@@ -494,5 +494,58 @@ STALE_RES_OUT=$(node "$CTL" resolve --state "$STATE6" --candidate C-002 --outcom
 [[ "$STALE_RES_CODE" -eq 3 ]] && pass "resolve on STALE_BASE exits 3" || fail "resolve on STALE_BASE exits 3 (got $STALE_RES_CODE)"
 assert_js "$STALE_RES_OUT" 'data.ok === false && data.reason === "invalid_candidate_state" && data.state === "STALE_BASE" && typeof data.hint === "string" && data.hint.includes("worktree-sync") && data.hint.includes("--base-sha")' "resolve on STALE_BASE emits actionable hint with worktree-sync and --base-sha"
 
+printf '\n=== 14. v3 discard-local, tiered novelty gate, pivot tracking & close reasons ===\n'
+RUN7="$TMP_ROOT/run7"
+mkdir -p "$RUN7"
+OUT=$(node "$CTL" init --run-dir "$RUN7" --mode experiment --incumbent-sha base01 --incumbent-metric 0.50 --budget 6 --probe-budget 4 --pivot-after 2)
+STATE7="$RUN7/swarm-state.json"
+assert_js "$OUT" 'data.ok === true && data.state.probe_budget === 4 && data.state.pivot_after === 2 && data.state.probes_used === 0 && data.state.local_discard_streak === 0' "init sets probe_budget, pivot_after, probes_used, local_discard_streak"
+
+# 1st param_tweak on sizing axis -> allowed
+P1=$(node "$CTL" propose --state "$STATE7" --worker w1 --channel debate --problem-id P-T1 --hypothesis "tweak mult" --write-scopes "src/sizing.py" --axis sizing --change-kind param_tweak --mechanism-sig mult_125)
+assert_js "$P1" 'data.ok === true && data.proposal.axis === "sizing" && data.proposal.change_kind === "param_tweak"' "1st param_tweak proposal on axis succeeds"
+node "$CTL" critique --state "$STATE7" --proposal P-001 --critic live-critic --verdict approve --notes "ok" >/dev/null
+
+# discard-local closes IMPLEMENTING proposal, frees scope/problem, increments probes & streak
+DL1=$(node "$CTL" discard-local --state "$STATE7" --proposal P-001 --worker w1 --reason "zero gain on search" --fast-metric 0.49 --slim)
+assert_js "$DL1" 'data.ok === true && data.state === "DISCARDED_LOCAL" && data.probes_used === 1 && data.local_discard_streak === 1 && data.pivot_recommended === false' "discard-local closes IMPLEMENTING proposal and tracks streak=1"
+
+# 2nd param_tweak on same axis -> rejected (low_novelty_param_tweak)
+NT_CODE=0
+NT_OUT=$(node "$CTL" propose --state "$STATE7" --worker w1 --channel debate --problem-id P-T2 --hypothesis "another sizing tweak" --write-scopes "src/sizing.py" --axis sizing --change-kind param_tweak --mechanism-sig mult_135 2>/dev/null) || NT_CODE=$?
+[[ "$NT_CODE" -eq 3 ]] && pass "2nd param_tweak on same axis exits 3" || fail "2nd param_tweak on same axis exits 3 (got $NT_CODE)"
+assert_js "$NT_OUT" 'data.ok === false && data.reason === "low_novelty_param_tweak" && data.axis === "sizing"' "2nd param_tweak rejected with low_novelty_param_tweak"
+
+# bugfix_on_prior on same axis + freed scope/problem -> allowed even with duplicate mechanism_sig!
+P2=$(node "$CTL" propose --state "$STATE7" --worker w1 --channel debate --problem-id P-T1 --hypothesis "fix double-count reserve bug" --write-scopes "src/sizing.py" --axis sizing --change-kind bugfix_on_prior --mechanism-sig mult_125)
+assert_js "$P2" 'data.ok === true && data.proposal.id === "P-002" && data.proposal.state === "PROPOSED"' "bugfix_on_prior bypasses param_tweak cap and reuses freed scope/problem"
+node "$CTL" critique --state "$STATE7" --proposal P-002 --critic live-critic --verdict approve --notes "valid bugfix" >/dev/null
+
+# 2nd discard-local hits pivot_after=2 -> pivot_recommended: true
+DL2=$(node "$CTL" discard-local --state "$STATE7" --proposal P-002 --worker w1 --reason "still negative after bugfix")
+assert_js "$DL2" 'data.ok === true && data.local_discard_streak === 2 && data.pivot_recommended === true' "2nd discard-local triggers pivot_recommended=true"
+
+ST7=$(node "$CTL" status --state "$STATE7")
+assert_js "$ST7" 'data.probes_used === 2 && data.local_discard_streak === 2 && data.pivot_recommended === true' "status reports probe metrics and pivot_recommended"
+
+# structural_new on same axis allowed, promoted outcome resets local_discard_streak
+P3=$(node "$CTL" propose --state "$STATE7" --worker wildcard --channel wildcard --problem-id P-S1 --hypothesis "new structural gate" --write-scopes "src/sizing.py" --axis sizing --change-kind structural_new)
+assert_js "$P3" 'data.ok === true && data.proposal.state === "IMPLEMENTING"' "structural_new on same axis allowed"
+node "$CTL" submit --state "$STATE7" --proposal P-003 --worker wildcard --sha sha-s1 --base-sha base01 --fast-metric 0.65 --description "new gate" --slim >/dev/null
+node "$CTL" next-eval --state "$STATE7" --slim >/dev/null
+node "$CTL" resolve --state "$STATE7" --candidate C-001 --outcome promoted --new-incumbent-sha sha-s1 --new-metric 0.65 --slim >/dev/null
+ST7_RESET=$(node "$CTL" status --state "$STATE7")
+assert_js "$ST7_RESET" 'data.local_discard_streak === 0 && data.pivot_recommended === false' "promoted outcome resets local_discard_streak to 0"
+
+# revise --action drop works from IMPLEMENTING
+P4=$(node "$CTL" propose --state "$STATE7" --worker w2 --channel pipeline --problem-id P-D1 --hypothesis "drop test" --write-scopes "src/other.py")
+assert_js "$P4" 'data.ok === true && data.proposal.state === "IMPLEMENTING"' "pipeline propose starts IMPLEMENTING"
+DROP_IMP=$(node "$CTL" revise --state "$STATE7" --proposal P-004 --worker w2 --action drop --notes "superseded")
+assert_js "$DROP_IMP" 'data.ok === true && data.proposal.state === "DROPPED"' "revise --action drop works from IMPLEMENTING"
+
+# close --reason pivot_scope succeeds
+CL_PIV=$(node "$CTL" close --state "$STATE7" --reason pivot_scope)
+assert_js "$CL_PIV" 'data.ok === true && data.close_reason === "pivot_scope"' "close --reason pivot_scope succeeds"
+
 printf '\n=== Summary: %d/%d passed ===\n' "$PASS" "$TOTAL"
 [[ "$FAIL" -eq 0 ]]

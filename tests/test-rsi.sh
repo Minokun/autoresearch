@@ -1514,5 +1514,219 @@ assert_eq "$NEW_SHA" "$WT_HEAD" "worktree-sync advances worker worktree HEAD to 
 assert_contains '"ok":true' "$SYNC_OUT" "worktree-sync emits ok:true compact JSON"
 (cd "$R14" && node "$RSI_GATE" worktree-clean --manifest autoresearch/rsi-dual-ok/rsi-manifest.json --all >/dev/null)
 
+printf '\n=== 15. v3 sim record-probe, stepping-stone archive & brief audit integration ===\n'
+RP_OUT=$(cd "$R14" && node "$RSI_GATE" sim record-probe \
+  --manifest autoresearch/rsi-dual-ok/rsi-manifest.json \
+  --problem-id P-CUSTOM-1 \
+  --problem-name "Zero trigger fallback" \
+  --what "Test allow_511360 threshold" \
+  --reason "Triggered on 0 days in search split" \
+  --axis defensive_routing \
+  --change-kind structural_new \
+  --worker explorer-3 \
+  --files "src/mod.json" \
+  --metric 0.80 \
+  --evidence "trigger_days=0")
+assert_contains '"ok":true' "$RP_OUT" "sim record-probe exits 0 and emits ok:true"
+[[ -f "$R14/autoresearch/rsi-dual-ok/probe-ledger.tsv" ]] && pass "sim record-probe writes probe-ledger.tsv" || fail "probe-ledger.tsv missing"
+TSV_ROWS=$(grep -cv '^#' "$R14/autoresearch/rsi-dual-ok/rsi-results.tsv" | tr -d ' ')
+assert_eq "2" "$TSV_ROWS" "sim record-probe leaves rsi-results.tsv clean (header + baseline only)"
+node -e '
+const fs = require("fs");
+const sim = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+const pid = sim.aliases["P-CUSTOM-1"] || "P1";
+const prob = sim.problems.find(p => p.id === pid);
+if (!prob || !prob.attempts.some(a => a.status === "discard-local" && a.action === "probe")) process.exit(1);
+' "$R14/autoresearch/rsi-dual-ok/sim-memory.json" \
+  && pass "sim record-probe persists discard-local probe attempt into sim-memory.json" \
+  || fail "sim-memory.json missing discard-local probe attempt"
+
+# stepping-stone: guard_required check
+SS_NG_CODE=0
+SS_NG_OUT=$(cd "$R14" && node "$RSI_GATE" stepping-stone add \
+  --manifest autoresearch/rsi-dual-ok/rsi-manifest.json \
+  --sha stone01 --metric 0.78 --orthogonal-metric max_dd=-0.05 --axis risk --summary "cuts dd in half" \
+  --guard-passed false 2>/dev/null) || SS_NG_CODE=$?
+assert_eq 3 "$SS_NG_CODE" "stepping-stone add rejects --guard-passed false with exit 3"
+assert_contains '"reason":"guard_required"' "$SS_NG_OUT" "stepping-stone add returns guard_required"
+
+# stepping-stone add (4 stones across axes, check disjoint pairs and capacity)
+(cd "$R14" && node "$RSI_GATE" stepping-stone add --manifest autoresearch/rsi-dual-ok/rsi-manifest.json \
+  --sha stone01 --metric 0.78 --orthogonal-metric max_dd=-0.05 --axis risk --summary "cuts dd" --files "src/a.py" --guard-passed true >/dev/null)
+(cd "$R14" && node "$RSI_GATE" stepping-stone add --manifest autoresearch/rsi-dual-ok/rsi-manifest.json \
+  --sha stone02 --metric 0.79 --orthogonal-metric recall_75=0.44 --axis recall --summary "boosts r75" --files "src/b.py" --guard-passed true >/dev/null)
+SS_LIST=$(cd "$R14" && node "$RSI_GATE" stepping-stone list --manifest autoresearch/rsi-dual-ok/rsi-manifest.json)
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.stones_count !== 2 || !d.disjoint_pairs.some(p => p.disjoint === true)) process.exit(1);
+' "$SS_LIST" && pass "stepping-stone list computes disjoint_pairs for safe crossover" || fail "stepping-stone list failed"
+
+# dominated same-niche stone rejected
+SS_DOM_CODE=0
+(cd "$R14" && node "$RSI_GATE" stepping-stone add --manifest autoresearch/rsi-dual-ok/rsi-manifest.json \
+  --sha stone03 --metric 0.80 --orthogonal-metric max_dd=-0.08 --axis risk --summary "worse dd" --guard-passed true >/dev/null 2>&1) || SS_DOM_CODE=$?
+assert_eq 3 "$SS_DOM_CODE" "stepping-stone add rejects dominated same-niche candidate"
+
+# brief surfaces Local Probes Recorded, Stepping-Stone Archive, and Epistemic/Attribution Audit Warning
+cat > "$R14/autoresearch/rsi-dual-ok/critic-report.json" <<'EOF'
+{
+  "verdict": "NEEDS_HUMAN_REVIEW",
+  "confidence": "medium",
+  "checks": [
+    {"name": "attribution_evidence_verified", "passed": false, "evidence": "No luminance slice measured"}
+  ],
+  "findings": [],
+  "summary": "Missing empirical slice.",
+  "recommendation": "Measure pixel stats."
+}
+EOF
+(cd "$R14" && node "$RSI_GATE" brief --manifest autoresearch/rsi-dual-ok/rsi-manifest.json >/dev/null)
+BRIEF_TXT=$(cat "$R14/autoresearch/rsi-dual-ok/promotion-brief.md")
+assert_contains 'Local Probes Recorded' "$BRIEF_TXT" "brief surfaces Local Probes Recorded"
+assert_contains 'Stepping-Stone Archive' "$BRIEF_TXT" "brief surfaces Stepping-Stone Archive"
+assert_contains 'Epistemic / Attribution Audit Warning' "$BRIEF_TXT" "brief surfaces Epistemic/Attribution Audit Warning"
+
+SS_PRUNE=$(cd "$R14" && node "$RSI_GATE" stepping-stone prune --manifest autoresearch/rsi-dual-ok/rsi-manifest.json --sha stone01)
+assert_contains '"removed":1' "$SS_PRUNE" "stepping-stone prune --sha removes target stone"
+SS_PRUNE_ALL=$(cd "$R14" && node "$RSI_GATE" stepping-stone prune --manifest autoresearch/rsi-dual-ok/rsi-manifest.json --all-superseded)
+assert_contains '"ok":true' "$SS_PRUNE_ALL" "stepping-stone prune --all-superseded works as boolean flag"
+
+# 15. blind-judge.mjs materiality gate (marginal vs decisive vs incumbent-tie vs legacy)
+BJ3_CAND="$TMP_ROOT/bj3_cand.json"
+printf '{"Candidate-A":"incumbent","Candidate-B":"alt","Candidate-AB":"hybrid"}\n' > "$BJ3_CAND"
+BJ3_MAP="$TMP_ROOT/bj3_map.json"
+node "$REPO_ROOT/scripts/blind-judge.mjs" prepare "$BJ3_CAND" --seed 11 > "$BJ3_MAP"
+node -e '
+const fs = require("fs");
+const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8")).mapping;
+const rev = Object.fromEntries(Object.entries(m).map(([lbl, name]) => [name, lbl]));
+const la = rev["Candidate-A"], lb = rev["Candidate-B"], lab = rev["Candidate-AB"];
+const mkVotes = (w, scores, mc, tie) => {
+  if (tie) {
+    return [
+      { judge: 1, winner: lab, ranking: [lab, la, lb], scores: { [lab]: 93, [la]: 93, [lb]: 85 } },
+      { judge: 2, winner: la, ranking: [la, lab, lb], scores: { [lab]: 93, [la]: 93, [lb]: 85 } },
+    ];
+  }
+  return [1, 2, 3].map(j => ({
+    judge: j,
+    winner: w,
+    ranking: [w, la, lb],
+    scores,
+    margin_class: mc,
+  }));
+};
+fs.writeFileSync(process.argv[2], JSON.stringify(mkVotes(lab, { [lab]: 94, [la]: 93, [lb]: 85 }, "marginal", false)));
+fs.writeFileSync(process.argv[3], JSON.stringify(mkVotes(lab, { [lab]: 96, [la]: 91, [lb]: 85 }, "decisive", false)));
+fs.writeFileSync(process.argv[4], JSON.stringify(mkVotes(lab, {}, "marginal", true)));
+' "$BJ3_MAP" "$TMP_ROOT/bj3_marginal.json" "$TMP_ROOT/bj3_decisive.json" "$TMP_ROOT/bj3_tie.json"
+
+BJ_MARG=$(node "$REPO_ROOT/scripts/blind-judge.mjs" tally "$BJ3_MAP" "$TMP_ROOT/bj3_marginal.json" --incumbent Candidate-A --min-score-delta 3)
+BJ_DEC=$(node "$REPO_ROOT/scripts/blind-judge.mjs" tally "$BJ3_MAP" "$TMP_ROOT/bj3_decisive.json" --incumbent Candidate-A --min-score-delta 3)
+BJ_TIE=$(node "$REPO_ROOT/scripts/blind-judge.mjs" tally "$BJ3_MAP" "$TMP_ROOT/bj3_tie.json" --incumbent Candidate-A --min-score-delta 3)
+BJ_LEG=$(node "$REPO_ROOT/scripts/blind-judge.mjs" tally "$BJ3_MAP" "$TMP_ROOT/bj3_tie.json")
+node -e '
+const m = JSON.parse(process.argv[1]);
+const d = JSON.parse(process.argv[2]);
+const t = JSON.parse(process.argv[3]);
+const l = JSON.parse(process.argv[4]);
+if (m.winner !== "Candidate-AB" || m.material_upgrade !== false || m.effective_incumbent !== "Candidate-A" || m.score_delta_vs_incumbent !== 1) process.exit(1);
+if (d.winner !== "Candidate-AB" || d.material_upgrade !== true || d.effective_incumbent !== "Candidate-AB" || d.score_delta_vs_incumbent !== 5) process.exit(2);
+if (t.tie !== true || t.material_upgrade !== false || t.effective_incumbent !== "Candidate-A") process.exit(3);
+if (l.winner !== "Candidate-AB" || l.tie_broken !== "synthesized" || "material_upgrade" in l) process.exit(4);
+' "$BJ_MARG" "$BJ_DEC" "$BJ_TIE" "$BJ_LEG" \
+  && pass "blind-judge.mjs enforces materiality gate with --incumbent while preserving legacy behavior" \
+  || fail "blind-judge.mjs materiality gate check failed"
+
+# 16. rsi-gate: brief nested object rendering, claim-diff stem+value match, SIM bucket_deltas/sim_hint, and holdout guard enforcement
+R15="$TMP_ROOT/repo_r15"
+init_test_repo "$R15"
+mkdir -p "$R15/src"
+cat > "$R15/src/algo.py" <<'EOF'
+def get_config():
+    return {"mode": "baseline", "cap": 0.2}
+EOF
+cat > "$R15/eval_r15.mjs" <<'EOF'
+import fs from "node:fs";
+const src = fs.readFileSync("src/algo.py", "utf8");
+const isNew = src.includes("trend_all_weather");
+const isHoldout = process.argv.includes("--holdout");
+if (isHoldout) {
+  console.log(JSON.stringify({
+    metric: 0.90,
+    guard_metrics: { max_single_etf: isNew ? 0.251 : 0.13, by_year: { "2024": 0.11 } }
+  }));
+} else {
+  console.log(JSON.stringify({
+    metric: isNew ? 0.85 : 0.70,
+    guard_passed: true,
+    guard_metrics: { max_single_etf: isNew ? 0.21 : 0.12, by_year: { "2024": 0.09 } },
+    diagnostics: {
+      top_error_buckets: isNew
+        ? [{ bucket: "err_drag", value: 0.04 }]
+        : [{ bucket: "err_drag", value: 0.12 }, { bucket: "err_old", value: 0.08 }]
+    }
+  }));
+}
+EOF
+git -C "$R15" add -A && git -C "$R15" commit -q -m "add eval_r15"
+(cd "$R15" && node "$RSI_GATE" init \
+  --run-dir autoresearch/rsi-r15 --goal "p2 checks" --module r15 --tier L2_GATED \
+  --scope "src/**" --metric score --direction higher_is_better \
+  --verify "node eval_r15.mjs" --holdout-cmd "node eval_r15.mjs --holdout" \
+  --guard-metric "max_single_etf <= 0.25" --execution-mode auto-serial --serial-reason "test" >/dev/null)
+(cd "$R15" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r15/rsi-manifest.json --baseline >/dev/null)
+
+cat > "$R15/src/algo.py" <<'EOF'
+def get_config():
+    # adjusted defensive parameters
+    return {"mode": "trend_all_weather", "cap": 0.21}
+EOF
+EVAL15=$(cd "$R15" && node "$RSI_GATE" evaluate \
+  --manifest autoresearch/rsi-r15/rsi-manifest.json \
+  --iteration 1 --problem-id new --problem-name "all weather" --action add \
+  --description "[Hypothesis] switch mode | [Knob] def_mode=trend_all_weather")
+node -e '
+const fs = require("fs");
+const d = JSON.parse(process.argv[1]);
+if (d.status !== "keep") process.exit(1);
+if (Array.isArray(d.consistency_warnings) && d.consistency_warnings.some(w => w.type === "claim_diff_mismatch")) process.exit(2);
+if (!d.sim_hint || !d.sim_hint.includes("err_drag")) process.exit(3);
+const sim = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const att = sim.problems[0].attempts[0];
+if (!att.bucket_deltas || !att.bucket_deltas.err_drag || att.bucket_deltas.err_drag.delta !== -0.08) process.exit(4);
+if (!att.bucket_deltas.err_old || att.bucket_deltas.err_old.after !== 0 || att.bucket_deltas.err_old.inferred_zero !== true) process.exit(5);
+' "$EVAL15" "$R15/autoresearch/rsi-r15/sim-memory.json" \
+  && pass "rsi-gate stem+value knob match, non-empty SIM bucket_deltas (with value fallback), and sim_hint work" \
+  || fail "rsi-gate r15 evaluate checks failed"
+
+cat > "$R15/src/algo.py" <<'EOF'
+def get_config():
+    # adjusted defensive parameters
+    return {"mode": "trend_all_weather", "cap": 0.22}
+EOF
+EVAL15_NEG=$(cd "$R15" && node "$RSI_GATE" evaluate \
+  --manifest autoresearch/rsi-r15/rsi-manifest.json \
+  --iteration 2 --problem-id P1 --action revise \
+  --description "[Hypothesis] fake knob | [Knob] def_score=999")
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (!Array.isArray(d.consistency_warnings) || !d.consistency_warnings.some(w => w.type === "claim_diff_mismatch")) process.exit(1);
+' "$EVAL15_NEG" \
+  && pass "rsi-gate still flags fake def_score claim despite Python def keyword" \
+  || fail "rsi-gate negative def_score claim_diff_mismatch failed"
+
+FIN15=$(cd "$R15" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-r15/rsi-manifest.json --skip-baseline-holdout)
+BRIEF15=$(cat "$R15/autoresearch/rsi-r15/promotion-brief.md")
+node -e '
+const f = JSON.parse(process.argv[1]);
+const hr = f.holdout_result;
+if (!hr || hr.guard_passed !== false || hr.ok !== false) process.exit(1);
+if (!Array.isArray(hr.holdout_guard_rules) || hr.holdout_guard_rules.length !== 1 || hr.holdout_guard_rules[0].passed !== false) process.exit(2);
+' "$FIN15" \
+  && ! grep -q '\[object Object\]' "$R15/autoresearch/rsi-r15/promotion-brief.md" \
+  && assert_contains '"2024":0.11' "$BRIEF15" "brief formats nested guard_metrics without [object Object] and finalize enforces unprefixed holdout guard rules" \
+  || fail "r15 finalize/brief checks failed"
+
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

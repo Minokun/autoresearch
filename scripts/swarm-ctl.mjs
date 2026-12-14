@@ -23,12 +23,15 @@ const VALID_OUTCOMES = new Set([
   'rejected_cheat',
   'stale_base',
 ]);
+const VALID_CHANGE_KINDS = new Set(['structural_new', 'bugfix_on_prior', 'param_tweak']);
 const VALID_CLOSE_REASONS = new Set([
   'converged',
   'budget_exhausted',
   'plateau',
   'user_stop',
   'found_repro',
+  'pivot_scope',
+  'scope_exhausted',
 ]);
 const VALID_BOARD_CHANNELS = new Set([
   'control',
@@ -47,6 +50,7 @@ const TERMINAL_PROPOSAL_STATES = new Set([
   'PROMOTED',
   'DISCARDED',
   'DISCARDED_NOISE',
+  'DISCARDED_LOCAL',
   'REJECTED_CHEAT',
   'STALE_BASE',
   'DROPPED',
@@ -133,7 +137,7 @@ function summarizeBoardEvent(ev) {
 function parseArgs(argv) {
   if (argv.length === 0 || argv[0] === '--help' || argv[0] === '-h') {
     throw new CliError(
-      'Usage: swarm-ctl.mjs <init|propose|critique|revise|submit|next-eval|resolve|board|status|close|hash-files> [flags]',
+      'Usage: swarm-ctl.mjs <init|propose|critique|revise|discard-local|submit|next-eval|resolve|board|status|close|hash-files> [flags]',
       { exitCode: 2, reason: 'usage' }
     );
   }
@@ -412,6 +416,14 @@ async function cmdInit(flags) {
   }
   const budget =
     flags.budget !== undefined ? parseInteger(flags.budget, 'budget', { min: 1 }) : 20;
+  const probeBudget =
+    flags['probe-budget'] !== undefined
+      ? parseInteger(flags['probe-budget'], 'probe-budget', { min: 1 })
+      : Math.max(budget * 2, 12);
+  const pivotAfter =
+    flags['pivot-after'] !== undefined
+      ? parseInteger(flags['pivot-after'], 'pivot-after', { min: 1 })
+      : 5;
   const critiqueCap =
     flags['critique-cap'] !== undefined
       ? parseInteger(flags['critique-cap'], 'critique-cap', { min: 0 })
@@ -432,6 +444,10 @@ async function cmdInit(flags) {
       direction,
       budget,
       evaluations_used: 0,
+      probe_budget: probeBudget,
+      probes_used: 0,
+      local_discard_streak: 0,
+      pivot_after: pivotAfter,
       critique_cap: critiqueCap,
       shared_resource: sharedResource,
       next_seq: 1,
@@ -473,6 +489,17 @@ async function cmdPropose(flags) {
   const hypothesis = requireString(flags, 'hypothesis');
   const writeScopes = parseCsvList(optionalString(flags, 'write-scopes', ''));
   const explicitBaseSha = optionalString(flags, 'base-sha', undefined);
+  const axisRaw = optionalString(flags, 'axis', undefined);
+  const axis = axisRaw && axisRaw.trim() !== '' ? axisRaw.trim() : undefined;
+  const changeKindRaw = optionalString(flags, 'change-kind', undefined);
+  const changeKind = changeKindRaw && changeKindRaw.trim() !== '' ? changeKindRaw.trim() : undefined;
+  if (changeKind && !VALID_CHANGE_KINDS.has(changeKind)) {
+    throw new CliError(
+      `Invalid --change-kind "${changeKind}". Must be structural_new|bugfix_on_prior|param_tweak.`
+    );
+  }
+  const mechSigRaw = optionalString(flags, 'mechanism-sig', undefined);
+  const mechanismSig = mechSigRaw && mechSigRaw.trim() !== '' ? mechSigRaw.trim() : undefined;
   const force = Boolean(flags.force);
 
   await withLock(runDir, () => {
@@ -487,6 +514,39 @@ async function cmdPropose(flags) {
         evaluations_used: state.evaluations_used,
         budget: state.budget,
       });
+    }
+
+    if (!force && changeKind === 'param_tweak') {
+      const priorTweaks = state.proposals.filter((existing) => {
+        if (existing.state === 'DROPPED' || existing.change_kind !== 'param_tweak') return false;
+        if (axis && existing.axis === axis) return true;
+        if (!axis && writeScopes.length > 0 && Array.isArray(existing.write_scopes)) {
+          return writeScopes.some((s1) => existing.write_scopes.some((s2) => scopesOverlap(s1, s2)));
+        }
+        return false;
+      });
+      if (priorTweaks.length >= 1) {
+        reject3({
+          ok: false,
+          reason: 'low_novelty_param_tweak',
+          axis: axis || null,
+          prior_param_tweaks: priorTweaks.map((p) => p.id),
+        });
+      }
+    }
+
+    if (!force && mechanismSig && changeKind !== 'bugfix_on_prior') {
+      const dupMech = state.proposals.filter(
+        (existing) => existing.state !== 'DROPPED' && existing.mechanism_sig === mechanismSig
+      );
+      if (dupMech.length > 0) {
+        reject3({
+          ok: false,
+          reason: 'duplicate_mechanism',
+          mechanism_sig: mechanismSig,
+          conflict_with: dupMech.map((p) => p.id),
+        });
+      }
     }
 
     if (!force) {
@@ -537,6 +597,9 @@ async function cmdPropose(flags) {
       hypothesis,
       write_scopes: writeScopes,
       base_sha: baseSha,
+      ...(axis ? { axis } : {}),
+      ...(changeKind ? { change_kind: changeKind } : {}),
+      ...(mechanismSig ? { mechanism_sig: mechanismSig } : {}),
       state: initialState,
       critique_rounds: 0,
       created_at: nowIso,
@@ -551,6 +614,9 @@ async function cmdPropose(flags) {
       hypothesis,
       write_scopes: writeScopes,
       base_sha: baseSha,
+      ...(axis ? { axis } : {}),
+      ...(changeKind ? { change_kind: changeKind } : {}),
+      ...(mechanismSig ? { mechanism_sig: mechanismSig } : {}),
       state: initialState,
     });
     writeStateAtomic(statePath, state);
@@ -677,7 +743,8 @@ async function cmdRevise(flags) {
         extra: { proposal_id: proposalId },
       });
     }
-    if (proposal.state !== 'REVISED' && proposal.state !== 'PROPOSED') {
+    const allowedDrop = action === 'drop' && proposal.state === 'IMPLEMENTING';
+    if (proposal.state !== 'REVISED' && proposal.state !== 'PROPOSED' && !allowedDrop) {
       reject3({
         ok: false,
         reason: 'invalid_proposal_state',
@@ -713,6 +780,126 @@ async function cmdRevise(flags) {
     }
 
     emit({ ok: true, proposal, seq: event.seq });
+  });
+}
+
+async function cmdDiscardLocal(flags) {
+  const { statePath, runDir, boardPath } = resolvePaths(flags);
+  const proposalId = requireString(flags, 'proposal');
+  const worker = requireString(flags, 'worker');
+  const reason = requireString(flags, 'reason');
+  const fastMetric =
+    flags['fast-metric'] !== undefined
+      ? parseFiniteNumber(flags['fast-metric'], 'fast-metric')
+      : null;
+  const rawScopeHash = optionalString(flags, 'scope-hash', undefined);
+  const scopeHash =
+    rawScopeHash !== undefined && rawScopeHash.trim() !== '' ? rawScopeHash.trim() : undefined;
+  const axisRaw = optionalString(flags, 'axis', undefined);
+  const axis = axisRaw && axisRaw.trim() !== '' ? axisRaw.trim() : undefined;
+  const changeKindRaw = optionalString(flags, 'change-kind', undefined);
+  const changeKind = changeKindRaw && changeKindRaw.trim() !== '' ? changeKindRaw.trim() : undefined;
+  if (changeKind && !VALID_CHANGE_KINDS.has(changeKind)) {
+    throw new CliError(
+      `Invalid --change-kind "${changeKind}". Must be structural_new|bugfix_on_prior|param_tweak.`
+    );
+  }
+  const evidence = optionalString(flags, 'evidence', '');
+
+  await withLock(runDir, () => {
+    const state = readState(statePath);
+    if (state.status !== 'active') {
+      reject3({ ok: false, reason: 'not_active', status: state.status });
+    }
+    const proposal = state.proposals.find((p) => p.id === proposalId);
+    if (!proposal) {
+      throw new CliError(`Proposal not found: ${proposalId}`, {
+        exitCode: 2,
+        reason: 'proposal_not_found',
+        extra: { proposal_id: proposalId },
+      });
+    }
+    if (!IN_FLIGHT_PROPOSAL_STATES.has(proposal.state)) {
+      reject3({
+        ok: false,
+        reason: 'invalid_proposal_state',
+        proposal_id: proposalId,
+        state: proposal.state,
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    const resolvedAxis = axis || proposal.axis;
+    const resolvedKind = changeKind || proposal.change_kind;
+    proposal.state = 'DISCARDED_LOCAL';
+    proposal.updated_at = nowIso;
+    if (resolvedAxis && !proposal.axis) proposal.axis = resolvedAxis;
+    if (resolvedKind && !proposal.change_kind) proposal.change_kind = resolvedKind;
+    proposal.local_result = {
+      worker,
+      reason,
+      ...(fastMetric !== null ? { fast_metric: fastMetric } : {}),
+      ...(scopeHash ? { scope_hash: scopeHash } : {}),
+      ...(resolvedAxis ? { axis: resolvedAxis } : {}),
+      ...(resolvedKind ? { change_kind: resolvedKind } : {}),
+      ...(evidence ? { evidence } : {}),
+      recorded_at: nowIso,
+    };
+
+    const probeBudget =
+      Number.isInteger(state.probe_budget) && state.probe_budget > 0
+        ? state.probe_budget
+        : Math.max((state.budget || 20) * 2, 12);
+    const pivotAfter =
+      Number.isInteger(state.pivot_after) && state.pivot_after > 0 ? state.pivot_after : 5;
+    state.probe_budget = probeBudget;
+    state.pivot_after = pivotAfter;
+    state.probes_used = (Number(state.probes_used) || 0) + 1;
+    state.local_discard_streak = (Number(state.local_discard_streak) || 0) + 1;
+    const pivotRecommended =
+      state.local_discard_streak >= pivotAfter || state.probes_used >= probeBudget;
+
+    const event = appendBoardEvent(boardPath, state, 'submit', 'proposal_discarded_local', {
+      proposal_id: proposal.id,
+      problem_id: proposal.problem_id,
+      worker,
+      reason,
+      ...(fastMetric !== null ? { fast_metric: fastMetric } : {}),
+      ...(resolvedAxis ? { axis: resolvedAxis } : {}),
+      ...(resolvedKind ? { change_kind: resolvedKind } : {}),
+      ...(evidence ? { evidence } : {}),
+      probes_used: state.probes_used,
+      probe_budget: probeBudget,
+      local_discard_streak: state.local_discard_streak,
+      pivot_recommended: pivotRecommended,
+      state: proposal.state,
+    });
+    writeStateAtomic(statePath, state);
+
+    if (flags.slim) {
+      emit({
+        ok: true,
+        id: proposal.id,
+        proposal_id: proposal.id,
+        state: proposal.state,
+        probes_used: state.probes_used,
+        probe_budget: probeBudget,
+        local_discard_streak: state.local_discard_streak,
+        pivot_recommended: pivotRecommended,
+        seq: event.seq,
+      });
+      return;
+    }
+
+    emit({
+      ok: true,
+      proposal,
+      probes_used: state.probes_used,
+      probe_budget: probeBudget,
+      local_discard_streak: state.local_discard_streak,
+      pivot_recommended: pivotRecommended,
+      seq: event.seq,
+    });
   });
 }
 
@@ -1001,6 +1188,7 @@ async function cmdResolve(flags) {
         state.incumbent_metric = newMetric;
       }
       state.incumbent_sha = nextSha;
+      state.local_discard_streak = 0;
 
       for (const other of state.candidates) {
         if (other.id === candidate.id) continue;
@@ -1170,6 +1358,17 @@ async function cmdStatus(flags) {
         current_incumbent_sha: c.current_incumbent_sha || state.incumbent_sha,
       }));
 
+    const probesUsed = Number(state.probes_used) || 0;
+    const probeBudget =
+      Number.isInteger(state.probe_budget) && state.probe_budget > 0
+        ? state.probe_budget
+        : Math.max((state.budget || 20) * 2, 12);
+    const localDiscardStreak = Number(state.local_discard_streak) || 0;
+    const pivotAfter =
+      Number.isInteger(state.pivot_after) && state.pivot_after > 0 ? state.pivot_after : 5;
+    const pivotRecommended =
+      localDiscardStreak >= pivotAfter || probesUsed >= probeBudget;
+
     emit({
       ok: true,
       status: state.status,
@@ -1178,6 +1377,10 @@ async function cmdStatus(flags) {
       incumbent_metric: state.incumbent_metric,
       evaluations_used: state.evaluations_used,
       budget: state.budget,
+      probes_used: probesUsed,
+      probe_budget: probeBudget,
+      local_discard_streak: localDiscardStreak,
+      pivot_recommended: pivotRecommended,
       active_proposals: activeProposals,
       queued_candidates: queuedCandidates,
       stale_candidates: staleCandidates,
@@ -1193,7 +1396,7 @@ async function cmdClose(flags) {
   const reason = requireString(flags, 'reason');
   if (!VALID_CLOSE_REASONS.has(reason)) {
     throw new CliError(
-      `Invalid --reason "${reason}". Must be converged|budget_exhausted|plateau|user_stop|found_repro.`
+      `Invalid --reason "${reason}". Must be converged|budget_exhausted|plateau|user_stop|found_repro|pivot_scope|scope_exhausted.`
     );
   }
 
@@ -1337,6 +1540,9 @@ async function main() {
         break;
       case 'revise':
         await cmdRevise(flags);
+        break;
+      case 'discard-local':
+        await cmdDiscardLocal(flags);
         break;
       case 'submit':
         await cmdSubmit(flags);

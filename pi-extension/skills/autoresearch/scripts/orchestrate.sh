@@ -34,6 +34,11 @@ classify() {
     echo "rsi-improve"; return 0
   fi
 
+  # Empirical boundary-breaking discovery for algorithms / quant / ML / systems
+  if printf '%s' "$g" | grep -qE '(^|[^[:alnum:]_])discover([^[:alnum:]_]|$)|(挖掘缺陷|突破边界|实证挖掘|找突破)'; then
+    echo "discover-system"; return 0
+  fi
+
   # Security/hardening — above build because "secure" is higher stakes than "add"
   if printf '%s' "$g" | grep -qE '(^|[^[:alnum:]_])(security|secure|insecure|harden|vuln)|(安全|漏洞|审计|加固|渗透|鉴权)'; then
     echo "harden"; return 0
@@ -761,12 +766,14 @@ const hasHoldoutOrSplits = scannedPaths.some(p => holdoutRe.test(p));
 // Prior autoresearch state (read-only)
 const arDir = path.join(repoRoot, 'autoresearch');
 let hasLearnings = false;
+let hasPlaybook = false;
 let simModules = [];
 let recentRuns = [];
 let latestHandoff = null;
 
 if (fs.existsSync(arDir)) {
   hasLearnings = fs.existsSync(path.join(arDir, 'LEARNINGS.md'));
+  hasPlaybook = fs.existsSync(path.join(arDir, 'playbook.md'));
   const simDir = path.join(arDir, 'sim');
   if (fs.existsSync(simDir)) {
     try {
@@ -825,6 +832,7 @@ const goalSignals = {
 
 const rsiReasons = [];
 if (goalSignals.explicit_rsi) rsiReasons.push('explicit_rsi_goal');
+if (classifyHint === 'discover-system' && goalSignals.quant_or_ml_domain) rsiReasons.push('empirical_discovery_quant_ml');
 if (goalSignals.quant_or_ml_domain) rsiReasons.push('high_overfit_quant_ml_domain');
 if (evalOrBacktestFiles.length > 0 && ['evolve-system', 'optimize-metric', 'rsi-improve', 'explore', 'what-to-build'].includes(classifyHint)) {
   rsiReasons.push('existing_eval_or_backtest_harness');
@@ -841,8 +849,11 @@ switch (classifyHint) {
   case 'rsi-improve':
     suggestedPipeline = ['rsi'];
     break;
+  case 'discover-system':
+    suggestedPipeline = rsiRecommended ? ['discover', 'reason', 'plan', 'rsi'] : ['discover', 'plan', 'classic'];
+    break;
   case 'evolve-system':
-    suggestedPipeline = rsiRecommended ? ['improve', 'reason', 'plan', 'rsi'] : ['improve', 'reason', 'plan', 'classic'];
+    suggestedPipeline = rsiRecommended ? ['discover', 'reason', 'plan', 'rsi'] : ['improve', 'reason', 'plan', 'classic'];
     break;
   case 'optimize-metric':
     suggestedPipeline = rsiRecommended ? ['plan', 'rsi'] : ['plan', 'classic', 'evals'];
@@ -860,7 +871,7 @@ switch (classifyHint) {
     suggestedPipeline = ['plan', 'debug', 'fix', 'regression'];
     break;
   case 'what-to-build':
-    suggestedPipeline = rsiRecommended ? ['improve', 'plan', 'rsi'] : ['improve'];
+    suggestedPipeline = rsiRecommended ? ['discover', 'plan', 'rsi'] : ['improve'];
     break;
   case 'decide-design':
     suggestedPipeline = ['reason'];
@@ -887,11 +898,13 @@ const out = {
     has_holdout_or_splits: hasHoldoutOrSplits,
     prior_autoresearch: {
       has_learnings: hasLearnings,
+      has_playbook: hasPlaybook,
       sim_modules: simModules,
       recent_runs: recentRuns,
       latest_handoff: latestHandoff,
     },
   },
+  discovery_mode: (classifyHint === 'discover-system' || (rsiRecommended && evalOrBacktestFiles.length > 0)) ? 'discover' : 'improve',
   rsi_elevation: {
     recommended: rsiRecommended,
     reasons: rsiReasons,

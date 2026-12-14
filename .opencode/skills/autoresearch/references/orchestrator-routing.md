@@ -5,7 +5,8 @@
 | Archetype | Trigger Keywords | Mode | Preset Pipeline |
 |---|---|---|---|
 | `rsi-improve` | rsi, 自我进化, 递归改进, 递归自改进, 模块自迭代, 模块提升闭环 | loop | rsi (audit → lock → loop → critic → brief) |
-| `evolve-system` | how to improve next, next milestone, 怎么继续提升, 继续演进, 还有什么提升空间 | loop | improve, reason, plan, rsi (conditional per triage) |
+| `discover-system` | discover, 挖掘缺陷, 找突破, 突破边界, 实证挖掘, 探索新方案 | loop | discover → reason → plan → rsi (or staged-research) |
+| `evolve-system` | how to improve next, next milestone, 怎么继续提升, 继续演进, 还有什么提升空间 | loop | discover, reason, plan, rsi (improve for product/SaaS PRDs) |
 | `ship-ready` | ship, release, deploy, publish, production-ready, merge | loop | probe, debug, fix, regression, ship |
 | `optimize-metric` | improve, optimize, increase, reduce, faster, smaller, coverage, score | loop | plan, (rsi or classic loop), evals |
 | `fix-broken` | fix, broken, failing, error, crash, bug, can't run, tests fail | loop | debug, fix, regression |
@@ -28,27 +29,28 @@ Before routing any natural-language goal, inspect the workspace **read-only** (n
 
 2. **5-Dimension Triage Matrix:**
    1. **Foundation (`debug` / `fix` / `security` / `regression`)**: failing tests, crashes, lookahead/data-leakage bugs in evals/backtests, or security gaps → **always repair foundation BEFORE metric optimization**.
-   2. **Discovery (`probe` / `improve`)**: open-ended elevation ("already built M1–M3, how to improve next?"), unclear bottleneck, missing requirements or attribution → run `improve` (evidence-backed bottleneck discovery & PRDs) or `probe` (requirements interrogation) first.
+   2. **Discovery (`discover` vs `improve` / `probe`)**: open-ended elevation or unclear bottleneck → pick **`discover`** for **algorithms, quant, ML/CV, or systems** (empirical error slicing, Scope Oracle headroom, dumb structural baseline, mandatory external `WebSearch`/Wiki, contrastive probes); reserve **`improve`** for **product/SaaS** PRDs (ICP/competitor/UX/revenue); use `probe` when requirements/constraints are ambiguous.
    3. **Adversarial Debate (`reason` / `predict`)**: 2+ competing candidate directions or high-cost architecture/strategy trade-offs → run `reason` (adversarial debate + blind judges) or `predict` (pre-mortem) before editing code.
    4. **Metric & Verifier (`plan`)**: clear target direction needing validated `Scope`, `Metric`, `Direction`, `Verify`, `Confirm`, `Guard`, `Guard-Metric`, and `Holdout`.
-   5. **Execution Engine & Mandatory RSI Elevation (`rsi` vs `classic` vs `build-feature`)**:
-      - **MUST recommend `rsi`** whenever ANY holds:
-        - (a) Quant/trading, ML, algorithmic, ranking, retrieval, prompt, or heuristic domain (high overfitting, lookahead, or metric-gaming risk → needs `Confirm`/`Holdout` + SHA256 verifier lock + adversarial Critic);
-        - (b) Multi-module coupled system or milestone-based continuous evolution (benefits from SIM/CRSI cross-run memory + `Guard-Metric` guardrails);
+   5. **Execution Engine & Mandatory RSI / Staged-Research Elevation (`rsi` vs `staged-research` vs `classic`)**:
+      - **MUST recommend `rsi` (or `references/staged-research-protocol.md` when heavy remote GPU / dataset construction / architecture swaps are required)** whenever ANY holds:
+        - (a) Quant/trading, ML, algorithmic, ranking, retrieval, prompt, or heuristic domain (high overfitting, lookahead, or metric-gaming risk → needs `Confirm`/`Holdout` + SHA256 verifier lock + 10-point Critic);
+        - (b) Multi-module coupled system or milestone-based continuous evolution (benefits from SIM/CRSI cross-run memory + stepping-stone archive + `Guard-Metric` guardrails);
         - (c) High-stakes core pipeline where silent regressions are costly.
       - **Keep `classic`** only for simple, single-file, deterministic micro-optimizations with exact unit verification.
-      - **Honest `L3_BLOCKED` guard**: if mechanical verifiability (`Gate 1`) or reversible rollback (`Gate 4`) cannot yet be satisfied, do NOT fabricate a proxy metric or force `rsi` — route upstream (`improve` / `reason` / `plan` to build a clean verifier, or `build-feature` TDD ladder).
+      - **Honest `L3_BLOCKED` guard**: if mechanical verifiability (`Gate 1`) or reversible rollback (`Gate 4`) cannot yet be satisfied, do NOT fabricate a proxy metric or force `rsi` — route upstream (`discover` / `improve` / `reason` / `plan` to build a clean verifier, or `build-feature` TDD ladder).
 
-3. **Evidence-Backed Sign-Off Brief Template (Plain Language, User's Language):**
-   Present concisely before executing edits or long loops:
+3. **Expert Research Charter + Evidence-Backed Sign-Off Brief (Single Batch, User's Language):**
+   For open-ended, technical, or underspecified goals (unless smart-skipped per `references/research-charter-protocol.md` or `--no-charter`), compile the **6-Block Domain-Expert Research Charter** (translating casual user terms into domain-expert metrics, baseline, `[DEAD_END]` blacklist, pain-point guardrails, and orthogonal axes, paired with plain-language glosses) directly inside this sign-off brief:
+   - **专家研究任务书摘要 / Expert Research Charter**: domain-expert problem formulation (+ plain-language intent), verified repo baseline, extracted `[DEAD_END]` blacklist, locked pain-point guardrails/holdouts, and orthogonal breakthrough axes.
    - **现状深挖发现 / Repo Findings**: concrete modules, milestones, tests/evals/backtests, prior runs, and top bottlenecks/risks observed.
-   - **五维自主研判 / 5-Dimension Judgment**: one crisp line each for Foundation, Discovery, Debate, Metric/Verifier, and RSI Elevation (explicitly stating *why* `rsi` is or isn't required).
-   - **推荐路线（首选） / Recommended Primary Route**: single hop or staged pipeline (e.g. `improve → reason → plan → rsi`) with concrete deliverable and decision gate per stage.
-   - **备选路线 / Alternatives (1–2)**: e.g. faster shortcut (`plan → rsi`) or read-only exploration only (`improve`).
-   - **拍板确认 / User Sign-Off (`question`)**: choose Primary / Alternative / Custom; for multi-stage pipelines, choose **stage-by-stage sign-off** (default for open-ended elevation) vs **auto-advance until RSI 4-Gate & Verifier Lock sign-off**.
+   - **五维自主研判 / 5-Dimension Judgment**: one crisp line each for Foundation, Discovery, Debate, Metric/Verifier, and RSI Elevation (explicitly stating *why* `rsi`/`staged-research` is or isn't required).
+   - **推荐路线（首选） / Recommended Primary Route**: single hop or staged pipeline (e.g. `discover → reason → plan → rsi`) with concrete deliverable and decision gate per stage.
+   - **备选路线 / Alternatives (1–2)**: e.g. faster shortcut (`plan → rsi`) or read-only discovery only (`discover`).
+   - **拍板确认 / User Sign-Off (`question`)**: confirm the Research Charter + route + cadence in ONE batch (choose Primary / Alternative / Custom; stage-by-stage vs auto-advance up to RSI 4-Gate & Verifier Lock). Persist the approved charter to `<run_dir>/research-charter.md` and pass `"charter_path"` in `handoff.json`.
 
-4. **Stage-Gate Handoff to RSI (`improve` → `reason` → `plan` → `rsi`):**
-   Each hop writes `handoff.json` consumed losslessly by the next stage (`improve` `findings[]` / `experiment_seed` → `reason` `selected_direction` → `plan` `config` + `recommended_executor: "rsi"` → `rsi`). Entering `rsi` **always** enforces Phase 0 Gate 0–4 Audit, `orchestrate.sh screen-cmd`, and Phase 1 single upfront confirmation + SHA256 immutable lock.
+4. **Stage-Gate Handoff to RSI (`discover`/`improve` → `reason` → `plan` → `rsi`):**
+   Each hop writes `handoff.json` consumed losslessly by the next stage (carrying `charter_path`, `discover` / `improve` `findings[]` / `experiment_seed` → `reason` `selected_direction` → `plan` `config` + `recommended_executor: "rsi"` → `rsi`, reserving `improve` for product/SaaS PRDs). Entering `rsi` **always** enforces Phase 0 Gate 0–4 Audit, `orchestrate.sh screen-cmd`, and SHA256 immutable lock (Phase 1 `question` may be skipped only via Conditional Seamless Handoff when `user_approved_launch: true` with concrete Scope/Metric/Direction/Guard-Metric/Holdout/Verify, Gate 0–4 passes, `screen-cmd` returns `ok`, and zero material scaffolding deviations occur).
 
 ## Router Decision Table
 

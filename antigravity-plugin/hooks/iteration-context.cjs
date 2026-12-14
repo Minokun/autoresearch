@@ -127,6 +127,37 @@ try {
   }
 
   let hasAlert = false;
+  const swarmStatePath = path.join(active.dir, 'swarm-state.json');
+  if (fs.existsSync(swarmStatePath)) {
+    try {
+      const ss = JSON.parse(fs.readFileSync(swarmStatePath, 'utf8'));
+      const probesUsed = Number(ss?.probes_used) || 0;
+      const probeBudget = Number(ss?.probe_budget) || 0;
+      const localStreak = Number(ss?.local_discard_streak) || 0;
+      const pivotAfter = Number(ss?.pivot_after) || 5;
+      if (probesUsed > 0) {
+        parts.push(probeBudget > 0 ? `probes=${probesUsed}/${probeBudget}` : `probes=${probesUsed}`);
+      }
+      if (localStreak > 0) {
+        parts.push(`local_discard_streak=${localStreak}`);
+      }
+      if (ss?.status === 'active' && (localStreak >= pivotAfter || (probeBudget > 0 && probesUsed >= probeBudget))) {
+        parts.push('ACTION=PIVOT_RECOMMENDED (local exploration stalled; summarize failure mechanism and pivot scope/axis via discover)');
+        hasAlert = true;
+      }
+    } catch { /* ignore unreadable swarm-state */ }
+  }
+  const stonesPath = path.join(active.dir, 'stepping-stones.json');
+  if (fs.existsSync(stonesPath)) {
+    try {
+      const st = JSON.parse(fs.readFileSync(stonesPath, 'utf8'));
+      const stones = Array.isArray(st?.stones) ? st.stones : [];
+      if (stones.length > 0) {
+        parts.push(`stepping_stones=${stones.length}`);
+      }
+    } catch { /* ignore unreadable stepping-stones */ }
+  }
+
   if (isRsiRun) {
     const execMode = rsiManifest?.execution_mode;
     if (execMode && execMode !== 'unspecified') {

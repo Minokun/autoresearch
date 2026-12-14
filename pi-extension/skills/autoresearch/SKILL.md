@@ -1,7 +1,7 @@
 ---
 name: autoresearch
 description: "Autonomous iteration & RSI (Recursive Self-Improvement) loop: 4-gate readiness audit, immutable verifier lock, Self-Improvement Memory (SIM), modify, verify, keep/discard, and adversarial critic review against any metric"
-version: 2.3.08
+version: 2.3.09
 ---
 
 # Autoresearch — Autonomous Goal-directed Iteration
@@ -21,11 +21,12 @@ Parse the invocation in this order (first match wins):
 | `--classic` flag | Force Classic regardless of goal text |
 | `--auto` flag | Force Orchestrator regardless of goal text |
 | `rsi` keyword/subcommand or goal explicitly requesting RSI / 自我进化 / 模块提升闭环 | **RSI** — follow `/autoresearch_rsi` (4-gate audit + immutable verifier lock + SIM/CRSI + diagnostics loop + critic + brief) |
+| `discover` keyword/subcommand or explicit 挖掘缺陷 / 突破边界 / 实证挖掘 | **Discover** — follow `/autoresearch_discover` (error slicing → Oracle headroom + dumb control → external `WebSearch`/Wiki → orthogonal probes) |
 | `Metric:` or `Verify:` present | **Classic** — existing metric loop, unchanged |
 | Free-form natural-language goal, no metric/verify | **Orchestrator** — see Orchestrator section |
 | Nothing | **Setup wizard** — interactive config builder |
 
-Print a banner on every invocation: `[autoresearch] mode: classic | orchestrator | rsi | wizard`.
+Print a banner on every invocation: `[autoresearch] mode: classic | orchestrator | rsi | discover | wizard`.
 
 ## Subcommands
 
@@ -33,6 +34,7 @@ Print a banner on every invocation: `[autoresearch] mode: classic | orchestrator
 |---|---|---|
 | `/autoresearch` | Iterate against a metric: modify → verify → keep/discard | 25 |
 | `/autoresearch_rsi` | RSI/CRSI module-improvement loop: 4-gate audit → immutable verifier lock → SIM-guided diagnostics loop → adversarial critic → promotion brief | 20 |
+| `/autoresearch_discover` | Empirical boundary-breaking discovery: slice failures, check Oracle & dumb control, search papers/OSS/Wiki, run contrastive probes | N/A |
 | `/autoresearch_plan` | Convert a goal into validated Scope, Metric, Verify config | N/A |
 | `/autoresearch_debug` | Hunt bugs: hypothesize → test → falsify → repeat | 15 |
 | `/autoresearch_fix` | Crush errors one-by-one until zero remain | 20 |
@@ -67,6 +69,7 @@ The commands are user-typed only, so the model loads them from here instead of i
 | `--max-cycles N` | Orchestrator | Hard ceiling on orchestration cycles (default 50) |
 | `--classic` | Bare `/autoresearch` | Force Classic metric-loop mode |
 | `--auto` | Bare `/autoresearch` | Force Orchestrator mode |
+| `--no-charter` | Orchestrator / `discover` / `rsi` | Skip Phase -1 Expert Research Charter compilation |
 | `--no-fork` | Metric loops | Disable fork-and-flush rounds |
 | `Forks: K` | Metric loops | Branches per fork-and-flush round (default 4; 2 when Verify is slow or uses a shared resource) |
 | `Guided: R` | Metric loops | Fraction of fork branches given an Advisor-assigned experiment (default 0.5; 0 = all random) |
@@ -104,7 +107,7 @@ When `--evals` is set on any looping command:
 Activated for natural-language goals without `Metric:`/`Verify:`. Resolve `scripts/...` relative to this skill directory. Routing tables, triage matrix, brief template, `orchestrator-state.json`, and the 8 safety invariants live in `references/orchestrator-routing.md`.
 
 1. **Deep Read-Only Triage (Model-Primary, Never Regex-Blind):** run `scripts/orchestrate.sh triage "<goal>"` (advisory signal snapshot), load `references/orchestrator-routing.md`, and inspect real workspace evidence read-only (README/milestones/architecture, key modules, tests/evals/backtests, `autoresearch/LEARNINGS.md`, `autoresearch/sim/`, recent `handoff.json`). Decide from **Goal + Repo Evidence**, never bare keyword regex.
-2. **5-Dimension Judgment & Mandatory RSI Elevation Check:** weigh (a) Foundation (`debug`/`fix`/`security`), (b) Discovery (`probe`/`improve`), (c) Adversarial Debate (`reason`/`predict`), (d) Metric/Verifier (`plan`), and (e) **RSI vs Classic** (auto-elevating quant/ML/algorithmic/high-overfit/multi-module/continuous-evolution goals to `rsi`, chaining `improve`/`reason`/`plan` → `rsi` instead of unprotected Classic loops).
-3. **Evidence-Backed Sign-Off Brief (`ctx.ui`):** present concrete workspace findings, the 5-dimension judgment, the recommended pipeline (with stage gates), and 1–2 alternatives in the user's language; ask the user to approve route & cadence (step-by-step vs auto-advance up to RSI 4-Gate + Verifier Lock). Derive/dry-run any loop predicate via `screen-cmd`; stop here if `--dry-run`.
-4. **Stage Execution & `next-hop` Loop:** execute approved hops via Subcommand routing, fold `handoff.json` across hops (`improve`/`probe`/`reason` → `plan` → `rsi` or `classic`/`fix`/`regression`), run `screen-cmd` on every derived command, recompute `units`, and enforce `CONVERGED` / `PLATEAU` (via `references/fork-and-flush.md`) / `CEILING` / `BLOCKED`.
-5. **Domain & RSI protocols (load as needed):** `references/behavior-preserving-optimization.md` (perf/latency/memory), `references/algorithm-experiment-protocol.md` (ML/ranking/stochastic), `references/product-optimization-zh.md` (Chinese PRD/RICE), `references/knowledge-loop.md` (`LEARNINGS.md`), `/autoresearch_rsi` (`rsi.md`).
+2. **5-Dimension Judgment & Mandatory RSI Elevation Check:** weigh (a) Foundation (`debug`/`fix`/`security`), (b) Discovery (`discover` for algorithms/quant/ML/systems vs `improve` for product PRDs vs `probe`), (c) Adversarial Debate (`reason`/`predict`), (d) Metric/Verifier (`plan`), and (e) **RSI vs Staged-Research vs Classic** (auto-elevating quant/ML/algorithmic/high-overfit/multi-module/continuous-evolution goals to `rsi` or `references/staged-research-protocol.md`).
+3. **Expert Research Charter & Sign-Off Brief (`ctx.ui`):** for underspecified/non-expert goals (unless `--no-charter`), compile the 6-block domain-expert Research Charter (`references/research-charter-protocol.md` with plain-language gloss, repo baseline, `[DEAD_END]`s, guardrails, and orthogonal axes) merged into the same brief; present concrete workspace findings, 5-dimension judgment, recommended pipeline, and 1–2 alternatives; save approved charter to `<run_dir>/research-charter.md` (propagated via `handoff.json`). Derive/dry-run any loop predicate via `screen-cmd`; stop here if `--dry-run`.
+4. **Stage Execution & `next-hop` Loop:** execute approved hops via Subcommand routing, fold `handoff.json` across hops (`discover`/`improve`/`probe`/`reason` → `plan` → `rsi`/`staged-research`/`classic`/`fix`/`regression`), run `screen-cmd` on every derived command, recompute `units`, and enforce `CONVERGED` / `PLATEAU` (via `references/fork-and-flush.md`) / `CEILING` / `BLOCKED`.
+5. **Domain & RSI protocols (load as needed):** `references/research-charter-protocol.md` (Phase -1 Charter compiler), `references/behavior-preserving-optimization.md` (perf/latency/memory), `references/algorithm-experiment-protocol.md` (ML/ranking/stochastic), `references/evolution-archive-protocol.md` (novelty gate, stepping stones, auto-pivot, Harness² playbook), `references/staged-research-protocol.md` (remote GPU/data/arch stages), `references/product-optimization-zh.md` (Chinese PRD/RICE), `references/knowledge-loop.md` (`LEARNINGS.md`), `/autoresearch_rsi` (`rsi.md`).

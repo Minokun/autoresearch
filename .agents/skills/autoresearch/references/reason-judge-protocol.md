@@ -20,35 +20,42 @@ Round N:
 - Use `node scripts/blind-judge.mjs prepare <candidates.json>` to generate randomized labels (`Label-X`, `Label-Y`, `Label-Z`) and `node scripts/blind-judge.mjs tally <mapping.json> <votes.json>` to de-anonymize and count votes deterministically
 - Judges MUST compare and rank — "all are good" is not a valid verdict
 
+## Scope Anchor & Side-Findings Isolation
+
+- Before Round 1, define a 1-sentence `Scope Anchor` and explicit `Out-of-Scope` boundary in `task-brief.md`.
+- Discoveries outside `Scope Anchor` (e.g., unrelated repo bugs/refactors found while checking claims during an external-library evaluation) MUST be quarantined in a frozen `Side Findings` appendix in `summary.md` and NEVER injected as `[BLOCKING]` debate objections or scope expansion across rounds.
+- Evaluation/research/decision tasks default to `Iterations: 4`, `Convergence: 2` (unless explicitly overridden); open-ended architecture/design refinement keeps `Iterations: 8`, `Convergence: 3`.
+
 ## Critic Protocol
 
 The critic MUST:
-1. Identify at least 3 specific weaknesses in the candidate
-2. Provide concrete evidence for each weakness
-3. Suggest what a superior candidate would do differently
+1. Tag every weakness `[BLOCKING]` (architectural flaw, security bypass, false claim, or broken test contract within `Scope Anchor`) or `[MINOR]` (editorial phrasing, line-number nit, or minor formatting)
+2. Identify at least 3 concrete weaknesses in Round 1; in Round ≥2, report `0 [BLOCKING]` honestly when only `[MINOR]` polish remains
+3. Provide concrete evidence for each weakness and suggest what a superior candidate would do differently for `[BLOCKING]` items
 4. Rate candidate on domain-specific criteria (1-10 scale)
 5. Never compliment the candidate — role is purely adversarial
+6. **Pre-Judge Short-Circuit (Round ≥2)**: if Critic reports `0 [BLOCKING]` issues, skip Generate-B, Synthesize, and Blind Judges; keep `Candidate-A` (incumbent) and increment `convergence_count++` (`CONVERGED_NO_BLOCKING` at target).
 
 ## Judge Protocol
 
 Each judge receives:
-- Task description (identical for all judges)
-- 3 candidates with randomized labels (Label-X, Label-Y, Label-Z)
+- Task description + `Scope Anchor` (identical for all judges)
+- 3 candidates with randomized labels (Label-X, Label-Y, Label-Z; never reveal incumbent identity)
 - Evaluation criteria relevant to the domain
 
 Each judge MUST:
-1. Evaluate each candidate independently on all criteria
+1. Evaluate each candidate independently on all criteria and score each label `0–100` (`scores: {"Label-?": <0-100>, ...}`)
 2. Produce a ranking (1st, 2nd, 3rd) with reasoning
-3. Select a winner with one-paragraph justification
+3. Select a winner, classify whether `#1` vs `#2` is substantive (`margin_class: "decisive"`) or minor polish (`"marginal"`), and write a one-paragraph justification
 4. Label randomization prevents position bias
 
-Verdict: majority vote. Tie → whichever randomized label maps to the synthesized candidate (`Candidate-AB`) wins (de-anonymize label mapping before applying the tie-break).
+Verdict: majority vote. Tie → `Candidate-AB` wins ties by default; in Round ≥2 pass `--incumbent Candidate-A --min-score-delta 3` to `blind-judge.mjs tally` so marginal polish (`tie` with incumbent, `score_delta_vs_incumbent < 3`, or majority `marginal`) sets `material_upgrade: false` and holds the incumbent (`effective_incumbent: "Candidate-A"`).
 
 ## Convergence Detection
 
 | Mode | Stop Condition |
 |---|---|
-| Convergent (default) | Same incumbent wins N consecutive rounds (default N=3) |
+| Convergent (default) | Same incumbent holds N consecutive rounds (`convergence_count >= N`, including `CONVERGED_NO_BLOCKING` & `CONVERGED_MARGINAL`; default N=2 for eval/decision, N=3 for open design) |
 | Creative | Never auto-stops; runs until iteration limit |
 | Debate | Same as convergent but no synthesis step |
 
@@ -80,8 +87,7 @@ If the incumbent changes more than 5 times in the last 8 rounds → recommend ea
 
 ```
 round	timestamp	candidate_label	judge_verdict	convergence_count	description
-1	2026-05-19T00:00:00Z	Candidate-A	winner	1	Event sourcing with CQRS
-2	2026-05-19T00:05:00Z	Candidate-AB	winner	1	Hybrid: event sourcing for writes, read projections
-3	2026-05-19T00:10:00Z	Candidate-AB	winner	2	Refined hybrid with materialized views
-4	2026-05-19T00:15:00Z	Candidate-AB	winner	3	CONVERGED — same approach refined
+1	2026-05-19T00:00:00Z	Candidate-AB	winner (0.667)	1	Hybrid: event sourcing for writes, read projections
+2	2026-05-19T00:05:00Z	Candidate-A	winner (1.000)	2	Incumbent held (Candidate-A == R1 winner)
+3	2026-05-19T00:10:00Z	Candidate-AB	winner (marginal)	3	CONVERGED_MARGINAL — incumbent held (+1.0 pt < min_score_delta 3)
 ```

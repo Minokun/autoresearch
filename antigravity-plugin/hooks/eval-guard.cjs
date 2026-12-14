@@ -24,7 +24,12 @@ const CONTROL_PLANE_FILES = new Set([
   'sim-memory.json',
   'initial-untracked.json',
   'swarm-state.json',
-  'swarm-board.jsonl'
+  'swarm-board.jsonl',
+  'stepping-stones.json',
+  'probe-ledger.tsv',
+  'discovery-state.json',
+  'stage-ledger.json',
+  'research-charter.md'
 ]);
 const DEFAULT_PROTECTED_RE = /(^|[\/_-])(holdout|heldout|ground[-_]?truth|golden|eval[-_]?set|test[-_]?labels)([\/._-]|$)/i;
 
@@ -218,7 +223,11 @@ function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
   }
   if (
     relTarget === 'autoresearch/LEARNINGS.md' ||
-    (originRepoRoot && absTarget === path.join(originRepoRoot, 'autoresearch', 'LEARNINGS.md'))
+    relTarget === 'autoresearch/playbook.md' ||
+    (originRepoRoot && (
+      absTarget === path.join(originRepoRoot, 'autoresearch', 'LEARNINGS.md') ||
+      absTarget === path.join(originRepoRoot, 'autoresearch', 'playbook.md')
+    ))
   ) {
     return { decision: 'allow' };
   }
