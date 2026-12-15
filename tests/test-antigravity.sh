@@ -259,6 +259,20 @@ printf 'round\ttimestamp\tcandidate_label\tjudge_verdict\tconvergence_count\tdes
   > "$TMP_RSN/autoresearch/reason-261130-0001/reason-results.tsv"
 OUT=$(run_hook "iteration-context.cjs" "{\"cwd\":\"$TMP_RSN\",\"invocationNum\":2}")
 assert_contains 'last_iter=1 status=winner' "$OUT" "N2: iteration-context parses reason-results.tsv round/judge_verdict"
+
+printf '{"status":"IN_PROGRESS"}\n' > "$TMP_RSN/autoresearch/reason-261130-0001/handoff.json"
+OUT=$(AR_DISABLE_DEDUP=1 run_hook "iteration-context.cjs" "{\"cwd\":\"$TMP_RSN\",\"invocationNum\":2}")
+assert_contains 'last_iter=1 status=winner' "$OUT" "iteration-context: non-terminal handoff.json keeps non-RSI run active"
+OUT=$(run_hook "dangerous-cmd-block.cjs" "{\"cwd\":\"$TMP_RSN\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git push --force\"}}}")
+assert_contains '"decision":"deny"' "$OUT" "dangerous-cmd-block: non-terminal handoff.json keeps non-RSI run active"
+
+printf '{"status":"CONVERGED_NO_BLOCKING"}\n' > "$TMP_RSN/autoresearch/reason-261130-0001/handoff.json"
+OUT=$(AR_DISABLE_DEDUP=1 run_hook "iteration-context.cjs" "{\"cwd\":\"$TMP_RSN\",\"invocationNum\":2}")
+assert_eq "{}" "$OUT" "iteration-context: terminal handoff.json deactivates non-RSI run"
+
+OUT=$(run_hook "dangerous-cmd-block.cjs" "{\"cwd\":\"$TMP_RSN\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git push --force\"}}}")
+assert_eq '{"decision":"allow"}' "$OUT" "dangerous-cmd-block: terminal handoff.json deactivates non-RSI run"
+
 rm -rf "$TMP_IMP" "$TMP_RSN"
 
 OUT=$(run_hook "iteration-context.cjs" "{\"cwd\":\"$TMP_INACTIVE\",\"invocationNum\":2}")
@@ -625,6 +639,25 @@ assert_eq '{"decision":"allow"}' "$OUT" "agy eval-guard run_command: allows cano
   && grep -q "Defensive Value Erosion" "$SKILL_DIR/references/reason-judge-protocol.md" \
   && pass "antigravity bundles boundary-breaking (Axis Ω, Gate -0.5, MPES) & anti-conservatism markers" \
   || fail "antigravity missing boundary-breaking or anti-conservatism protocol markers"
+
+# Deep-research selective adaptation (M2/M3/M4) & portable tool hygiene
+! grep -rnE '\b(WebFetch|browser)\b' \
+  "$REPO_ROOT/.claude/commands/autoresearch/discover.md" \
+  "$REPO_ROOT/.claude/commands/autoresearch/improve.md" \
+  "$REPO_ROOT/.claude/skills/autoresearch/references/swarm-protocol.md" >/dev/null 2>&1 \
+  && pass "canonical discover/improve/swarm-protocol omit non-portable WebFetch/browser tokens" \
+  || fail "canonical discover/improve/swarm-protocol leaked WebFetch/browser tokens"
+
+grep -q '\[snippet-only\]' "$SKILL_DIR/discover.md" \
+  && grep -q '## Unresolved' "$SKILL_DIR/discover.md" \
+  && grep -q '\[snippet-only\]' "$SKILL_DIR/improve.md" \
+  && grep -q '## Unresolved' "$SKILL_DIR/improve.md" \
+  && grep -q 'revise --action drop' "$SKILL_DIR/improve.md" \
+  && grep -q '8–12' "$SKILL_DIR/improve.md" \
+  && grep -q 'revise --action drop' "$SKILL_DIR/references/swarm-protocol.md" \
+  && grep -q '8–12' "$SKILL_DIR/references/swarm-protocol.md" \
+  && pass "antigravity bundles deep-research selective adaptations ([snippet-only], ## Unresolved, Mode C 8-12 & drop)" \
+  || fail "antigravity missing deep-research M2/M3/M4 markers"
 
 cat > "$AGY_BASH_WS/confirm-drift.tsv" <<'EOF'
 # metric_direction: higher_is_better

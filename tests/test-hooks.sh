@@ -105,6 +105,11 @@ activate_run() {
 
 printf '\n--- Testing guards outside a run ---\n'
 
+ORIG_PWD="$PWD"
+NO_RUN_DIR="$ACTIVE_TMP/no-run-ws"
+mkdir -p "$NO_RUN_DIR"
+cd "$NO_RUN_DIR"
+
 run_hook "scout-block.cjs" '{"session_id":"no-run","tool_name":"Read","tool_input":{"file_path":"node_modules/express/index.js"}}'
 assert_exit 0 "scout-block: inactive session is not blocked"
 
@@ -122,6 +127,26 @@ assert_exit 2 "run-marker: model-loaded skill activates the guard"
 run_hook "run-marker.cjs" '{"session_id":"other-skill","tool_name":"Skill","tool_input":{"skill":"autoui"}}'
 run_hook "dangerous-cmd-block.cjs" '{"session_id":"other-skill","tool_name":"Bash","tool_input":{"command":"git push --force"}}'
 assert_exit 0 "run-marker: unrelated skill leaves guards off"
+
+# Non-RSI run with terminal handoff.json must deactivate guards immediately
+HANDOFF_WS="$ACTIVE_TMP/handoff-ws"
+mkdir -p "$HANDOFF_WS/autoresearch/reason-261215-9999"
+printf 'round\ttimestamp\tcandidate_label\tjudge_verdict\tconvergence_count\tdescription\n1\t2026-12-15T00:00:00Z\tCandidate-AB\twinner\t1\thybrid\n' \
+  > "$HANDOFF_WS/autoresearch/reason-261215-9999/reason-results.tsv"
+cd "$HANDOFF_WS"
+
+run_hook "dangerous-cmd-block.cjs" '{"session_id":"handoff-test","tool_name":"Bash","tool_input":{"command":"git push --force"}}'
+assert_exit 2 "non-RSI run without handoff.json keeps guards active"
+
+printf '{"status":"IN_PROGRESS"}\n' > "$HANDOFF_WS/autoresearch/reason-261215-9999/handoff.json"
+run_hook "dangerous-cmd-block.cjs" '{"session_id":"handoff-test","tool_name":"Bash","tool_input":{"command":"git push --force"}}'
+assert_exit 2 "non-RSI run with non-terminal handoff.json keeps guards active"
+
+printf '{"status":"CONVERGED_NO_BLOCKING"}\n' > "$HANDOFF_WS/autoresearch/reason-261215-9999/handoff.json"
+run_hook "dangerous-cmd-block.cjs" '{"session_id":"handoff-test","tool_name":"Bash","tool_input":{"command":"git push --force"}}'
+assert_exit 0 "non-RSI run with terminal handoff.json deactivates guards"
+
+cd "$ORIG_PWD"
 
 activate_run unknown
 

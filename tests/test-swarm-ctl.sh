@@ -581,5 +581,23 @@ assert_js "$CI_RES" 'data.ok === true && data.state === "PROMOTED" && data.incum
 CI_CLOSE=$(node "$CTL" close --state "$STATE_CI" --reason CONVERGED)
 assert_js "$CI_CLOSE" 'data.ok === true && data.close_reason === "converged"' "close normalizes uppercase reason"
 
+# Mode C straggler lock release: IMPLEMENTING blocks overlap with scope_conflict (exit 3), revise --action drop unlocks cleanly without mutating probes_used
+RUN_MC="$TMP_ROOT/run_mode_c_drop"
+mkdir -p "$RUN_MC"
+node "$CTL" init --run-dir "$RUN_MC" --mode pipeline --incumbent-sha basemc --critique-cap 1 >/dev/null
+STATE_MC="$RUN_MC/swarm-state.json"
+MC_P1=$(node "$CTL" propose --state "$STATE_MC" --worker scout-ux --channel pipeline --problem-id cat-ux --hypothesis "ux audit" --write-scopes "autoresearch/r1/ux.md" --base-sha basemc)
+assert_js "$MC_P1" 'data.ok === true && data.proposal.id === "P-001" && data.proposal.state === "IMPLEMENTING"' "pipeline propose puts Mode C scout directly in IMPLEMENTING"
+MC_DUP_CODE=0
+MC_DUP=$(node "$CTL" propose --state "$STATE_MC" --worker scout-ux-2 --channel pipeline --problem-id cat-ux --hypothesis "follow-up before drop" --write-scopes "autoresearch/r1/ux.md" --base-sha basemc 2>/dev/null) || MC_DUP_CODE=$?
+[[ "$MC_DUP_CODE" -eq 3 ]] && pass "overlapping pipeline propose exits 3 while scout is IMPLEMENTING" || fail "overlapping pipeline propose should exit 3 (got $MC_DUP_CODE)"
+assert_js "$MC_DUP" 'data.ok === false && data.reason === "scope_conflict"' "overlapping pipeline propose fails with scope_conflict"
+MC_DROP=$(node "$CTL" revise --state "$STATE_MC" --proposal P-001 --worker scout-ux --action drop --notes "straggler_timeout")
+assert_js "$MC_DROP" 'data.ok === true && data.proposal.state === "DROPPED"' "revise --action drop transitions Mode C scout to DROPPED"
+MC_ST=$(node "$CTL" status --state "$STATE_MC")
+assert_js "$MC_ST" 'data.probes_used === 0 && data.evaluations_used === 0' "revise --action drop preserves probes_used=0 and evaluations_used=0"
+MC_P2=$(node "$CTL" propose --state "$STATE_MC" --worker scout-ux-2 --channel pipeline --problem-id cat-ux --hypothesis "targeted follow-up" --write-scopes "autoresearch/r1/ux.md" --base-sha basemc)
+assert_js "$MC_P2" 'data.ok === true && data.proposal.id === "P-002" && data.proposal.state === "IMPLEMENTING"' "follow-up pipeline propose succeeds after revise --action drop"
+
 printf '\n=== Summary: %d/%d passed ===\n' "$PASS" "$TOTAL"
 [[ "$FAIL" -eq 0 ]]

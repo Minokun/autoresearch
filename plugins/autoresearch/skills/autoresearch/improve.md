@@ -55,7 +55,8 @@ Otherwise run `request_user_input` (single batch):
 ## Phase 2: Research Loop
 
 > **Swarm Mode (Mode C + Mode B Default-ON; `references/swarm-protocol.md`):** Unless `--no-swarm`/`--serial`/`--dry-run` or unavailable, check Auto-Scale: if `--depth shallow` or scope is 1–2 small files, print `[swarm] auto-serial: <reason>` and run Phases 2–4 serially.
-> Otherwise run Mode C (`swarm-ctl.mjs init --mode pipeline --critique-cap 1`) parallel read-only scouts across the 5 categories (`WebSearch` + codebase/Wiki/Memory) -> Mode B hostile `pre-mortem` critic before `request_user_input` -> Mode C parallel PRDs with disjoint `--write-scopes` per `prd-{feature-slug}.md` (preserving `Verification Bridge` + `experiment_seed`).
+> Otherwise run Mode C (`swarm-ctl.mjs init --mode pipeline --critique-cap 1`) parallel read-only scouts across the 5 categories (`WebSearch` + codebase/Wiki/Memory) -> close Stage 1 (`swarm-ctl.mjs close --reason converged`) -> Mode B hostile `pre-mortem` critic before `request_user_input` -> Mode C parallel PRDs with disjoint `--write-scopes` per `prd-{feature-slug}.md` (preserving `Verification Bridge` + `experiment_seed`).
+> **Mode C Scout Bounds & Straggler Lock Release (`--depth standard|deep` only):** Cap each Mode C read-only category scout at `8–12` `WebSearch`/tool steps, returning `{verified_findings[], remaining_gaps[]}` upon cap exhaustion instead of looping. Apply a per-dispatch host wall-clock timeout once majority (`>= 3/5`) scouts finish; before stopping a timed-out read-only scout or launching `<= 1` targeted follow-up pass on critical `remaining_gaps`, MUST release its `IMPLEMENTING` lock via `swarm-ctl.mjs revise --action drop` (NEVER `discard-local` or mid-flight termination of isolated editing workspaces).
 > **Red-Team Deduplication on `--chain reason`:** At ANY `--depth`, whenever `--chain` includes `reason`, **skip standalone Mode B Swarm `pre-mortem`** (avoiding double red-teaming immediately before `reason` Round 1 Critic), while keeping inline Phase 3 Step 3 `Pre-mortem & Falsification` intact.
 
 Create output directory: `autoresearch/improve-{YYMMDD}-{HHMM}/`
@@ -73,7 +74,7 @@ Write `improve-results.tsv` with header:
 **Iteration protocol (`--depth standard|deep`, 5-category breadth):**
 - Reserve first 5 iterations: one per category (forced breadth)
 - Remaining iterations: target categories with richest signal
-- Per iteration: form research question → WebSearch (plus local product/Wiki/Memory/feedback grounding when available) → synthesize → normalize to canonical insight schema → classify (new/extension/duplicate) → tag confidence (HIGH: 3+ sources, MEDIUM: 2, LOW: 1) → cross-check against codebase → log
+- Per iteration: form research question → WebSearch (plus local product/Wiki/Memory/feedback grounding when available) → synthesize → normalize to canonical insight schema → classify (new/extension/duplicate) → tag confidence (HIGH: 3+ sources with primary-source `file:line`/quote/raw output, MEDIUM: 2, LOW: 1) → cross-check against codebase → log. Tag external `WebSearch` claims lacking full primary text `[snippet-only]`, **block `[snippet-only]` claims from `HIGH` confidence** (cap at `LOW`, or `MEDIUM` only with `2+` independent corroborating artifacts), and route conflicting/missing evidence to `## Unresolved`.
 - **Saturation (`standard|deep`):** net-new insights < 2 for 3 consecutive non-reserved iterations → SATURATED, exit loop
 - Hard ceiling (Iterations flag) as infinite-loop guard
 
@@ -85,8 +86,8 @@ Write `improve-results.tsv` with header:
   4. **Iter 4 (`Competitor gaps`)**: targeted PLG/mechanism `WebSearch` + deepest bottleneck analysis.
   5. **Iter 5 (`Verification`)**: optional cross-contract check (skipped if Iter 4 saturates).
 - **Shallow saturation:** exit early as `SATURATED` if `>= 1` follow-up iteration at `iteration >= 4` yields `< 2` net-new insights.
-- **Evidence-type triangulation (`--depth shallow` confidence):** `HIGH` = verified repo `file:line` + external/telemetry evidence (or `3+` independent artifacts), `MEDIUM` = `2` distinct artifacts, `LOW` = single uncorroborated source.
-- **CJK-fair line/item bounds (no raw UTF-8 byte caps):** ban separate `findings-*.md` files; emit one consolidated `research-findings.md` (`<= 120` non-empty lines, max `3–5` insights/probe, max `15` insights total, each `<= 4` lines with `file:line`/URL + confidence).
+- **Evidence-type triangulation (`--depth shallow` confidence):** `HIGH` = verified repo `file:line` + external/telemetry evidence (or `3+` independent primary artifacts), `MEDIUM` = `2` distinct artifacts, `LOW` = single uncorroborated source. Tag snippet-only external hits `[snippet-only]` and **block them from `HIGH` confidence**.
+- **CJK-fair line/item bounds (no raw UTF-8 byte caps):** ban separate `findings-*.md` files; emit one consolidated `research-findings.md` (`<= 120` non-empty lines, max `3–5` insights/probe, max `15` insights total, each `<= 4` lines with `file:line`/URL + confidence, plus `## Unresolved` capped at `<= 5` single-line bullets inside the `120`-line ceiling whenever conflicts or gaps remain).
 - **Flag precedence:** `--seeds <categories>` overrides which probes run within the 5-iteration cap while keeping bounded outputs and `>= 1` Iter-1 external counter-prior `WebSearch` (unless every seed is a local code audit). Conflict escalation triggers (`status: "USER_INTERRUPT"`): if repo grounding fails, Iter-1 counter-prior `WebSearch` contradicts the repo's ICP/value-prop premise, or `0` improvements survive the ICP binary gate → **halt `--chain reason` auto-advance** and prompt the user to upgrade to `--depth standard` or re-scope.
 
 **Insight schema:** `{problem: 10-word canonical form, affected_persona: ICP segment, proposed_mechanism: how to address, expected_outcome: what success looks like}`
@@ -128,7 +129,7 @@ Per selected feature, write `prd-{feature-slug}.md`:
   - If the feature has a real measurable objective: emit a ready-to-run `autoresearch` seed block (`Goal`, `Scope`, `Metric`, `Direction`, `Guard`, candidate `Verify` idea).
   - If the feature is purely subjective/UI-only with no honest mechanical metric: set `measurable: false` and `recommended_route: probe -> build-feature` (never fabricate a fake `Verify:` command).
 
-Write `research-findings.md` — all insights with citations + confidence.
+Write `research-findings.md` — all insights with citations + confidence + explicit `## Unresolved` section whenever conflicting sources or missing primary evidence remain (bounded to `<= 5` single-line bullets under `--depth shallow`).
 Write `summary.md` — overview, research stats, category coverage, saturation status.
 
 ## Summary

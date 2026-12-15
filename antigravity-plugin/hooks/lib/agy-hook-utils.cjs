@@ -44,16 +44,50 @@ function realpathSafe(p) {
   }
 }
 
+const TERMINAL_HANDOFF_STATUSES = new Set([
+  'COMPLETE',
+  'CONVERGED',
+  'CONVERGED_NO_BLOCKING',
+  'CONVERGED_MARGINAL',
+  'SATURATED',
+  'BOUNDED',
+  'ERROR',
+  'CLOSED',
+  'STOPPED',
+  'ABORTED',
+  'CANCELLED',
+  'DONE',
+  'FINISHED',
+  'FAILED',
+]);
+
 function isClosedRsiDir(subdir) {
   const manifestPath = path.join(subdir, 'rsi-manifest.json');
-  if (!fs.existsSync(manifestPath)) return false;
-  try {
-    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-    if (manifest.status === 'closed' || Boolean(manifest.closed_at)) return true;
-  } catch {
-    // ignore malformed manifest
+  if (fs.existsSync(manifestPath)) {
+    try {
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      if (manifest.status === 'closed' || Boolean(manifest.closed_at)) return true;
+    } catch {
+      // ignore malformed manifest
+    }
+    if (!fs.existsSync(path.join(subdir, '.ar-active'))) return true;
+    return false;
   }
-  if (!fs.existsSync(path.join(subdir, '.ar-active'))) return true;
+
+  // Non-RSI subcommands (reason, improve, discover, probe, etc.) finish by
+  // writing handoff.json with a terminal status and have no .ar-active marker.
+  if (!fs.existsSync(path.join(subdir, '.ar-active'))) {
+    const handoffPath = path.join(subdir, 'handoff.json');
+    if (fs.existsSync(handoffPath)) {
+      try {
+        const handoff = JSON.parse(fs.readFileSync(handoffPath, 'utf8'));
+        const status = typeof handoff?.status === 'string' ? handoff.status.trim().toUpperCase() : '';
+        if (TERMINAL_HANDOFF_STATUSES.has(status)) return true;
+      } catch {
+        // ignore malformed handoff
+      }
+    }
+  }
   return false;
 }
 
