@@ -76,6 +76,20 @@ if os.path.isfile(sim_path):
     except Exception:
         sim_data = None
 
+origin_or_repo = manifest.get("origin_repo_root") or repo_root
+holdout_ledger_path = os.path.join(origin_or_repo, "autoresearch", "holdout-ledger.json")
+holdout_ledger_excerpt = "_No project-level autoresearch/holdout-ledger.json recorded._"
+if os.path.isfile(holdout_ledger_path):
+    try:
+        with open(holdout_ledger_path, "r", encoding="utf-8") as hfh:
+            hl_raw = json.load(hfh)
+        hl_str = json.dumps(hl_raw, separators=(",", ":"), sort_keys=True, ensure_ascii=False)
+        if len(hl_str) > 3000:
+            hl_str = hl_str[:3000] + "... [TRUNCATED]"
+        holdout_ledger_excerpt = hl_str
+    except Exception:
+        holdout_ledger_excerpt = "_Failed to parse holdout-ledger.json._"
+
 if baseline_sha == incumbent_sha and not report_excerpt:
     no_change = {
         "verdict": "APPROVE",
@@ -288,6 +302,7 @@ Return your audit strictly matching the JSON schema via finish.
 - Incumbent Metric: {(manifest.get('incumbent') or {}).get('metric')}
 - Verifier SHA256 Integrity OK: {verifier_integrity_ok} (tampered: {json.dumps(tampered_files, separators=(",", ":"))})
 - Git HEAD Matches Incumbent: {head_matches_incumbent} (HEAD={actual_head[:12]}, incumbent={incumbent_sha[:12]})
+- Project Holdout Consumption Ledger (`autoresearch/holdout-ledger.json`): `{holdout_ledger_excerpt}`
 - Diff Truncated: {truncated}
 
 ## Locked Evaluator Code (for detecting Goodhart exploits)

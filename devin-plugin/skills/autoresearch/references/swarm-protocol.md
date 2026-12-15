@@ -119,7 +119,7 @@ wildcard ───────────────────────�
 
 #### Exact Mode A-RSI Control-Plane Commands
 
-All `scripts/...` paths resolve relative to `<skill_dir>`. Pass `--slim` on write commands (`propose`, `submit`, `next-eval`, `resolve`) to emit minimal receipts, and pass `--since <last_seq> --limit 20` (optionally `--summary`) on `board` for incremental reads.
+All `scripts/...` paths resolve relative to `<skill_dir>`. Pass `--slim` on write commands (`propose`, `submit`, `next-eval`, `resolve`) to emit minimal receipts, and pass `--since <last_seq> --limit 20` (optionally `--summary`) on `board` for incremental reads. **Anti-Polling Rule:** do NOT spin-poll `swarm-ctl.mjs status` in tight back-to-back loops — rely on reactive board/subagent wakeup and query `status` only on state transitions or genuine stall checks.
 
 1. **Initialize Swarm + Worktrees (after `rsi-gate.mjs init` & baseline)**:
    ```bash

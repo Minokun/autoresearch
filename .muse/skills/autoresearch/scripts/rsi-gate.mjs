@@ -813,6 +813,7 @@ const SUBCOMMAND_HELP = {
     '  --protect <paths>            Extra evaluator/fixture paths to SHA256-lock',
     '  --holdout <patterns>         Holdout path/glob patterns forbidden from reads/writes',
     '  --holdout-cmd <cmd>          One-shot sealed holdout command executed only by finalize',
+    '  --holdout-id <id>            Logical holdout split ID for project-level consumption tracking',
     '  --dataset <label>            Dataset/split label for SIM provenance (default: default)',
     '  --policy <label>             Active model/policy label for SIM provenance',
     '  --carry-sim <auto|none|path> Carry prior SIM memory (default: auto)',
@@ -920,9 +921,19 @@ const SUBCOMMAND_HELP = {
     'Usage: rsi-gate.mjs stage <register|complete|status> (--manifest <path> | --run-dir <dir>) [options]',
     '',
     'Subcommands:',
-    '  register  (--manifest <path> | --run-dir <dir>) --stage-id <id> --hypothesis <text> --axis <name> --pass-criteria <expr> --kill-criteria <expr> [--dumb-baseline <val>] [--dataset-hashes <json|csv>] [--budget <text>]',
-    '  complete  (--manifest <path> | --run-dir <dir>) --stage-id <id> --outcome <PASS|KILL_STAGE> --evidence <text> [--metrics-json <json>] [--force-order]',
+    '  register  (--manifest <path> | --run-dir <dir>) --stage-id <id> --hypothesis <text> --axis <name> --pass-criteria <expr> --kill-criteria <expr> [--min-effect <expr_or_num>] [--dumb-baseline <val>] [--dataset-hashes <json|csv>] [--budget <text>]',
+    '  complete  (--manifest <path> | --run-dir <dir>) --stage-id <id> --outcome <PASS|KILL_STAGE> --evidence <text> [--observed-effect <num>] [--metrics-json <json>] [--force-order]',
     '  status    (--manifest <path> | --run-dir <dir>) [--format json|md]',
+  ],
+  holdout: [
+    'Usage: rsi-gate.mjs holdout <status|record|check> [options]',
+    '',
+    'Tracks project-level holdout split consumption in <repo>/autoresearch/holdout-ledger.json.',
+    '',
+    'Subcommands:',
+    '  status  [--holdout-id <id>] [--repo-root <dir>] [--format json|md]',
+    '  record  --holdout-id <id> [--run-dir <dir>] [--command <cmd>] [--metric <num>] [--ok <true|false>] [--notes <text>] [--repo-root <dir>]',
+    '  check   --holdout-id <id> [--max-opens 1] [--repo-root <dir>]',
   ],
   'critic-packet': [
     'Usage: rsi-gate.mjs critic-packet --manifest <path> [--max-diff-chars 40000] [--max-verifier-chars 8000] [--max-sim-chars 12000]',
@@ -940,6 +951,7 @@ const SUBCOMMAND_HELP = {
     'Options:',
     '  --manifest <path>            Path to rsi-manifest.json (required)',
     '  --holdout-cmd <cmd>          Override/supply sealed holdout command to run once',
+    '  --holdout-id <id>            Logical holdout split ID for project-level consumption tracking',
     '  --skip-holdout               Close run without running manifest.holdout_cmd',
     '  --skip-baseline-holdout      Run holdout on incumbent only without baseline comparison',
     '  --publish-sim                Publish SIM to autoresearch/sim/<module>.json if Critic & holdout pass',
@@ -969,6 +981,7 @@ function printHelp(subcmd) {
     '  sim             Manage Self-Improvement Memory: show | merge | consolidate | publish | record-probe',
     '  stepping-stone  Manage Pareto Stepping-Stone Archive (max 4): add | list | prune',
     '  stage           Manage TS-RSI stage-ledger.json: register | complete | status',
+    '  holdout         Track project-level holdout opens: status | record | check',
     '  critic-packet   Generate deterministic audit bundle for Independent Critic',
     '  brief           Generate 1-page promotion-brief.md',
     '  finalize        Execute optional paired holdout, close run, remove .ar-active, sync worktree ledger',
@@ -2538,7 +2551,7 @@ function cmdInit(argv) {
     allowedKeys: [
       'run-dir', 'goal', 'module', 'tier', 'scope', 'metric', 'direction',
       'min-delta', 'confirm-min-delta', 'verify', 'confirm', 'confirm-seeds',
-      'guard', 'guard-metric', 'protect', 'holdout', 'holdout-cmd', 'dataset',
+      'guard', 'guard-metric', 'protect', 'holdout', 'holdout-cmd', 'holdout-id', 'dataset',
       'policy', 'carry-sim', 'timeout', 'confirm-timeout', 'iterations', 'allow-dirty',
       'no-fork', 'fork-after', 'early-stop-after', 'post-fork-stop-after',
       'execution-mode', 'serial-reason',
@@ -2740,6 +2753,7 @@ function cmdInit(argv) {
     external_tool_hashes: externalToolHashes,
     holdout_patterns: holdoutPatterns,
     holdout_cmd: holdoutCmd,
+    ...(flags['holdout-id'] && String(flags['holdout-id']).trim() ? { holdout_id: String(flags['holdout-id']).trim() } : {}),
     holdout_result: null,
     initial_tracked_dirty: initialTrackedDirty,
     initial_untracked_file: initialUntrackedFile,
@@ -4712,6 +4726,261 @@ function saveStageLedgerAtomic(ledgerPath, ledger) {
   fs.renameSync(tmpPath, ledgerPath);
 }
 
+function resolveProjectRootForHoldout(explicitRepoRoot) {
+  const base = explicitRepoRoot
+    ? realpathSafe(path.resolve(explicitRepoRoot))
+    : (() => {
+        const cwd = process.cwd();
+        const topRes = runGit(['rev-parse', '--show-toplevel'], cwd);
+        return topRes.status === 0 ? realpathSafe(topRes.stdout.trim()) : realpathSafe(cwd);
+      })();
+  const origin = detectOriginRepoRoot(base);
+  return origin || base;
+}
+
+function holdoutLedgerPathForRoot(projectRoot) {
+  return path.join(projectRoot, 'autoresearch', 'holdout-ledger.json');
+}
+
+function deriveHoldoutId(manifest, holdoutCmd, explicitId) {
+  if (explicitId && String(explicitId).trim()) {
+    return String(explicitId).trim();
+  }
+  if (manifest?.holdout_id && String(manifest.holdout_id).trim()) {
+    return String(manifest.holdout_id).trim();
+  }
+  if (Array.isArray(manifest?.holdout_patterns) && manifest.holdout_patterns.length > 0) {
+    const norm = Array.from(new Set(manifest.holdout_patterns.map(toPosix).filter(Boolean))).sort();
+    if (norm.length > 0) return norm.join(',');
+  }
+  if (holdoutCmd && String(holdoutCmd).trim()) {
+    const hash = crypto.createHash('sha256').update(String(holdoutCmd).trim()).digest('hex').slice(0, 12);
+    return `cmd:${hash}`;
+  }
+  return 'default_holdout';
+}
+
+function loadHoldoutLedger(ledgerPath) {
+  if (!fs.existsSync(ledgerPath)) {
+    return {
+      exists: false,
+      ledger: {
+        schema_version: 1,
+        holdouts: {},
+      },
+    };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
+  } catch (err) {
+    die(`Failed to parse holdout-ledger.json (${ledgerPath}): ${err.message}`);
+  }
+  if (!parsed || typeof parsed !== 'object' || typeof parsed.holdouts !== 'object' || Array.isArray(parsed.holdouts)) {
+    die(`Invalid holdout-ledger.json schema in ${ledgerPath}`);
+  }
+  return {
+    exists: true,
+    ledger: {
+      schema_version: parsed.schema_version ?? 1,
+      holdouts: parsed.holdouts,
+    },
+  };
+}
+
+function saveHoldoutLedgerAtomic(ledgerPath, ledger) {
+  fs.mkdirSync(path.dirname(ledgerPath), { recursive: true });
+  const tmpPath = `${ledgerPath}.tmp.${process.pid}`;
+  fs.writeFileSync(tmpPath, JSON.stringify(ledger, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmpPath, ledgerPath);
+}
+
+function getHoldoutEntry(projectRoot, holdoutId) {
+  const ledgerPath = holdoutLedgerPathForRoot(projectRoot);
+  const { ledger } = loadHoldoutLedger(ledgerPath);
+  const entry = ledger.holdouts[holdoutId] || null;
+  return { ledgerPath, entry };
+}
+
+function recordHoldoutOpen(projectRoot, opts) {
+  const ledgerPath = holdoutLedgerPathForRoot(projectRoot);
+  const { ledger } = loadHoldoutLedger(ledgerPath);
+  const holdoutId = String(opts.holdoutId || 'default_holdout').trim();
+  const prev = ledger.holdouts[holdoutId] && typeof ledger.holdouts[holdoutId] === 'object'
+    ? ledger.holdouts[holdoutId]
+    : { holdout_id: holdoutId, opens_count: 0, degraded: false, history: [] };
+  const history = Array.isArray(prev.history) ? [...prev.history] : [];
+  const openedAt = new Date().toISOString();
+  history.push({
+    opened_at: openedAt,
+    run_dir: opts.runDir ? toPosix(opts.runDir) : null,
+    source: opts.source || 'manual',
+    ...(opts.command ? { command: String(opts.command).trim() } : {}),
+    ...(typeof opts.metric === 'number' && Number.isFinite(opts.metric) ? { metric: opts.metric } : {}),
+    ...(typeof opts.ok === 'boolean' ? { ok: opts.ok } : {}),
+    ...(opts.notes ? { notes: String(opts.notes).trim() } : {}),
+  });
+  const opensCount = history.length;
+  const degraded = opensCount >= 2;
+  const entry = {
+    holdout_id: holdoutId,
+    opens_count: opensCount,
+    degraded,
+    last_opened_at: openedAt,
+    history,
+  };
+  ledger.holdouts[holdoutId] = entry;
+  saveHoldoutLedgerAtomic(ledgerPath, ledger);
+  const priorRuns = history
+    .map((h) => h.run_dir || h.opened_at)
+    .filter(Boolean)
+    .join(', ');
+  const warning = degraded
+    ? `Adaptive holdout reuse detected: '${holdoutId}' has now been opened ${opensCount} times across runs (${priorRuns}). Statistical validity is degraded to validation-set level; rotate to a fresh untouched split before treating as a sealed holdout.`
+    : null;
+  return {
+    ledger_path: ledgerPath,
+    holdout_id: holdoutId,
+    opens_count: opensCount,
+    degraded,
+    warning,
+    entry,
+  };
+}
+
+function cmdHoldout(argv) {
+  const action = argv[0];
+  if (!action || action === '--help' || action === '-h' || action === 'help') {
+    printHelp('holdout');
+    process.exit(0);
+  }
+  if (action.startsWith('--')) {
+    die('Usage: rsi-gate.mjs holdout {status|record|check} [options]', 64);
+  }
+  const allowedByAction = {
+    status: ['holdout-id', 'repo-root', 'format'],
+    record: ['holdout-id', 'run-dir', 'command', 'metric', 'ok', 'notes', 'repo-root'],
+    check: ['holdout-id', 'max-opens', 'repo-root'],
+  };
+  if (!Object.prototype.hasOwnProperty.call(allowedByAction, action)) {
+    die(`Unknown holdout subcommand: ${action}. Expected status|record|check`, 64);
+  }
+  const flags = parseCliFlags(argv.slice(1), {
+    subcommand: `holdout ${action}`,
+    allowedKeys: allowedByAction[action],
+    booleanKeys: ['pretty', 'help'],
+  });
+  if (flags.help) {
+    printHelp('holdout');
+    process.exit(0);
+  }
+  const projectRoot = resolveProjectRootForHoldout(flags['repo-root']);
+  const ledgerPath = holdoutLedgerPathForRoot(projectRoot);
+
+  if (action === 'record') {
+    if (!flags['holdout-id']) die('--holdout-id is required for holdout record');
+    let metricVal;
+    if (flags.metric !== undefined) {
+      const n = Number(String(flags.metric).trim());
+      if (!Number.isFinite(n)) die(`Invalid --metric: ${flags.metric}`);
+      metricVal = n;
+    }
+    let okVal;
+    if (flags.ok !== undefined) {
+      const norm = String(flags.ok).trim().toLowerCase();
+      if (norm !== 'true' && norm !== 'false') die(`Invalid --ok: ${flags.ok} (must be true or false)`);
+      okVal = norm === 'true';
+    }
+    const rec = recordHoldoutOpen(projectRoot, {
+      holdoutId: String(flags['holdout-id']).trim(),
+      runDir: flags['run-dir'] ? String(flags['run-dir']).trim() : null,
+      source: 'cli',
+      command: flags.command ? String(flags.command).trim() : null,
+      metric: metricVal,
+      ok: okVal,
+      notes: flags.notes ? String(flags.notes).trim() : null,
+    });
+    emitJson({
+      ok: true,
+      action: 'record',
+      project_root: projectRoot,
+      ledger_path: rec.ledger_path,
+      holdout_id: rec.holdout_id,
+      opens_count: rec.opens_count,
+      degraded: rec.degraded,
+      ...(rec.warning ? { warning: rec.warning } : {}),
+      entry: rec.entry,
+    });
+    return;
+  }
+
+  if (action === 'check') {
+    if (!flags['holdout-id']) die('--holdout-id is required for holdout check');
+    const holdoutId = String(flags['holdout-id']).trim();
+    let maxOpens = 1;
+    if (flags['max-opens'] !== undefined) {
+      const n = Number(flags['max-opens']);
+      if (!Number.isInteger(n) || n < 1) die(`Invalid --max-opens: ${flags['max-opens']} (must be integer >= 1)`);
+      maxOpens = n;
+    }
+    const { entry } = getHoldoutEntry(projectRoot, holdoutId);
+    const opensCount = entry ? Number(entry.opens_count || 0) : 0;
+    const degraded = opensCount >= 2;
+    const withinBudget = opensCount < maxOpens;
+    const payload = {
+      ok: withinBudget,
+      action: 'check',
+      project_root: projectRoot,
+      ledger_path: ledgerPath,
+      holdout_id: holdoutId,
+      opens_count: opensCount,
+      max_opens: maxOpens,
+      degraded,
+      ...(withinBudget ? {} : {
+        reason: 'holdout_budget_exhausted',
+        warning: `Holdout '${holdoutId}' has already been opened ${opensCount} time(s) (budget=${maxOpens}). Opening it again degrades statistical independence to validation-set level.`,
+      }),
+      history: entry?.history || [],
+    };
+    emitJson(payload);
+    if (!withinBudget) process.exit(1);
+    return;
+  }
+
+  // status
+  const fmt = String(flags.format || 'json').trim().toLowerCase();
+  if (fmt !== 'json' && fmt !== 'md') {
+    die(`Invalid --format: ${flags.format} (must be json or md)`);
+  }
+  const { exists, ledger } = loadHoldoutLedger(ledgerPath);
+  const filterId = flags['holdout-id'] ? String(flags['holdout-id']).trim() : null;
+  const entries = Object.values(ledger.holdouts || {}).filter((e) => !filterId || e.holdout_id === filterId);
+  if (fmt === 'md') {
+    if (entries.length === 0) {
+      console.log('_No holdout opens recorded._');
+      return;
+    }
+    const lines = [
+      '| Holdout ID | Opens | Degraded | Last Opened | Runs |',
+      '|---|---:|---|---|---|',
+    ];
+    for (const e of entries) {
+      const runs = (e.history || []).map((h) => h.run_dir || h.source || '-').join(', ');
+      lines.push(`| \`${sanitizeTsvCell(e.holdout_id)}\` | ${e.opens_count} | ${e.degraded ? 'YES' : 'no'} | ${sanitizeTsvCell(e.last_opened_at || '-')} | ${sanitizeTsvCell(runs)} |`);
+    }
+    console.log(lines.join('\n'));
+    return;
+  }
+  emitJson({
+    ok: true,
+    exists,
+    project_root: projectRoot,
+    ledger_path: ledgerPath,
+    schema_version: ledger.schema_version,
+    holdouts: entries,
+  });
+}
+
 function parseStageDatasetHashes(raw) {
   if (raw === undefined) return null;
   const trimmed = String(raw).trim();
@@ -4752,10 +5021,10 @@ function cmdStage(argv) {
   const allowedByAction = {
     register: [
       'manifest', 'run-dir', 'stage-id', 'hypothesis', 'axis',
-      'pass-criteria', 'kill-criteria', 'dumb-baseline', 'dataset-hashes', 'budget',
+      'pass-criteria', 'kill-criteria', 'min-effect', 'dumb-baseline', 'dataset-hashes', 'budget',
     ],
     complete: [
-      'manifest', 'run-dir', 'stage-id', 'outcome', 'evidence', 'metrics-json', 'force-order',
+      'manifest', 'run-dir', 'stage-id', 'outcome', 'evidence', 'observed-effect', 'metrics-json', 'force-order',
     ],
     status: [
       'manifest', 'run-dir', 'format',
@@ -4793,12 +5062,22 @@ function cmdStage(argv) {
       die(`Stage '${stageId}' is already registered in ${ledgerPath}; refusing overwrite`, 1);
     }
 
+    let minPracticalEffect = null;
+    if (flags['min-effect'] !== undefined) {
+      const rawMin = String(flags['min-effect']).trim();
+      if (rawMin) {
+        const parsedNum = Number(rawMin);
+        minPracticalEffect = Number.isFinite(parsedNum) ? parsedNum : rawMin;
+      }
+    }
+
     const entry = {
       stage_id: stageId,
       hypothesis: String(flags.hypothesis).trim(),
       axis: String(flags.axis).trim(),
       pass_criteria: String(flags['pass-criteria']).trim(),
       kill_criteria: String(flags['kill-criteria']).trim(),
+      min_practical_effect: minPracticalEffect,
       dumb_baseline: parseStageDumbBaseline(flags['dumb-baseline']),
       dataset_split_hashes: parseStageDatasetHashes(flags['dataset-hashes']),
       compute_budget: flags.budget !== undefined ? String(flags.budget).trim() : null,
@@ -4806,6 +5085,7 @@ function cmdStage(argv) {
       registered_at: new Date().toISOString(),
       completed_at: null,
       evidence: null,
+      observed_effect: null,
       metrics: null,
     };
 
@@ -4865,6 +5145,29 @@ function cmdStage(argv) {
       }
     }
 
+    let observedEffect;
+    if (flags['observed-effect'] !== undefined) {
+      const parsedObs = Number(String(flags['observed-effect']).trim());
+      if (!Number.isFinite(parsedObs)) {
+        die(`Invalid --observed-effect: ${flags['observed-effect']}`);
+      }
+      observedEffect = parsedObs;
+    }
+
+    if (
+      outcome === 'PASS' &&
+      typeof stage.min_practical_effect === 'number' &&
+      Number.isFinite(stage.min_practical_effect) &&
+      observedEffect !== undefined &&
+      observedEffect < stage.min_practical_effect &&
+      !forceOrder
+    ) {
+      die(
+        `Minimum practical effect gate failed: observed_effect (${observedEffect}) < pre-registered min_practical_effect (${stage.min_practical_effect}). Record --outcome KILL_STAGE or pass --force-order to override.`,
+        1
+      );
+    }
+
     let parsedMetrics = undefined;
     if (flags['metrics-json'] !== undefined) {
       try {
@@ -4880,6 +5183,9 @@ function cmdStage(argv) {
     stage.status = outcome === 'PASS' ? 'PASSED' : 'KILLED';
     stage.completed_at = new Date().toISOString();
     stage.evidence = String(flags.evidence).trim();
+    if (observedEffect !== undefined) {
+      stage.observed_effect = observedEffect;
+    }
     if (parsedMetrics !== undefined) {
       stage.metrics = parsedMetrics;
     }
@@ -4915,12 +5221,14 @@ function cmdStage(argv) {
         return;
       }
       const lines = [
-        `| Stage ID | Status | Axis | Registered | Completed | Evidence |`,
-        `|---|---|---|---|---|---|`,
+        `| Stage ID | Status | Axis | Min Effect | Observed | Registered | Completed | Evidence |`,
+        `|---|---|---|---|---|---|---|---|`,
       ];
       for (const s of stages) {
+        const minEff = s.min_practical_effect !== null && s.min_practical_effect !== undefined ? String(s.min_practical_effect) : '-';
+        const obsEff = s.observed_effect !== null && s.observed_effect !== undefined ? String(s.observed_effect) : '-';
         lines.push(
-          `| \`${sanitizeTsvCell(s.stage_id)}\` | ${sanitizeTsvCell(s.status)} | \`${sanitizeTsvCell(s.axis)}\` | ${sanitizeTsvCell(s.registered_at || '-')} | ${sanitizeTsvCell(s.completed_at || '-')} | ${sanitizeTsvCell(s.evidence || '-')} |`
+          `| \`${sanitizeTsvCell(s.stage_id)}\` | ${sanitizeTsvCell(s.status)} | \`${sanitizeTsvCell(s.axis)}\` | ${sanitizeTsvCell(minEff)} | ${sanitizeTsvCell(obsEff)} | ${sanitizeTsvCell(s.registered_at || '-')} | ${sanitizeTsvCell(s.completed_at || '-')} | ${sanitizeTsvCell(s.evidence || '-')} |`
         );
       }
       console.log(lines.join('\n'));
@@ -5168,6 +5476,21 @@ function cmdCriticPacket(argv) {
   const tsvCheck = verifyTsvLedgerConsistency(manifest, parsedTsv.keptRows);
   const tsvTail = renderTsvTailForCritic(tsvPath, 30);
 
+  let holdoutLedgerStatus = null;
+  if (manifest.holdout_id || manifest.holdout_cmd || (Array.isArray(manifest.holdout_patterns) && manifest.holdout_patterns.length > 0)) {
+    const projectRoot = manifest.origin_repo_root || detectOriginRepoRoot(manifest.repo_root) || manifest.repo_root;
+    const holdoutId = deriveHoldoutId(manifest, manifest.holdout_cmd, null);
+    const { entry } = getHoldoutEntry(projectRoot, holdoutId);
+    if (entry && Number(entry.opens_count || 0) >= 1) {
+      holdoutLedgerStatus = {
+        holdout_id: holdoutId,
+        opens_count: entry.opens_count,
+        degraded: Boolean(entry.degraded),
+        prior_runs: (entry.history || []).map((h) => h.run_dir || h.opened_at).filter(Boolean),
+      };
+    }
+  }
+
   let diffStat = '';
   let diffBody = '';
   let diffTruncated = false;
@@ -5217,6 +5540,7 @@ function cmdCriticPacket(argv) {
     tampered_files: tamperedFiles,
     tsv_integrity_ok: tsvCheck.ok,
     tsv_integrity_warnings: tsvCheck.warnings,
+    ...(holdoutLedgerStatus ? { holdout_ledger_status: holdoutLedgerStatus } : {}),
     verifier_sources: verifierSources,
     anti_gaming_warnings: antiGamingWarnings,
     tsv_tail: tsvTail,
@@ -5373,6 +5697,10 @@ function generateBrief(manifest, opts = {}) {
         }
       } else if (hr.baseline && hr.baseline.skipped) {
         linesOut.push(`- **Baseline Holdout**: skipped (\`${hr.baseline.reason || 'unavailable'}\`)`);
+      }
+      if (hr.holdout_ledger && hr.holdout_ledger.degraded) {
+        linesOut.push('');
+        linesOut.push(`> **Adaptive Holdout Reuse Warning**: ${hr.holdout_ledger.warning}`);
       }
     }
   }
@@ -5622,7 +5950,7 @@ function getChangedFilesForBaseline(baseSha, incSha, repoRoot) {
 function cmdFinalize(argv) {
   const flags = parseCliFlags(argv, {
     subcommand: 'finalize',
-    allowedKeys: ['manifest', 'holdout-cmd', 'skip-holdout', 'skip-baseline-holdout', 'publish-sim', 'sync-to', 'force'],
+    allowedKeys: ['manifest', 'holdout-cmd', 'holdout-id', 'skip-holdout', 'skip-baseline-holdout', 'publish-sim', 'sync-to', 'force'],
   });
   if (flags.help) {
     printHelp('finalize');
@@ -5744,11 +6072,28 @@ function cmdFinalize(argv) {
         holdoutRegression = Boolean(baselineHoldout.ok && incHoldout.ok && holdoutDelta < 0);
       }
 
+      const projectRoot = manifest.origin_repo_root || detectOriginRepoRoot(manifest.repo_root) || manifest.repo_root;
+      const holdoutId = deriveHoldoutId(manifest, holdoutCmd, flags['holdout-id']);
+      const ledgerRec = recordHoldoutOpen(projectRoot, {
+        holdoutId,
+        runDir: manifest.run_dir,
+        source: 'finalize',
+        command: holdoutCmd,
+        metric: incHoldout.metric,
+        ok: incHoldout.ok,
+      });
+
       manifest.holdout_result = {
         executed_at: nowIso,
         ...incHoldout,
         ...(baselineHoldout ? { baseline: baselineHoldout } : {}),
         ...(holdoutDelta !== null ? { delta: holdoutDelta, regression: holdoutRegression } : {}),
+        holdout_ledger: {
+          holdout_id: ledgerRec.holdout_id,
+          opens_count: ledgerRec.opens_count,
+          degraded: ledgerRec.degraded,
+          ...(ledgerRec.warning ? { warning: ledgerRec.warning } : {}),
+        },
       };
     }
   }
@@ -5795,12 +6140,17 @@ function cmdFinalize(argv) {
     syncedTo = destRunDir;
   }
 
+  const holdoutReuseWarning = manifest.holdout_result?.holdout_ledger?.degraded
+    ? manifest.holdout_result.holdout_ledger.warning
+    : null;
+
   emitJson({
     ok: true,
     status: manifest.status,
     closed_at: manifest.closed_at,
     active_marker_removed: !fs.existsSync(activePath),
     holdout_result: manifest.holdout_result || null,
+    ...(holdoutReuseWarning ? { holdout_reuse_warning: holdoutReuseWarning } : {}),
     brief_path: briefRes.brief_path,
     ...(simPublished ? { sim_published: simPublished } : {
       sim_publish_recommended: simPublishEligible,
@@ -5860,6 +6210,9 @@ switch (subcmd) {
   case 'stage':
     cmdStage(rest);
     break;
+  case 'holdout':
+    cmdHoldout(rest);
+    break;
   case 'critic-packet':
     cmdCriticPacket(rest);
     break;
@@ -5870,5 +6223,5 @@ switch (subcmd) {
     cmdFinalize(rest);
     break;
   default:
-    die('Usage: rsi-gate.mjs {init|check-scope|rollback|evaluate|fork-prep|worktree-prep|worktree-sync|worktree-clean|sim|stepping-stone|stage|critic-packet|brief|finalize} [options]', 64);
+    die('Usage: rsi-gate.mjs {init|check-scope|rollback|evaluate|fork-prep|worktree-prep|worktree-sync|worktree-clean|sim|stepping-stone|stage|holdout|critic-packet|brief|finalize} [options]', 64);
 }

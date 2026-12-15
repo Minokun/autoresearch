@@ -17,7 +17,7 @@ Round N:
 - Each agent (Author-A, Critic, Author-B, Synthesizer, Judges) runs COLD START — never simulate all 5 roles in one shared conversation when subagent delegation is available (`invoke_subagent` in Antigravity / `Agent` in Claude Code)
 - No shared session state between agents — prevents sycophancy
 - Agents receive ONLY: task description + relevant candidate(s) + critique
-- Use `node scripts/blind-judge.mjs prepare <candidates.json>` to generate randomized labels (`Label-X`, `Label-Y`, `Label-Z`) and `node scripts/blind-judge.mjs tally <mapping.json> <votes.json>` to de-anonymize and count votes deterministically
+- Use `node scripts/blind-judge.mjs prepare --cand Candidate-A=... --out-mapping <mapping.json> --out-packet <packet.md>` (or `<candidates.json>`) to generate randomized labels (`Label-X`, `Label-Y`, `Label-Z`) and packet Markdown in one command, and `node scripts/blind-judge.mjs tally <mapping.json> <votes.json> [--append-tsv <reason-results.tsv> --round N --convergence-count K]` to de-anonymize, count votes, and append TSV deterministically
 - Judges MUST compare and rank — "all are good" is not a valid verdict
 
 ## Scope Anchor & Side-Findings Isolation
@@ -29,7 +29,7 @@ Round N:
 ## Critic Protocol
 
 The critic MUST:
-1. Tag every weakness `[BLOCKING]` (architectural flaw, security bypass, false claim, or broken test contract within `Scope Anchor`) or `[MINOR]` (editorial phrasing, line-number nit, or minor formatting)
+1. Tag every weakness `[BLOCKING]` (architectural flaw, security bypass, false claim, broken test contract within `Scope Anchor`, OR **Defensive Value Erosion** under `Domain: product` / `core_differentiators[]` where a verified core differentiator is buried/omitted merely to dodge overclaim risk instead of using honest dual-track framing) or `[MINOR]` (editorial phrasing, line-number nit, or minor formatting)
 2. Identify at least 3 concrete weaknesses in Round 1; in Round ≥2, report `0 [BLOCKING]` honestly when only `[MINOR]` polish remains
 3. Provide concrete evidence for each weakness and suggest what a superior candidate would do differently for `[BLOCKING]` items
 4. Rate candidate on domain-specific criteria (1-10 scale)
@@ -68,7 +68,7 @@ If the incumbent changes more than 5 times in the last 8 rounds → recommend ea
 | Domain | Criteria |
 |---|---|
 | Software architecture | Scalability, maintainability, performance, security, simplicity |
-| Product strategy | Market fit, feasibility, differentiation, risk, timeline |
+| Product strategy | Market fit, feasibility, differentiation & differentiator preservation (honest dual-track framing without hiding real strengths), risk, timeline |
 | Business decision | ROI, risk, alignment, resource requirements, reversibility |
 | Security approach | Coverage, false positive rate, practicality, compliance |
 | Research hypothesis | Testability, novelty, evidence support, explanatory power |

@@ -22,9 +22,11 @@ Reference protocol for upgrading casual, brief, or non-expert user requests into
 
 Never execute unscreened code during Charter compilation. Build the Charter in 3 rapid steps ("read-only" applies strictly to repository source code and sealed holdouts — ALWAYS write `<run_dir>/research-charter.md` and discovery artifacts):
 
-1. **Repo & History Grounding (Read-Only)**:
+1. **Repo, History & Oracle Pre-Audit (`Gate -0.5` — Read-Only, Never Presume Baseline Innocence)**:
    - Inspect core entrypoints, eval/backtest harnesses, split definitions (`search` / `confirm` / `holdout`), recent run summaries, `autoresearch/LEARNINGS.md`, `autoresearch/sim/*.json`, and `autoresearch/playbook.md`.
    - Extract exact current baseline metrics, observed bottlenecks/ceilings, and every prior `[DEAD_END]` so nothing already falsified is ever re-run.
+   - **Pre-Existing Baseline & Oracle Audit (`Gate -0.5`)**: Before trusting existing repo baseline numbers or fast evaluators, spot-check upstream dataset/label/evaluator integrity (for quant: delisted/defaulted survivorship, maturity/redemption lookahead, point-in-time ratings, split/dividend continuity; for CV/ML: whether offline cached proxy proposals/embeddings sit downstream of planned code edits, label noise, entity leakage). Flag any discovered defect immediately instead of chasing gains on a tainted oracle.
+   - **Hard Constraints vs. Breakable Soft Shell Split**: Explicitly separate **True Hard Constraints** (real capital, risk, latency, live trading/deployment physics, and the user's ultimate objective) from the **Inherited Soft Shell** (current sleeve structure, rebalance cadence, modeling family, legacy asset universe, or local cache schema). Treat the soft shell as explicitly replaceable whenever `SCOPE_EXHAUSTED` or higher-ceiling paradigms appear.
 2. **Domain Identification & Expert Reframing**:
    - Classify the domain (`Quant / Portfolio / Trading / Microstructure`, `CV / Detection / Segmentation`, `ML / LLM / Retrieval`, `Systems / Performance`, or `General Engineering`).
    - If the domain matches `Quant / Portfolio / Trading` or `CV / Detection / ML`, read `references/domain-anti-goodhart.md` and persist applicable failure traps and `Guard-Metric` rules into `<run_dir>/research-charter.md` Sections 4 & 6 (so `rsi-critic` automatically audits them with zero inline bloat).
@@ -41,22 +43,27 @@ Never execute unscreened code during Charter compilation. Build the Charter in 3
 
 ## 2. Grounded Baseline & Observed Ceiling (当前基线与已知瓶颈)
 - **Verified Baseline**: <exact metrics, splits, cost/latency assumptions from repo artifacts>
+- **Baseline / Oracle Audit (`Gate -0.5`)**: <verified clean vs. defects found in existing panel/evaluator/cache>
 - **Observed Ceiling / Unresolved Gaps**: <measured ceilings or structural gaps>
 
 ## 3. Hard `[DEAD_END]` Blacklist (严禁重复踩坑清单)
 - <list every falsified heuristic/direction from LEARNINGS.md / SIM / prior runs>
 
 ## 4. Non-Negotiable Domain Guardrails & Leakage Firewall (不可退化底线与防泄漏铁律)
+- **True Hard Constraints (Immutable)**: <real-world capital/risk/latency/live physics bounds and the user's ultimate objective>
+- **Inherited Soft Shell (Explicitly Breakable)**: <current sleeve topology, rebalance cadence, modeling family, legacy asset pool, or local cache schema — replaceable when `SCOPE_EXHAUSTED` or higher-ceiling paradigms exist>
 - **Pain-Point Floor Metrics**: <user's explicit pain points locked into Guard-Metric, e.g. recall, oversize_rate, max_dd>
-- **Causality / Split Isolation**: <sealed holdouts NEVER touched during discovery/tuning; strict T-1 / leakage rules>
+- **Causality / Split Isolation**: <sealed holdouts NEVER touched during discovery/tuning; track cross-run opens in `autoresearch/holdout-ledger.json`; strict T-1 / leakage rules>
 - **Anti-Pre-Baking Rule**: <no pre-wired toggle cages in Phase 1 before probing>
 
 ## 5. Orthogonal Breakthrough Axes & External Search Targets (正交破界方向与检索靶点)
-- **Axis 1–4**: <3–4 genuinely orthogonal structural axes + >=1 counter-prior hypothesis>
-- **External Search Targets**: <concrete arXiv / OSS / local Wiki queries to break LLM prior>
+- **Axis 1–3**: <genuinely orthogonal structural axes + >=1 counter-prior hypothesis>
+- **Axis Ω (Greenfield Clean-Slate Paradigm)**: <at least one blank-slate route built strictly from True Hard Constraints, ignoring the incumbent soft shell (e.g., standalone sub-engine, different cadence, model replacement, or expanded tool/data boundary)>
+- **External Search Targets**: <concrete non-incumbent arXiv / OSS / cross-domain / local Wiki queries to break LLM prior>
 
 ## 6. Success Criteria, Kill Thresholds & Execution Route (成败标准、淘汰线与执行路线)
 - **Route**: <discover -> reason -> plan -> rsi | staged-research>
+- **Minimum Practical Effect Size (MPES)**: <minimum net gain required to justify added data/maintenance/operational complexity before running heavy G2 stress grids>
 - **Pass / Kill Bars**: <exact probe falsification bar and promotion bar>
 ```
 

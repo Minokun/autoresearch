@@ -33,7 +33,8 @@ const CONTROL_PLANE_FILES = new Set([
   'probe-ledger.tsv',
   'discovery-state.json',
   'stage-ledger.json',
-  'research-charter.md'
+  'research-charter.md',
+  'holdout-ledger.json'
 ]);
 const DEFAULT_PROTECTED_RE = /(^|[\/_-])(holdout|heldout|ground[-_]?truth|golden|eval[-_]?set|test[-_]?labels)([\/._-]|$)/i;
 
@@ -215,9 +216,12 @@ function checkRsiManifestGuard(activeDir, cwd, modeOrToolName, targetPath) {
   const runDirRel = normalizeRunDirRel(manifest, manifestRepoRoot);
   const isRunSim = runDirRel && relTarget === `${runDirRel}/sim-memory.json`;
   const isPersistentSim = relTarget === 'autoresearch/sim' || relTarget.startsWith('autoresearch/sim/');
+  const isHoldoutLedger =
+    relTarget === 'autoresearch/holdout-ledger.json' ||
+    (originRepoRoot && absTarget === path.join(originRepoRoot, 'autoresearch', 'holdout-ledger.json'));
 
   if (isRead) {
-    if (isRunSim || isPersistentSim) {
+    if (isRunSim || isPersistentSim || isHoldoutLedger) {
       return { decision: 'allow' };
     }
     if (matchesHoldout(relTarget, manifest.holdout_patterns) || (!isPinnedVerifier && isProtectedEvalPath(relTarget))) {
@@ -243,6 +247,12 @@ function checkRsiManifestGuard(activeDir, cwd, modeOrToolName, targetPath) {
     return {
       decision: 'deny',
       reason: `Autoresearch RSI SIM-guard: '${relTarget}' is managed exclusively by 'rsi-gate.mjs sim publish' and cannot be hand-edited during an active RSI run.`
+    };
+  }
+  if (isHoldoutLedger) {
+    return {
+      decision: 'deny',
+      reason: `Autoresearch RSI control-plane guard: '${relTarget}' is managed exclusively by 'rsi-gate.mjs holdout' / 'finalize' and cannot be hand-edited during an active RSI run.`
     };
   }
   if (

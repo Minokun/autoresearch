@@ -606,6 +606,26 @@ assert_eq '{"decision":"allow"}' "$OUT" "agy eval-guard run_command: allows < re
 OUT=$(run_agy_cmd "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" finalize --manifest autoresearch/rsi-ab/rsi-manifest.json --holdout-cmd \"node eval_r15.mjs --holdout\"")
 assert_eq '{"decision":"allow"}' "$OUT" "agy eval-guard run_command: allows clean runner in finalize --holdout-cmd"
 
+printf '{"schema_version":1,"holdouts":{}}\n' > "$AGY_BASH_WS/autoresearch/holdout-ledger.json"
+AGY_HL_R=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$AGY_BASH_WS\",\"toolCall\":{\"name\":\"read_file\",\"args\":{\"Path\":\"$AGY_BASH_WS/autoresearch/holdout-ledger.json\"}}}")
+assert_eq '{"decision":"allow"}' "$AGY_HL_R" "agy eval-guard read_file: allows reading autoresearch/holdout-ledger.json"
+AGY_HL_W=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$AGY_BASH_WS\",\"toolCall\":{\"name\":\"write_file\",\"args\":{\"Path\":\"$AGY_BASH_WS/autoresearch/holdout-ledger.json\",\"Content\":\"{}\"}}}")
+assert_contains '"decision":"deny"' "$AGY_HL_W" "agy eval-guard write_file: denies hand-editing autoresearch/holdout-ledger.json"
+OUT=$(run_agy_cmd "echo '{}' > autoresearch/holdout-ledger.json")
+assert_contains '"decision":"deny"' "$OUT" "agy eval-guard run_command: denies shell redirect write to holdout-ledger.json"
+OUT=$(run_agy_cmd "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" holdout record --holdout-id core20 --ok true")
+assert_eq '{"decision":"allow"}' "$OUT" "agy eval-guard run_command: allows canonical rsi-gate.mjs holdout record"
+
+# Boundary-breaking & anti-conservatism synced protocol markers
+(grep -q "Axis Ω" "$PLUGIN_DIR/commands/autoresearch/discover.md" 2>/dev/null || grep -q "Axis Ω" "$SKILL_DIR/discover.md") \
+  && grep -q "Gate -0.5" "$SKILL_DIR/references/research-charter-protocol.md" \
+  && grep -q "Gate -0.5" "$SKILL_DIR/references/domain-anti-goodhart.md" \
+  && grep -q "min_practical_effect" "$SKILL_DIR/references/staged-research-protocol.md" \
+  && grep -q "core_differentiators" "$SKILL_DIR/improve.md" \
+  && grep -q "Defensive Value Erosion" "$SKILL_DIR/references/reason-judge-protocol.md" \
+  && pass "antigravity bundles boundary-breaking (Axis Ω, Gate -0.5, MPES) & anti-conservatism markers" \
+  || fail "antigravity missing boundary-breaking or anti-conservatism protocol markers"
+
 cat > "$AGY_BASH_WS/confirm-drift.tsv" <<'EOF'
 # metric_direction: higher_is_better
 iteration	timestamp	commit	metric	delta	confirm	guard	guard_metric	status	description

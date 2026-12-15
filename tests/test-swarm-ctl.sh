@@ -547,5 +547,39 @@ assert_js "$DROP_IMP" 'data.ok === true && data.proposal.state === "DROPPED"' "r
 CL_PIV=$(node "$CTL" close --state "$STATE7" --reason pivot_scope)
 assert_js "$CL_PIV" 'data.ok === true && data.close_reason === "pivot_scope"' "close --reason pivot_scope succeeds"
 
+# CLI ergonomics: --help exits 0, enums accept uppercase, resolve supports --new-sha alias, errors list valid enums
+HELP_TOP=$(node "$CTL" --help 2>&1)
+HELP_TOP_CODE=$?
+[[ "$HELP_TOP_CODE" -eq 0 && "$HELP_TOP" == *"Valid Enums"* && "$HELP_TOP" == *"promoted"* ]] \
+  && pass "swarm-ctl --help exits 0 and documents subcommands & valid enums" \
+  || fail "swarm-ctl --help failed (code=$HELP_TOP_CODE)"
+
+HELP_RES=$(node "$CTL" resolve --help 2>&1)
+HELP_RES_CODE=$?
+[[ "$HELP_RES_CODE" -eq 0 && "$HELP_RES" == *"--new-sha"* ]] \
+  && pass "swarm-ctl resolve --help exits 0 and documents --new-sha alias" \
+  || fail "swarm-ctl resolve --help failed"
+
+BAD_OUT=$(node "$CTL" resolve --state "$STATE7" --candidate C-001 --outcome bogus 2>&1) || BAD_OUT_CODE=$?
+[[ "${BAD_OUT_CODE:-0}" -eq 2 && "$BAD_OUT" == *"Must be "* && "$BAD_OUT" == *"rejected_cheat"* ]] \
+  && pass "invalid --outcome error lists valid enum options" \
+  || fail "invalid --outcome error did not list valid options ($BAD_OUT)"
+
+RUN_CI="$TMP_ROOT/run_ci"
+mkdir -p "$RUN_CI"
+CI_INIT=$(node "$CTL" init --run-dir "$RUN_CI" --mode EXPERIMENT --incumbent-sha baseci --incumbent-metric 0.5 --direction HIGHER_IS_BETTER)
+assert_js "$CI_INIT" 'data.ok === true && data.state.mode === "experiment" && data.state.direction === "higher_is_better"' "init normalizes uppercase mode & direction"
+STATE_CI="$RUN_CI/swarm-state.json"
+CI_PROP=$(node "$CTL" propose --state "$STATE_CI" --worker w1 --channel DEBATE --problem-id P-CI --hypothesis "case insensitive" --write-scopes "src/ci.py" --base-sha baseci --change-kind STRUCTURAL_NEW)
+assert_js "$CI_PROP" 'data.ok === true && data.proposal.id === "P-001"' "propose normalizes uppercase channel & change-kind"
+CI_CRIT=$(node "$CTL" critique --state "$STATE_CI" --proposal P-001 --critic live-critic --verdict APPROVE --notes "ok")
+assert_js "$CI_CRIT" 'data.ok === true && data.proposal.state === "IMPLEMENTING"' "critique normalizes uppercase verdict"
+node "$CTL" submit --state "$STATE_CI" --proposal P-001 --worker w1 --sha shaci1 --base-sha baseci --fast-metric 0.6 >/dev/null
+node "$CTL" next-eval --state "$STATE_CI" --slim >/dev/null
+CI_RES=$(node "$CTL" resolve --state "$STATE_CI" --candidate C-001 --outcome PROMOTED --new-sha shaci1 --new-metric 0.6 --slim)
+assert_js "$CI_RES" 'data.ok === true && data.state === "PROMOTED" && data.incumbent_sha === "shaci1"' "resolve accepts uppercase PROMOTED and --new-sha alias"
+CI_CLOSE=$(node "$CTL" close --state "$STATE_CI" --reason CONVERGED)
+assert_js "$CI_CLOSE" 'data.ok === true && data.close_reason === "converged"' "close normalizes uppercase reason"
+
 printf '\n=== Summary: %d/%d passed ===\n' "$PASS" "$TOTAL"
 [[ "$FAIL" -eq 0 ]]

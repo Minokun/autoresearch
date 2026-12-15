@@ -134,21 +134,81 @@ function summarizeBoardEvent(ev) {
   return out;
 }
 
+const SWARM_HELP = {
+  top: [
+    'Usage: swarm-ctl.mjs <subcommand> [flags]',
+    '',
+    'Subcommands:',
+    '  init           Initialize swarm-state.json & swarm-board.jsonl',
+    '  propose        Submit a hypothesis proposal (debate|wildcard|pipeline)',
+    '  critique       Post live-critic verdict (challenge|approve|block_cheat)',
+    '  revise         Worker action after critique (implement|drop)',
+    '  discard-local  Record local fast-verify failure and unlock scopes',
+    '  submit         Enqueue verified candidate commit onto evaluation gate',
+    '  next-eval      Pop next QUEUED_FOR_GATE candidate (marks stale bases STALE_BASE)',
+    '  resolve        Finalize GATE_VERIFY outcome (promoted|discarded|discarded_noise|rejected_cheat|stale_base)',
+    '  board          Read swarm-board.jsonl incrementally (--since, --channel, --limit)',
+    '  status         Inspect swarm state & stall detection',
+    '  close          Close swarm (converged|budget_exhausted|plateau|user_stop|found_repro|pivot_scope|scope_exhausted)',
+    '  hash-files     Compute deterministic SHA256 hash over scoped files',
+    '',
+    'Valid Enums (case-insensitive):',
+    '  --mode         experiment | debate | pipeline',
+    '  --direction    higher_is_better | lower_is_better',
+    '  --channel      debate | wildcard | pipeline (board adds: control | submit | all)',
+    '  --change-kind  structural_new | bugfix_on_prior | param_tweak',
+    '  --verdict      challenge | approve | block_cheat',
+    '  --action       implement | drop',
+    '  --outcome      promoted | discarded | discarded_noise | rejected_cheat | stale_base',
+    '  --reason       converged | budget_exhausted | plateau | user_stop | found_repro | pivot_scope | scope_exhausted',
+  ],
+  init: [
+    'Usage: swarm-ctl.mjs init --run-dir <dir> --mode <experiment|debate|pipeline> --incumbent-sha <sha> [--incumbent-metric <num>] [--direction <higher_is_better|lower_is_better>] [--budget <N>] [--critique-cap <N>] [--shared-resource] [--pretty]',
+  ],
+  propose: [
+    'Usage: swarm-ctl.mjs propose --state <path> --worker <name> --channel <debate|wildcard|pipeline> --problem-id <id> --hypothesis <text> [--write-scopes <csv>] [--base-sha <sha>] [--axis <name>] [--change-kind <structural_new|bugfix_on_prior|param_tweak>] [--slim]',
+  ],
+  critique: [
+    'Usage: swarm-ctl.mjs critique --state <path> --proposal <P-001> --critic <name> --verdict <challenge|approve|block_cheat> --notes <text>',
+  ],
+  revise: [
+    'Usage: swarm-ctl.mjs revise --state <path> --proposal <P-001> --worker <name> --action <implement|drop> [--notes <text>]',
+  ],
+  resolve: [
+    'Usage: swarm-ctl.mjs resolve --state <path> --candidate <C-001> --outcome <promoted|discarded|discarded_noise|rejected_cheat|stale_base> [--new-incumbent-sha <sha> | --new-sha <sha>] [--new-metric <num>] [--notes <text>] [--slim]',
+  ],
+  close: [
+    'Usage: swarm-ctl.mjs close --state <path> --reason <converged|budget_exhausted|plateau|user_stop|found_repro|pivot_scope|scope_exhausted>',
+  ],
+};
+
+function printHelp(subcmd) {
+  const key = subcmd && SWARM_HELP[subcmd] ? subcmd : 'top';
+  process.stdout.write(SWARM_HELP[key].join('\n') + '\n');
+}
+
 function parseArgs(argv) {
-  if (argv.length === 0 || argv[0] === '--help' || argv[0] === '-h') {
+  if (argv.length === 0) {
     throw new CliError(
       'Usage: swarm-ctl.mjs <init|propose|critique|revise|discard-local|submit|next-eval|resolve|board|status|close|hash-files> [flags]',
       { exitCode: 2, reason: 'usage' }
     );
   }
   const subcommand = argv[0];
+  if (subcommand === '--help' || subcommand === '-h' || subcommand === 'help') {
+    return { subcommand: '__help__', flags: {}, positional: argv.slice(1) };
+  }
   const flags = {};
   const positional = [];
 
   for (let i = 1; i < argv.length; i += 1) {
     const tok = argv[i];
     if (!tok.startsWith('--')) {
-      positional.push(tok);
+      if (tok === '-h') {
+        flags.help = true;
+      } else {
+        positional.push(tok);
+      }
       continue;
     }
     const eqIdx = tok.indexOf('=');
@@ -399,7 +459,7 @@ function outcomeToState(outcome) {
 
 async function cmdInit(flags) {
   const runDir = path.resolve(requireString(flags, 'run-dir'));
-  const mode = requireString(flags, 'mode');
+  const mode = requireString(flags, 'mode').toLowerCase();
   if (!VALID_MODES.has(mode)) {
     throw new CliError(`Invalid --mode "${mode}". Must be experiment|debate|pipeline.`);
   }
@@ -408,7 +468,7 @@ async function cmdInit(flags) {
     flags['incumbent-metric'] !== undefined
       ? parseFiniteNumber(flags['incumbent-metric'], 'incumbent-metric')
       : null;
-  const direction = optionalString(flags, 'direction', 'higher_is_better');
+  const direction = optionalString(flags, 'direction', 'higher_is_better').trim().toLowerCase();
   if (!VALID_DIRECTIONS.has(direction)) {
     throw new CliError(
       `Invalid --direction "${direction}". Must be higher_is_better or lower_is_better.`
@@ -481,7 +541,7 @@ async function cmdInit(flags) {
 async function cmdPropose(flags) {
   const { statePath, runDir, boardPath } = resolvePaths(flags);
   const worker = requireString(flags, 'worker');
-  const channel = requireString(flags, 'channel');
+  const channel = requireString(flags, 'channel').toLowerCase();
   if (!VALID_PROPOSE_CHANNELS.has(channel)) {
     throw new CliError(`Invalid --channel "${channel}". Must be debate|wildcard|pipeline.`);
   }
@@ -492,7 +552,7 @@ async function cmdPropose(flags) {
   const axisRaw = optionalString(flags, 'axis', undefined);
   const axis = axisRaw && axisRaw.trim() !== '' ? axisRaw.trim() : undefined;
   const changeKindRaw = optionalString(flags, 'change-kind', undefined);
-  const changeKind = changeKindRaw && changeKindRaw.trim() !== '' ? changeKindRaw.trim() : undefined;
+  const changeKind = changeKindRaw && changeKindRaw.trim() !== '' ? changeKindRaw.trim().toLowerCase() : undefined;
   if (changeKind && !VALID_CHANGE_KINDS.has(changeKind)) {
     throw new CliError(
       `Invalid --change-kind "${changeKind}". Must be structural_new|bugfix_on_prior|param_tweak.`
@@ -642,7 +702,7 @@ async function cmdCritique(flags) {
   const { statePath, runDir, boardPath } = resolvePaths(flags);
   const proposalId = requireString(flags, 'proposal');
   const critic = requireString(flags, 'critic');
-  const verdict = requireString(flags, 'verdict');
+  const verdict = requireString(flags, 'verdict').toLowerCase();
   if (!VALID_VERDICTS.has(verdict)) {
     throw new CliError(
       `Invalid --verdict "${verdict}". Must be challenge, approve, or block_cheat.`
@@ -724,7 +784,7 @@ async function cmdRevise(flags) {
   const { statePath, runDir, boardPath } = resolvePaths(flags);
   const proposalId = requireString(flags, 'proposal');
   const worker = requireString(flags, 'worker');
-  const action = requireString(flags, 'action');
+  const action = requireString(flags, 'action').toLowerCase();
   if (!VALID_REVISE_ACTIONS.has(action)) {
     throw new CliError(`Invalid --action "${action}". Must be implement or drop.`);
   }
@@ -798,7 +858,7 @@ async function cmdDiscardLocal(flags) {
   const axisRaw = optionalString(flags, 'axis', undefined);
   const axis = axisRaw && axisRaw.trim() !== '' ? axisRaw.trim() : undefined;
   const changeKindRaw = optionalString(flags, 'change-kind', undefined);
-  const changeKind = changeKindRaw && changeKindRaw.trim() !== '' ? changeKindRaw.trim() : undefined;
+  const changeKind = changeKindRaw && changeKindRaw.trim() !== '' ? changeKindRaw.trim().toLowerCase() : undefined;
   if (changeKind && !VALID_CHANGE_KINDS.has(changeKind)) {
     throw new CliError(
       `Invalid --change-kind "${changeKind}". Must be structural_new|bugfix_on_prior|param_tweak.`
@@ -1121,11 +1181,13 @@ async function cmdNextEval(flags) {
 async function cmdResolve(flags) {
   const { statePath, runDir, boardPath } = resolvePaths(flags);
   const candidateId = requireString(flags, 'candidate');
-  const outcome = requireString(flags, 'outcome');
+  const outcome = requireString(flags, 'outcome').toLowerCase();
   if (!VALID_OUTCOMES.has(outcome)) {
-    throw new CliError(`Invalid --outcome "${outcome}".`);
+    throw new CliError(
+      `Invalid --outcome "${outcome}". Must be ${Array.from(VALID_OUTCOMES).join('|')}.`
+    );
   }
-  const newIncumbentSha = optionalString(flags, 'new-incumbent-sha', undefined);
+  const newIncumbentSha = optionalString(flags, 'new-incumbent-sha', optionalString(flags, 'new-sha', undefined));
   const newMetric =
     flags['new-metric'] !== undefined
       ? parseFiniteNumber(flags['new-metric'], 'new-metric')
@@ -1264,7 +1326,7 @@ async function cmdResolve(flags) {
 
 async function cmdBoard(flags) {
   const { statePath, runDir, boardPath } = resolvePaths(flags);
-  const channel = optionalString(flags, 'channel', 'all');
+  const channel = optionalString(flags, 'channel', 'all').trim().toLowerCase();
   if (!VALID_BOARD_CHANNELS.has(channel)) {
     throw new CliError(
       `Invalid --channel "${channel}". Must be control|debate|submit|wildcard|pipeline|all.`
@@ -1393,7 +1455,7 @@ async function cmdStatus(flags) {
 
 async function cmdClose(flags) {
   const { statePath, runDir, boardPath } = resolvePaths(flags);
-  const reason = requireString(flags, 'reason');
+  const reason = requireString(flags, 'reason').toLowerCase();
   if (!VALID_CLOSE_REASONS.has(reason)) {
     throw new CliError(
       `Invalid --reason "${reason}". Must be converged|budget_exhausted|plateau|user_stop|found_repro|pivot_scope|scope_exhausted.`
@@ -1527,7 +1589,15 @@ async function cmdHashFiles(flags) {
 
 async function main() {
   try {
-    const { subcommand, flags } = parseArgs(process.argv.slice(2));
+    const { subcommand, flags, positional } = parseArgs(process.argv.slice(2));
+    if (subcommand === '__help__') {
+      printHelp(positional[0]);
+      return;
+    }
+    if (flags.help) {
+      printHelp(subcommand);
+      return;
+    }
     switch (subcommand) {
       case 'init':
         await cmdInit(flags);

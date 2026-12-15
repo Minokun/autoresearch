@@ -6,14 +6,52 @@
 //   node scripts/blind-judge.mjs tally <mapping.json> <votes.json>
 
 import fs from 'node:fs';
+import path from 'node:path';
 import crypto from 'node:crypto';
 
+const HELP_TEXT = {
+  top: [
+    'Usage:',
+    '  blind-judge.mjs prepare (<candidates.json> | --cand <Name>=<filePath> ...) [--out-mapping <path>] [--out-packet <path>] [--seed N] [--pretty]',
+    '  blind-judge.mjs tally <mapping.json> <votes.json> [--incumbent <name>] [--min-score-delta <num>] [--append-tsv <path> --round <N> --convergence-count <N> [--verdict <text>] [--description <text>]] [--pretty]',
+    '',
+    'Commands:',
+    '  prepare  Randomize candidate labels (Label-X, Label-Y, Label-Z) from JSON or --cand markdown files',
+    '  tally    De-anonymize judge votes, apply materiality gate, and optionally append a reason-results.tsv row',
+  ],
+  prepare: [
+    'Usage: blind-judge.mjs prepare (<candidates.json> | --cand <Name>=<filePath> ...) [options]',
+    '',
+    'Options:',
+    '  --cand <Name>=<filePath>  Repeatable candidate spec (reads Markdown/text directly, no JSON wrapper needed)',
+    '  --out-mapping <path>      Write mapping JSON directly to file',
+    '  --out-packet <path>       Write anonymized Markdown evaluation packet directly to file',
+    '  --seed <N>                Deterministic PRNG seed',
+    '  --pretty                  Pretty-print JSON stdout',
+  ],
+  tally: [
+    'Usage: blind-judge.mjs tally <mapping.json> <votes.json> [options]',
+    '',
+    'Options:',
+    '  --incumbent <name>        Incumbent candidate name (e.g. Candidate-A) for Round >= 2 materiality gating',
+    '  --min-score-delta <num>   Minimum mean score delta over incumbent (default 3)',
+    '  --append-tsv <path>       Append deterministic round row to reason-results.tsv (creates header if missing)',
+    '  --round <N>               Round number (required with --append-tsv)',
+    '  --convergence-count <N>   Convergence counter (required with --append-tsv)',
+    '  --verdict <text>          Override judge_verdict column in appended TSV row',
+    '  --description <text>      Description column for appended TSV row',
+    '  --timestamp <iso>         ISO timestamp override for appended TSV row',
+    '  --pretty                  Pretty-print JSON stdout',
+  ],
+};
+
+function printHelp(subcmd) {
+  const key = subcmd && HELP_TEXT[subcmd] ? subcmd : 'top';
+  process.stdout.write(HELP_TEXT[key].join('\n') + '\n');
+}
+
 function usage() {
-  console.error(
-    'Usage:\n' +
-    '  blind-judge.mjs prepare <candidates.json> [--seed N] [--pretty]\n' +
-    '  blind-judge.mjs tally <mapping.json> <votes.json> [--incumbent <name>] [--min-score-delta <num>] [--pretty]'
-  );
+  console.error(HELP_TEXT.top.slice(0, 3).join('\n'));
   process.exit(2);
 }
 
@@ -46,8 +84,38 @@ function labelForIndex(i) {
   return `Label-${i + 1}`;
 }
 
-function prepare(candidatesPath, seedArg) {
-  const raw = JSON.parse(fs.readFileSync(candidatesPath, 'utf8'));
+function loadCandidatesFromSpecs(specs) {
+  const out = {};
+  for (const spec of specs) {
+    const eq = spec.indexOf('=');
+    if (eq <= 0 || eq === spec.length - 1) {
+      throw new Error(`Invalid --cand value '${spec}': expected <Name>=<filePath>`);
+    }
+    const candName = spec.slice(0, eq).trim();
+    const filePath = spec.slice(eq + 1).trim();
+    if (!candName || !filePath) {
+      throw new Error(`Invalid --cand value '${spec}': empty name or filePath`);
+    }
+    if (!fs.existsSync(filePath)) {
+      throw new Error(`Candidate file not found for '${candName}': ${filePath}`);
+    }
+    out[candName] = fs.readFileSync(filePath, 'utf8');
+  }
+  return out;
+}
+
+function renderBlindPacketMarkdown(anonymized) {
+  const sections = ['# Blind Evaluation Packet', ''];
+  for (const [label, content] of Object.entries(anonymized)) {
+    sections.push(`## ${label}`, '', String(content).trimEnd(), '', '---', '');
+  }
+  return sections.join('\n');
+}
+
+function prepare(candidatesInput, seedArg, outOptions = {}) {
+  const raw = typeof candidatesInput === 'string'
+    ? JSON.parse(fs.readFileSync(candidatesInput, 'utf8'))
+    : candidatesInput;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('candidates.json must be an object mapping candidate names to content');
   }
@@ -71,7 +139,21 @@ function prepare(candidatesPath, seedArg) {
     anonymized[label] = raw[candidateName];
   });
 
-  return { mapping, anonymized };
+  const out = { mapping, anonymized };
+  if (outOptions.outMapping) {
+    const outMapPath = path.resolve(outOptions.outMapping);
+    fs.mkdirSync(path.dirname(outMapPath), { recursive: true });
+    fs.writeFileSync(outMapPath, JSON.stringify({ mapping }, null, 2) + '\n', 'utf8');
+    out.mapping_path = outMapPath;
+  }
+  if (outOptions.outPacket) {
+    const outPktPath = path.resolve(outOptions.outPacket);
+    fs.mkdirSync(path.dirname(outPktPath), { recursive: true });
+    fs.writeFileSync(outPktPath, renderBlindPacketMarkdown(anonymized), 'utf8');
+    out.packet_path = outPktPath;
+  }
+
+  return out;
 }
 
 function tally(mappingPath, votesPath, options = {}) {
@@ -250,18 +332,75 @@ function tally(mappingPath, votesPath, options = {}) {
   return result;
 }
 
+function sanitizeTsvField(val) {
+  return String(val === undefined || val === null ? '' : val).replace(/[\t\r\n]+/g, ' ').trim();
+}
+
+function appendReasonTsvRow(tsvPath, result, opts) {
+  const roundNum = Number(opts.round);
+  if (!Number.isInteger(roundNum) || roundNum < 0) {
+    throw new Error(`--round must be a non-negative integer when --append-tsv is used (got '${opts.round}')`);
+  }
+  const convNum = Number(opts.convergenceCount);
+  if (!Number.isInteger(convNum) || convNum < 0) {
+    throw new Error(`--convergence-count must be a non-negative integer when --append-tsv is used (got '${opts.convergenceCount}')`);
+  }
+  const resolvedPath = path.resolve(tsvPath);
+  fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
+  const header = 'round\ttimestamp\tcandidate_label\tjudge_verdict\tconvergence_count\tdescription\n';
+  if (!fs.existsSync(resolvedPath) || fs.statSync(resolvedPath).size === 0) {
+    fs.writeFileSync(resolvedPath, header, 'utf8');
+  }
+  const ts = opts.timestamp ? sanitizeTsvField(opts.timestamp) : new Date().toISOString();
+  const candidateLabel = sanitizeTsvField(result.effective_incumbent || result.winner);
+  let verdictText;
+  if (opts.verdict !== undefined && String(opts.verdict).trim() !== '') {
+    verdictText = sanitizeTsvField(opts.verdict);
+  } else if (result.material_upgrade === false && result.winner !== result.incumbent) {
+    verdictText = 'winner (marginal)';
+  } else {
+    verdictText = `winner (${Number(result.agreement_rate || 0).toFixed(3)})`;
+  }
+  const desc = sanitizeTsvField(opts.description || `${candidateLabel} selected (${verdictText})`);
+  const row = [roundNum, ts, candidateLabel, verdictText, convNum, desc].join('\t') + '\n';
+  fs.appendFileSync(resolvedPath, row, 'utf8');
+  return {
+    path: resolvedPath,
+    round: roundNum,
+    candidate_label: candidateLabel,
+    judge_verdict: verdictText,
+    convergence_count: convNum,
+  };
+}
+
 try {
   const args = process.argv.slice(2);
   const cmd = args[0];
   let prettyFlag;
+  if (cmd === '--help' || cmd === '-h' || cmd === 'help') {
+    printHelp(args[1]);
+    process.exit(0);
+  }
   if (cmd === 'prepare') {
     if (args.length < 2) usage();
     let seed;
+    let outMapping;
+    let outPacket;
+    const candSpecs = [];
     const positional = [];
     for (let i = 1; i < args.length; i++) {
       const tok = args[i];
-      if (tok === '--seed' && args[i + 1] !== undefined) seed = args[++i];
+      if (tok === '--help' || tok === '-h') {
+        printHelp('prepare');
+        process.exit(0);
+      } else if (tok === '--seed' && args[i + 1] !== undefined) seed = args[++i];
       else if (tok.startsWith('--seed=')) seed = tok.slice('--seed='.length);
+      else if (tok === '--cand' && args[i + 1] !== undefined) candSpecs.push(args[++i]);
+      else if (tok.startsWith('--cand=')) candSpecs.push(tok.slice('--cand='.length));
+      else if (tok === '--out-mapping' && args[i + 1] !== undefined) outMapping = args[++i];
+      else if (tok.startsWith('--out-mapping=')) outMapping = tok.slice('--out-mapping='.length);
+      else if (tok === '--out-packet' && args[i + 1] !== undefined) outPacket = args[++i];
+      else if (tok.startsWith('--out-packet=')) outPacket = tok.slice('--out-packet='.length);
       else if (tok === '--pretty') prettyFlag = true;
       else if (tok.startsWith('--pretty=')) {
         const v = tok.slice('--pretty='.length);
@@ -269,20 +408,51 @@ try {
       } else if (tok.startsWith('-')) usage();
       else positional.push(tok);
     }
-    if (positional.length !== 1) usage();
+    if (candSpecs.length > 0 && positional.length > 0) {
+      throw new Error('Cannot pass both positional <candidates.json> and --cand flags');
+    }
+    if (candSpecs.length === 0 && positional.length !== 1) usage();
+    const candidatesInput = candSpecs.length > 0 ? loadCandidatesFromSpecs(candSpecs) : positional[0];
     const pretty = isPrettyEnabled(prettyFlag);
-    process.stdout.write(stringifyJson(prepare(positional[0], seed), pretty) + '\n');
+    process.stdout.write(stringifyJson(prepare(candidatesInput, seed, { outMapping, outPacket }), pretty) + '\n');
   } else if (cmd === 'tally') {
-    if (args.length < 3) usage();
+    if (args.length < 3) {
+      if (args.includes('--help') || args.includes('-h')) {
+        printHelp('tally');
+        process.exit(0);
+      }
+      usage();
+    }
     let incumbent;
     let minScoreDelta;
+    let appendTsv;
+    let roundOpt;
+    let convergenceCountOpt;
+    let verdictOpt;
+    let descriptionOpt;
+    let timestampOpt;
     const positional = [];
     for (let i = 1; i < args.length; i++) {
       const tok = args[i];
-      if (tok === '--incumbent' && args[i + 1] !== undefined) incumbent = args[++i];
+      if (tok === '--help' || tok === '-h') {
+        printHelp('tally');
+        process.exit(0);
+      } else if (tok === '--incumbent' && args[i + 1] !== undefined) incumbent = args[++i];
       else if (tok.startsWith('--incumbent=')) incumbent = tok.slice('--incumbent='.length);
       else if (tok === '--min-score-delta' && args[i + 1] !== undefined) minScoreDelta = args[++i];
       else if (tok.startsWith('--min-score-delta=')) minScoreDelta = tok.slice('--min-score-delta='.length);
+      else if (tok === '--append-tsv' && args[i + 1] !== undefined) appendTsv = args[++i];
+      else if (tok.startsWith('--append-tsv=')) appendTsv = tok.slice('--append-tsv='.length);
+      else if (tok === '--round' && args[i + 1] !== undefined) roundOpt = args[++i];
+      else if (tok.startsWith('--round=')) roundOpt = tok.slice('--round='.length);
+      else if (tok === '--convergence-count' && args[i + 1] !== undefined) convergenceCountOpt = args[++i];
+      else if (tok.startsWith('--convergence-count=')) convergenceCountOpt = tok.slice('--convergence-count='.length);
+      else if (tok === '--verdict' && args[i + 1] !== undefined) verdictOpt = args[++i];
+      else if (tok.startsWith('--verdict=')) verdictOpt = tok.slice('--verdict='.length);
+      else if (tok === '--description' && args[i + 1] !== undefined) descriptionOpt = args[++i];
+      else if (tok.startsWith('--description=')) descriptionOpt = tok.slice('--description='.length);
+      else if (tok === '--timestamp' && args[i + 1] !== undefined) timestampOpt = args[++i];
+      else if (tok.startsWith('--timestamp=')) timestampOpt = tok.slice('--timestamp='.length);
       else if (tok === '--pretty') prettyFlag = true;
       else if (tok.startsWith('--pretty=')) {
         const v = tok.slice('--pretty='.length);
@@ -299,7 +469,17 @@ try {
       }
     }
     const pretty = isPrettyEnabled(prettyFlag);
-    process.stdout.write(stringifyJson(tally(positional[0], positional[1], { incumbent, minScoreDelta: parsedMinDelta }), pretty) + '\n');
+    const result = tally(positional[0], positional[1], { incumbent, minScoreDelta: parsedMinDelta });
+    if (appendTsv) {
+      result.tsv_appended = appendReasonTsvRow(appendTsv, result, {
+        round: roundOpt,
+        convergenceCount: convergenceCountOpt,
+        verdict: verdictOpt,
+        description: descriptionOpt,
+        timestamp: timestampOpt,
+      });
+    }
+    process.stdout.write(stringifyJson(result, pretty) + '\n');
   } else {
     usage();
   }

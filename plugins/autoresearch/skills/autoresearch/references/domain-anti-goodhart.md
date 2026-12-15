@@ -5,6 +5,14 @@ Persist applicable traps and concrete `Guard-Metric` rules into `<run_dir>/resea
 
 ---
 
+## 0. Pre-Existing Baseline & Oracle Integrity Audit (`Gate -0.5` — Never Presume Baseline Innocence)
+
+Before trusting incumbent repo baseline metrics or launching optimization, run a read-only sanity check on the existing data panel, labels, and evaluator pipeline:
+- **Quant / Portfolio**: verify delisted-stock financial coverage & forced liquidation (no 100% survivorship bias), contractual vs. actual ex-post maturity/redemption dates, point-in-time vs. final ex-post ratings, split/dividend QFQ continuity (catch extreme jumps like `-90% / +900%` or arithmetic dividend distortions), and strict `T-1` fill-price causality.
+- **CV / Detection / ML**: verify whether fast/offline evaluators replay cached upstream artifacts (proposals, embeddings, vocab caches) that decouple from planned `Scope` edits (**`PROXY_LIVE_DECOUPLED`**), check ground-truth box/label noise, and inspect project-level `<repo>$autoresearch/holdout-ledger.json` (`rsi-gate.mjs holdout status`) for cross-run adaptive holdout reuse (`opens_count >= 2`).
+
+---
+
 ## 1. Quant / Portfolio / Trading Checklist
 
 1. **Lookahead, Survivorship & Delisting Bias**

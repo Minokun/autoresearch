@@ -32,16 +32,19 @@ node <skill_dir>/scripts/rsi-gate.mjs stage register \
   --run-dir <run_dir> --stage-id <G0_data_and_probe> \
   --hypothesis "<stage hypothesis>" --axis "<axis>" \
   --pass-criteria "<expr>" --kill-criteria "<expr>" \
+  [--min-effect "<expr_or_min_net_delta>"] \
   [--dumb-baseline "<name_or_json>"] [--dataset-hashes "<json_or_csv>"] [--budget "<compute_budget>"]
 
-# Record stage outcome (enforces G0 -> G1 -> G2 order unless --force-order; never mutates pre-registered criteria)
+# Record stage outcome (enforces G0 -> G1 -> G2 order and min_practical_effect unless --force-order)
 node <skill_dir>/scripts/rsi-gate.mjs stage complete \
   --run-dir <run_dir> --stage-id <G0_data_and_probe> \
-  --outcome <PASS|KILL_STAGE> --evidence "<measured slice metrics>" [--metrics-json '<json>'] [--force-order]
+  --outcome <PASS|KILL_STAGE> --evidence "<measured slice metrics>" [--observed-effect <num>] [--metrics-json '<json>'] [--force-order]
 
 # Inspect registered stages and gate states
 node <skill_dir>/scripts/rsi-gate.mjs stage status --run-dir <run_dir> [--format json|md]
 ```
+
+**Minimum Practical Effect Size (MPES) Gate:** Before advancing a `G1*` stage into costly `G2*` full training/stress grids, require the net gain (`--observed-effect`) to clear pre-registered `min_practical_effect` (`--min-effect`) — covering added data acquisition, maintenance, and live operational complexity. Tiny gains (`+0.1–0.2pp` with new data pipelines) MUST `KILL_STAGE` early rather than burning G2 budget.
 
 ---
 
@@ -68,5 +71,7 @@ node <skill_dir>/scripts/rsi-gate.mjs stage status --run-dir <run_dir> [--format
    When a heavy stage runs remotely or changes data/weights rather than local `Scope` files (`baseline_sha == incumbent_sha`), still run `workflows/rsi-critic.py` with `report_path` pointing to `<run_dir>/stage-report.md`:
    - Enforces **Check 8 (`attribution_evidence_verified`)**: every claimed degradation cause (e.g. "low-light vs domain OOD") must match measured slice numbers (`luminance median`, per-line counts), blocking intuition-based misdiagnosis.
    - Enforces **Check 9 (`structural_baseline_checked`)**: verifies improvement exceeds the minimal non-LLM structural control.
-3. **One-Shot Sealed Holdout**: Only execute the sealed holdout (`rsi-gate.mjs finalize --holdout-cmd ...`) AFTER G2 passes AND the Blind Critic returns `APPROVE` (or user explicitly overrides `NEEDS_HUMAN_REVIEW`).
+3. **One-Shot Sealed Holdout & Project-Level Budget**:
+   - Before touching a sealed holdout, check `<repo>autoresearch/holdout-ledger.json` via `node <skill_dir>/scripts/rsi-gate.mjs holdout check --holdout-id <id>`. If `opens_count >= 1`, acknowledge that opening the same split again degrades it to validation-set level (`degraded: true`) or rotate to a fresh untouched split.
+   - Execute the sealed holdout (`rsi-gate.mjs finalize --holdout-cmd ...` or `rsi-gate.mjs holdout record --holdout-id <id> --run-dir <run_dir> --ok <true|false> --metric <val>`) ONLY AFTER G2 passes AND the Blind Critic returns `APPROVE` (or user explicitly overrides `NEEDS_HUMAN_REVIEW`).
 4. **Handoff Between Tracks**: When a Staged Research run establishes a new model/pipeline baseline, emit `handoff.json` pointing downstream to a Quick RSI run (`autoresearch:rsi`) for fine-grained policy/post-processing evolution with `--carry-sim`.

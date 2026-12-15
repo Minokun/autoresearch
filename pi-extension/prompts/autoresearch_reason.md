@@ -28,7 +28,7 @@ Remaining text not matching flags = task description.
 ## Upstream Handoff Ingestion
 
 If chained from `improve` / `probe` / Orchestrator or a recent `autoresearch/*/handoff.json` is referenced:
-- Read `handoff.json` (plus linked `prd-*.md`, `findings[]`, `charter_path` distilled `[DEAD_END]`/guardrail lines, bounded `grounded_constraints[]` `<= 10` single-line verified `file:line`/metric facts, and `experiment_seed`) to pre-fill `Task:` and `Domain:` instead of asking the user to re-enter them.
+- Read `handoff.json` (plus linked `prd-*.md`, `findings[]`, `charter_path` distilled `[DEAD_END]`/guardrail lines, bounded `grounded_constraints[]` `<= 10` single-line verified `file:line`/metric facts, `core_differentiators[]` if present, and `experiment_seed`) to pre-fill `Task:` and `Domain:` instead of asking the user to re-enter them.
 
 ## Setup (if Task or Domain missing)
 
@@ -58,7 +58,7 @@ If all provided → skip. When calling `ctx.ui`, keep 2–4 concise option label
 
 ### Phase 2: Critic
 - Critic receives ONLY shared `Task:` context (`grounded_constraints[]` & `charter_path` guardrails) + `task-brief.md` (`Scope Anchor` + `Out-of-Scope`) + candidate-A (cold-start, no shared session; never inject speculative `pre_mortem_axes` asymmetrically into Critic; on platforms supporting subagents such as Antigravity `invoke_subagent` or Claude `Agent`, launch a fresh subagent passing ONLY shared `Task:` + Scope Anchor + candidate-A)
-- Tag every weakness explicitly as `[BLOCKING]` (architectural flaw, security bypass, false claim, failed test contract within `Scope Anchor`) or `[MINOR]` (editorial polish, line-number nit, formatting, or phrasing)
+- Tag every weakness explicitly as `[BLOCKING]` (architectural flaw, security bypass, false claim, failed test contract within `Scope Anchor`, OR **Defensive Value Erosion** under `Domain: product` / `core_differentiators[]` where a verified real capability is buried/omitted instead of stated via honest dual-track framing) or `[MINOR]` (editorial polish, line-number nit, formatting, or phrasing)
 - Out-of-scope issues MUST be routed to the frozen `Side Findings` note — never count them as `[BLOCKING]`
 - Round 1 MUST find at least 3 concrete weaknesses; Round ≥2 MUST report `0 [BLOCKING]` honestly if only `[MINOR]` polish nits remain (and suggest what a superior candidate would do differently when `[BLOCKING]` items exist)
 - **Pre-Judge Short-Circuit (Round ≥2)**: if Critic finds `0 [BLOCKING]` weaknesses, skip Phases 3–5 (do not run Author-B, Synthesizer, or Blind Judges), keep the current incumbent (`Candidate-A`), increment `convergence_count++`, log `winner (no-blocking)`, and if `convergence_count >= target`, stop with `CONVERGED_NO_BLOCKING`
@@ -73,10 +73,10 @@ If all provided → skip. When calling `ctx.ui`, keep 2–4 concise option label
 - Produces hybrid candidate-AB merging best of both within `Scope Anchor` (`<= 250` lines)
 
 ### Phase 5: Blind Judge Panel
-- Run `node scripts/blind-judge.mjs prepare <candidates.json>` (relative to the installed autoresearch skill directory) to randomize labels (`Label-X`, `Label-Y`, `Label-Z`) and persist `mapping.json`
+- Run `node scripts/blind-judge.mjs prepare <candidates.json> [--out-mapping <mapping.json> --out-packet <packet.md>]` (or pass `--cand Candidate-A=<path>` flags directly without writing intermediate Python glue) to randomize labels (`Label-X`, `Label-Y`, `Label-Z`) and emit the blind packet
 - Dispatch each judge in an isolated cold-start context (e.g., parallel subagent calls passing ONLY shared `Task:` context + `Scope Anchor` + domain criteria + anonymized `Label-X/Y/Z` texts — never share prior rounds, candidate origins, or which label is incumbent)
 - Each judge evaluates independently and produces `{"judge": N, "winner": "Label-?", "ranking": [...], "scores": {"Label-?": <0-100>, ...}, "margin_class": "decisive" | "marginal"}` + one-paragraph justification
-- Run `node scripts/blind-judge.mjs tally <mapping.json> <votes.json>` (and in Round ≥2 MUST pass `--incumbent Candidate-A --min-score-delta 3`) to de-anonymize votes, enforce tie-breaking / materiality gating, and emit `winner`, `material_upgrade`, `effective_incumbent`, and `agreement_rate`
+- Run `node scripts/blind-judge.mjs tally <mapping.json> <votes.json> [--append-tsv <run_dir>/reason-results.tsv --round <N> --convergence-count <K>]` (and in Round ≥2 MUST pass `--incumbent Candidate-A --min-score-delta 3`) to de-anonymize votes, enforce tie-breaking / materiality gating, append TSV cleanly, and emit `winner`, `material_upgrade`, `effective_incumbent`, and `agreement_rate`
 
 > **Swarm Mode (Mode B Default-ON; `references/swarm-protocol.md`):** Unless `--no-swarm`/`--serial`/`--dry-run` or unavailable, initialize `swarm-ctl.mjs init --mode debate` (read-only `workspace:"inherit"`): run Author-A/Critic/Author-B/Synthesizer across `#control`/`#debate` (max 2 rounds).
 > **Hard Non-Swarm `#blind` Rule:** Blind Judges (`scripts/blind-judge.mjs`) MUST NEVER be spawned as Swarm or Team members (`swarm.add` / `Agent(team_name=...)` / team `subagent` FORBIDDEN) — dispatch judges strictly in isolated zero-history `#blind` (`run_workflow` / standalone non-team `Agent` / `workflow`).

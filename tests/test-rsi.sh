@@ -2177,5 +2177,152 @@ if (!att || Math.abs(att.confirm_metric - 0.555) > 1e-6) process.exit(2);
   && pass "multi-seed Confirm DISCARD_NOISE preserves partial finite mean confirm_metric" \
   || fail "multi-seed Confirm DISCARD_NOISE partial confirm_metric failed"
 
+printf '\n--- Section 18: Project Holdout Ledger, Stage MPES Gate, Blind-Judge CLI Ergonomics ---\n'
+
+R18="$TMP_ROOT/repo18"
+init_test_repo "$R18"
+mkdir -p "$R18/holdout"
+printf '{"val":0.60}\n' > "$R18/src/m.json"
+cat > "$R18/eval/verify.mjs" <<'EOF'
+import fs from 'node:fs';
+const d = JSON.parse(fs.readFileSync('src/mod.json', 'utf8'));
+console.log(JSON.stringify({ metric: d.score ?? 0.5, guard_passed: true }));
+EOF
+cat > "$R18/eval/holdout.mjs" <<'EOF'
+import fs from 'node:fs';
+const d = JSON.parse(fs.readFileSync('src/mod.json', 'utf8'));
+console.log(JSON.stringify({ metric: (d.score ?? 0.5) + 0.05, guard_passed: true }));
+EOF
+git -C "$R18" add eval/verify.mjs eval/holdout.mjs src/m.json && git -C "$R18" commit -q -m "add r18 evals"
+
+# 1. holdout check initially passes (opens=0 < budget=1)
+CHK18_0=$(cd "$R18" && node "$RSI_GATE" holdout check --holdout-id core20)
+node -e 'const d = JSON.parse(process.argv[1]); if (!d.ok || d.opens_count !== 0 || d.degraded !== false) process.exit(1);' "$CHK18_0" \
+  && pass "holdout check passes with opens_count=0 before first open" \
+  || fail "holdout check initial failed"
+
+# 2. Run 1 finalize records opens_count=1, degraded=false
+(cd "$R18" && node "$RSI_GATE" init \
+  --run-dir autoresearch/rsi-r18-1 --goal "Holdout run 1" --module r18a --tier L2_GATED \
+  --scope "src/**" --metric score --direction higher_is_better \
+  --verify "node eval/verify.mjs" --holdout "holdout/**" --holdout-id core20 --holdout-cmd "node eval/holdout.mjs" >/dev/null)
+(cd "$R18" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r18-1/rsi-manifest.json --baseline >/dev/null)
+FIN18_1=$(cd "$R18" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-r18-1/rsi-manifest.json)
+node -e '
+const fs = require("fs");
+const d = JSON.parse(process.argv[1]);
+const hl = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+if (!d.holdout_result?.holdout_ledger || d.holdout_result.holdout_ledger.opens_count !== 1 || d.holdout_result.holdout_ledger.degraded !== false) process.exit(1);
+if (d.holdout_reuse_warning !== undefined) process.exit(2);
+if (hl.holdouts.core20.opens_count !== 1) process.exit(3);
+' "$FIN18_1" "$R18/autoresearch/holdout-ledger.json" \
+  && pass "first finalize records opens_count=1 and degraded=false in project holdout-ledger.json" \
+  || fail "first finalize holdout-ledger check failed"
+
+# 3. holdout check now returns exit 1 (holdout_budget_exhausted)
+CHK18_1_CODE=0
+CHK18_1_OUT=$(cd "$R18" && node "$RSI_GATE" holdout check --holdout-id core20 2>/dev/null) || CHK18_1_CODE=$?
+assert_eq 1 "$CHK18_1_CODE" "holdout check exits 1 when opens_count reaches budget=1"
+node -e 'const d = JSON.parse(process.argv[1]); if (d.ok !== false || d.reason !== "holdout_budget_exhausted") process.exit(1);' "$CHK18_1_OUT" \
+  && pass "holdout check emits holdout_budget_exhausted payload" \
+  || fail "holdout check exhausted payload failed"
+
+# 4. Run 2 critic-packet sees prior open; finalize increments to 2, degraded=true, warns in JSON & brief
+(cd "$R18" && node "$RSI_GATE" init \
+  --run-dir autoresearch/rsi-r18-2 --goal "Holdout run 2" --module r18b --tier L2_GATED \
+  --scope "src/**" --metric score --direction higher_is_better \
+  --verify "node eval/verify.mjs" --holdout "holdout/**" --holdout-id core20 --holdout-cmd "node eval/holdout.mjs" >/dev/null)
+(cd "$R18" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r18-2/rsi-manifest.json --baseline >/dev/null)
+CP18_2=$(cd "$R18" && node "$RSI_GATE" critic-packet --manifest autoresearch/rsi-r18-2/rsi-manifest.json)
+node -e '
+const cp = JSON.parse(process.argv[1]);
+if (!cp.holdout_ledger_status || cp.holdout_ledger_status.opens_count !== 1 || cp.holdout_ledger_status.holdout_id !== "core20") process.exit(1);
+' "$CP18_2" \
+  && pass "critic-packet surfaces project holdout_ledger_status before second finalize" \
+  || fail "critic-packet holdout_ledger_status missing"
+
+FIN18_2=$(cd "$R18" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-r18-2/rsi-manifest.json)
+node -e '
+const fs = require("fs");
+const d = JSON.parse(process.argv[1]);
+const brief = fs.readFileSync(d.brief_path, "utf8");
+if (!d.holdout_result?.holdout_ledger?.degraded || d.holdout_result.holdout_ledger.opens_count !== 2) process.exit(1);
+if (!d.holdout_reuse_warning || !d.holdout_reuse_warning.includes("core20")) process.exit(2);
+if (!brief.includes("Adaptive Holdout Reuse Warning")) process.exit(3);
+' "$FIN18_2" \
+  && pass "second finalize marks holdout degraded=true and writes Adaptive Holdout Reuse Warning to brief" \
+  || fail "second finalize adaptive holdout warning failed"
+
+# 5. Manual holdout record + status --format md
+REC18=$(cd "$R18" && node "$RSI_GATE" holdout record --holdout-id z0b_clean --run-dir autoresearch/manual-1 --metric 0.71 --ok true --notes "one-shot")
+ST18_MD=$(cd "$R18" && node "$RSI_GATE" holdout status --format md)
+assert_contains 'z0b_clean.*\| 1 \|' "$ST18_MD" "holdout record & status --format md outputs table"
+
+# 6. stage MPES gate (--min-effect & --observed-effect)
+STG_DIR2="$R18/autoresearch/staged-r18"
+(cd "$R18" && node "$RSI_GATE" stage register --run-dir "$STG_DIR2" --stage-id G0_prep --hypothesis "G0" --axis data --pass-criteria "clean==true" --kill-criteria "clean==false" >/dev/null)
+(cd "$R18" && node "$RSI_GATE" stage complete --run-dir "$STG_DIR2" --stage-id G0_prep --outcome PASS --evidence "clean" >/dev/null)
+(cd "$R18" && node "$RSI_GATE" stage register --run-dir "$STG_DIR2" --stage-id G1_eff --hypothesis "MPES test" --axis axis_d --pass-criteria "delta>=0.05" --kill-criteria "delta<0.02" --min-effect 0.05 >/dev/null)
+MPES_BLOCK_CODE=0
+(cd "$R18" && node "$RSI_GATE" stage complete --run-dir "$STG_DIR2" --stage-id G1_eff --outcome PASS --evidence "tiny +0.01" --observed-effect 0.01 >/dev/null 2>&1) || MPES_BLOCK_CODE=$?
+[[ "$MPES_BLOCK_CODE" -ne 0 ]] && pass "stage complete fails closed on PASS when observed_effect < min_practical_effect" || fail "stage complete allowed PASS below min_practical_effect"
+(cd "$R18" && node "$RSI_GATE" stage complete --run-dir "$STG_DIR2" --stage-id G1_eff --outcome KILL_STAGE --evidence "killed +0.01 < 0.05" --observed-effect 0.01 >/dev/null) \
+  && pass "stage complete accepts KILL_STAGE when observed_effect < min_practical_effect" \
+  || fail "stage complete KILL_STAGE with observed-effect failed"
+
+(cd "$R18" && node "$RSI_GATE" stage register --run-dir "$STG_DIR2" --stage-id G1_pass --hypothesis "MPES clear" --axis axis_d2 --pass-criteria "delta>=0.05" --kill-criteria "delta<0.02" --min-effect 0.05 >/dev/null)
+STG_PASS=$(cd "$R18" && node "$RSI_GATE" stage complete --run-dir "$STG_DIR2" --stage-id G1_pass --outcome PASS --evidence "solid +0.08" --observed-effect 0.08)
+node -e 'const d = JSON.parse(process.argv[1]); if (d.stage.status !== "PASSED" || d.stage.observed_effect !== 0.08 || d.stage.min_practical_effect !== 0.05) process.exit(1);' "$STG_PASS" \
+  && pass "stage complete accepts PASS when observed_effect >= min_practical_effect" \
+  || fail "stage complete PASS above min_practical_effect failed"
+
+# 7. blind-judge.mjs --help, --cand, --out-mapping, --out-packet, and tally --append-tsv
+BJ_SCRIPT="$SKILL_DIR/scripts/blind-judge.mjs"
+BJ_HELP=$(node "$BJ_SCRIPT" --help)
+assert_contains '\-\-out-packet' "$BJ_HELP" "blind-judge.mjs --help exits 0 and documents --out-packet"
+BJ_DIR="$TMP_ROOT/bj18"
+mkdir -p "$BJ_DIR"
+printf '# Option A\nDetails A\n' > "$BJ_DIR/cand-a.md"
+printf '# Option B\nDetails B\n' > "$BJ_DIR/cand-b.md"
+printf '# Option AB\nDetails AB\n' > "$BJ_DIR/cand-ab.md"
+BJ_PREP18=$(node "$BJ_SCRIPT" prepare \
+  --cand "Candidate-A=$BJ_DIR/cand-a.md" \
+  --cand "Candidate-B=$BJ_DIR/cand-b.md" \
+  --cand "Candidate-AB=$BJ_DIR/cand-ab.md" \
+  --out-mapping "$BJ_DIR/r1-mapping.json" \
+  --out-packet "$BJ_DIR/r1-packet.md" \
+  --seed 7)
+node -e '
+const fs = require("fs");
+const p = JSON.parse(process.argv[1]);
+const mp = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const pkt = fs.readFileSync(process.argv[3], "utf8");
+if (!p.mapping_path || !p.packet_path) process.exit(1);
+if (Object.keys(mp.mapping).length !== 3) process.exit(2);
+if (!pkt.includes("## Label-X") || !pkt.includes("Details A")) process.exit(3);
+' "$BJ_PREP18" "$BJ_DIR/r1-mapping.json" "$BJ_DIR/r1-packet.md" \
+  && pass "blind-judge.mjs prepare --cand --out-mapping --out-packet works end-to-end" \
+  || fail "blind-judge.mjs prepare --cand failed"
+
+cat > "$BJ_DIR/votes.json" <<'EOF'
+[
+  {"judge":1,"winner":"Label-X","ranking":["Label-X","Label-Y","Label-Z"],"scores":{"Label-X":92,"Label-Y":85,"Label-Z":80},"margin_class":"decisive"},
+  {"judge":2,"winner":"Label-X","ranking":["Label-X","Label-Y","Label-Z"],"scores":{"Label-X":91,"Label-Y":84,"Label-Z":79},"margin_class":"decisive"},
+  {"judge":3,"winner":"Label-X","ranking":["Label-X","Label-Y","Label-Z"],"scores":{"Label-X":90,"Label-Y":83,"Label-Z":78},"margin_class":"decisive"}
+]
+EOF
+BJ_TALLY18=$(node "$BJ_SCRIPT" tally "$BJ_DIR/r1-mapping.json" "$BJ_DIR/votes.json" \
+  --append-tsv "$BJ_DIR/reason-results.tsv" --round 1 --convergence-count 1 --description $'R1\tclean\nwin')
+node -e '
+const fs = require("fs");
+const res = JSON.parse(process.argv[1]);
+const lines = fs.readFileSync(process.argv[2], "utf8").trim().split("\n");
+if (!res.tsv_appended || lines.length !== 2) process.exit(1);
+const cols = lines[1].split("\t");
+if (cols.length !== 6 || cols[0] !== "1" || cols[2] !== res.winner || !cols[5].includes("R1 clean win")) process.exit(2);
+' "$BJ_TALLY18" "$BJ_DIR/reason-results.tsv" \
+  && pass "blind-judge.mjs tally --append-tsv writes 6-column TSV row safely" \
+  || fail "blind-judge.mjs tally --append-tsv failed"
+
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

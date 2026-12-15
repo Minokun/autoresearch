@@ -97,14 +97,15 @@ If `--evals` and `current_iteration % interval == 0` → run `SKILL.md` Eval Che
 
 ## Phase 3: Feature Ranking + Pre-mortem + Selection
 
-1. **ICP binary gate** — filter insights not serving the stated ICP
-2. **3-tier bucketing** — Must-have / Nice-to-have / Moonshot
-3. **Pre-mortem & Falsification** — for every `Must-have` item (and top candidates), explicitly record: (a) strongest failure mode ("why users might ignore or churn from this"), and (b) cheapest falsification check / experiment before committing full engineering effort
-4. **Pairwise ranking** within Must-have tier only (cap 7-10 items; compute RICE table when following `references/product-optimization-zh.md`)
-5. **2-sentence rationale** per item citing research/codebase evidence
-6. **Confidence indicator** per item (HIGH / MEDIUM / LOW)
+1. **Core Differentiators Floor (`core_differentiators`)**: Explicitly inventory 2–4 verified, already-built high-differentiation product capabilities (with `file:line` proof) so downstream prioritization and adversarial review cannot bury them. Eliminate overclaiming via **honest dual-track framing** (stating exact mechanism, platform/edge scope, and security/guardrail boundary) — NEVER hide or parenthesize real strengths out of excessive risk aversion.
+2. **ICP binary gate** — filter insights not serving the stated ICP
+3. **3-tier bucketing** — Must-have / Nice-to-have / Moonshot
+4. **Pre-mortem & Falsification** — for every `Must-have` item (and top candidates), explicitly record: (a) strongest failure mode ("why users might ignore or churn from this"), and (b) cheapest falsification check / experiment before committing full engineering effort
+5. **Pairwise ranking** within Must-have tier only (cap 7-10 items; compute RICE table when following `references/product-optimization-zh.md`)
+6. **2-sentence rationale** per item citing research/codebase evidence
+7. **Confidence indicator** per item (HIGH / MEDIUM / LOW)
 
-Write `improvement-plan.md` with full tiered ranking (`--depth shallow` caps: `Must-have <= 5`, `Nice-to-have <= 3`, `Moonshot <= 2`, preserving inline 2-line `Pre-mortem & Falsification` and complete RICE table + Hypothesis Cards when `product-optimization-zh.md` applies).
+Write `improvement-plan.md` with full tiered ranking (`--depth shallow` caps: `Must-have <= 5`, `Nice-to-have <= 3`, `Moonshot <= 2`, preserving inline `core_differentiators`, 2-line `Pre-mortem & Falsification`, and complete RICE table + Hypothesis Cards when `product-optimization-zh.md` applies).
 
 **Phase 3/4 `--chain reason` Fast-Path:**
 - If `--chain` includes `reason` AND `--features` is NOT passed: **skip `ctx.ui` (multi-select) and skip Phase 4 multi-file `prd-*.md` generation**; emit `experiment_seed` directly inside `improvement-plan.md` Hypothesis Cards and `handoff.json` (`prd_path: null`).
@@ -136,6 +137,6 @@ Print: total iterations, insights discovered (new/extension), categories covered
 
 ## Handoff
 
-Write `handoff.json`: version "2.1.0", source "improve", timestamp, status (COMPLETE|SATURATED|USER_INTERRUPT|BOUNDED|ERROR), results_tsv path, top-level `charter_path` (if present), `grounded_constraints` (`<= 10` concise single-line verified `file:line`/metric facts for symmetric downstream grounding), `findings` = improvements with `tier`, `confidence`, `prd_path` (`null` when Phase 4 PRDs are skipped under `--chain reason` without `--features`), and `experiment_seed: { measurable, goal, scope, metric, direction, guard_metric, recommended_route }` (plus top-level winning/primary `experiment_seed`), and `config{goal, icp, depth, categories_explored, insights_total, prds_generated}`.
+Write `handoff.json`: version "2.1.0", source "improve", timestamp, status (COMPLETE|SATURATED|USER_INTERRUPT|BOUNDED|ERROR), results_tsv path, top-level `charter_path` (if present), `grounded_constraints` (`<= 10` concise single-line verified `file:line`/metric facts for symmetric downstream grounding), `core_differentiators` (`2–4` verified high-differentiation product capabilities with `file:line` proof that downstream `reason` MUST preserve with honest dual-track framing), `findings` = improvements with `tier`, `confidence`, `prd_path` (`null` when Phase 4 PRDs are skipped under `--chain reason` without `--features`), and `experiment_seed: { measurable, goal, scope, metric, direction, guard_metric, recommended_route }` (plus top-level winning/primary `experiment_seed`), and `config{goal, icp, depth, categories_explored, insights_total, prds_generated}`.
 If conflict escalation triggered in `--depth shallow`, keep `status: "USER_INTERRUPT"` and **halt `--chain` auto-advance** (do not invoke `reason` until user confirms).
 Otherwise, if `--chain <targets>` (or `--plan`) is set → invoke the next target via the `autoresearch` skill's Subcommand routing passing this `handoff.json` path (when invoking `reason`, pass `Domain: product Iterations: 4 --convergence 2 --judges 3` downstream rather than on `improve`'s own CLI). Otherwise finish cleanly without automatic downstream invocation.

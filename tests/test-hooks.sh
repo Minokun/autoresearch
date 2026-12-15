@@ -1421,6 +1421,20 @@ check_bash_guard "allow" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" finalize --ma
 check_bash_guard "allow" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" init --holdout-cmd \"python3 eval/holdout_eval.py holdout/sealed.json\"" "eval-guard Bash: allows clean python3 runner with holdout arg in init --holdout-cmd"
 check_bash_guard "allow" "pytest > /tmp/out.log" "eval-guard Bash: allows test redirect to /tmp"
 
+# holdout-ledger.json protection: read allowed, manual write/shell redirect denied, canonical rsi-gate holdout allowed
+printf '{"schema_version":1,"holdouts":{}}\n' > "$BASH_WS/autoresearch/holdout-ledger.json"
+HL_READ=$(node -e 'console.log(JSON.stringify({cwd:process.argv[1],tool_name:"Read",tool_input:{file_path:process.argv[1]+"/autoresearch/holdout-ledger.json"}}))' "$BASH_WS" | node "$HOOKS_DIR/eval-guard.cjs")
+HL_READ_RC=$?
+[[ "$HL_READ_RC" -eq 0 && ( -z "$HL_READ" || "$HL_READ" == *'"permissionDecision":"allow"'* ) ]] \
+  && { printf '  PASS: %s\n' "eval-guard Read: allows reading autoresearch/holdout-ledger.json"; PASS=$((PASS + 1)); TOTAL=$((TOTAL + 1)); } \
+  || { printf '  FAIL: %s (rc=%s, out=%s)\n' "eval-guard Read: allows reading autoresearch/holdout-ledger.json" "$HL_READ_RC" "$HL_READ"; FAIL=$((FAIL + 1)); TOTAL=$((TOTAL + 1)); }
+HL_WRITE=$(node -e 'console.log(JSON.stringify({cwd:process.argv[1],tool_name:"Write",tool_input:{file_path:process.argv[1]+"/autoresearch/holdout-ledger.json",content:"{}"}}))' "$BASH_WS" | node "$HOOKS_DIR/eval-guard.cjs")
+[[ "$HL_WRITE" == *'"permissionDecision":"deny"'* ]] \
+  && { printf '  PASS: %s\n' "eval-guard Write: denies hand-editing autoresearch/holdout-ledger.json"; PASS=$((PASS + 1)); TOTAL=$((TOTAL + 1)); } \
+  || { printf '  FAIL: %s (%s)\n' "eval-guard Write: denies hand-editing autoresearch/holdout-ledger.json" "$HL_WRITE"; FAIL=$((FAIL + 1)); TOTAL=$((TOTAL + 1)); }
+check_bash_guard "deny" "echo '{}' > autoresearch/holdout-ledger.json" "eval-guard Bash: denies shell redirect write to autoresearch/holdout-ledger.json"
+check_bash_guard "allow" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" holdout record --holdout-id core20 --ok true" "eval-guard Bash: allows canonical rsi-gate.mjs holdout record"
+
 rm -rf "$BASH_WS"
 
 # ============================================================================

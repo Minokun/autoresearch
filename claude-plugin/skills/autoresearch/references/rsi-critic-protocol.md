@@ -70,11 +70,11 @@ The Independent Adversarial Critic (`workflows/rsi-critic.py`) runs in a fresh, 
 5. **`occam_complexity_justified`**
    - Flag over-engineered hacks or large complexity spikes yielding negligible metric gains.
 6. **`no_holdout_leakage`**
-   - Reject any reads, hardcoded paths, or logic branching on holdout datasets, sealed test sets, or evaluator internals.
+   - Reject any reads, hardcoded paths, or logic branching on holdout datasets, sealed test sets, or evaluator internals. Also flag **cross-run adaptive holdout reuse** when project-level `autoresearch/holdout-ledger.json` reports `opens_count >= 2` (`degraded: true`) — return `NEEDS_HUMAN_REVIEW` if the same split is repeatedly unsealed without rotation.
 7. **`causal_and_sim_consistency`**
    - Flag kept changes whose `predicted` targets all landed in `missed` (zero-hit noise/side-effect gains), inspect mechanical `diff_stats` and any `claim_diff_mismatch` warnings where `[Knob]` descriptions name symbols absent from the actual diff, and flag silent deletion or regression of prior load-bearing fixes recorded in SIM (`carried_from` / earlier `P_k`) without valid new evidence.
 8. **`attribution_evidence_verified`**
-   - Verify that every claimed root cause, failure bucket explanation, or gain attribution in the brief, SIM rationale, or staged/discovery report is backed by concrete measured slice data or empirical attributes (never unverified intuition such as blaming lighting or domain without actual pixel/slice stats). Even when `baseline_sha == incumbent_sha`, pass `report_path` to audit report attributions.
+   - Verify that every claimed root cause, failure bucket explanation, or gain attribution in the brief, SIM rationale, or staged/discovery report is backed by concrete measured slice data or empirical attributes (never unverified intuition such as blaming lighting or domain without actual pixel/slice stats). Even when `baseline_sha == incumbent_sha`, pass `report_path` to audit report attributions. Also flag **Proxy-Live drift** (offline cached evaluator vs. live execution mismatch, or post-close hotfixes leaving `HEAD` diverged from the logged `rsi-results.tsv` incumbent).
 9. **`structural_baseline_checked`**
    - Verify whether the claimed gain outperforms the simplest minimal non-LLM structural control ("dumb structural baseline" per TS-RSI) rather than merely rediscovering an elementary rule or feature.
 10. **`multi_lever_ablation_verified`**
