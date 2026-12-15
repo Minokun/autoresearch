@@ -559,6 +559,80 @@ grep -q 'Counter-Prior-First' "$SKILL_DIR/improve.md" \
   && pass "antigravity bundles lightweight product-decision lane cleanly without tool-name leaks" \
   || fail "antigravity lightweight product-decision lane missing markers or leaked tool names"
 
+# v4 Antigravity run_command eval-guard parity + eval-tsv 10-col Confirm drift checks
+node -e '
+const fs = require("fs");
+const h = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+const runGroup = (h["autoresearch-guardrails"]?.PreToolUse || []).find(g => g.matcher === "run_command");
+const ok = Boolean(runGroup && (runGroup.hooks || []).some(hk => String(hk.command || "").includes("eval-guard.cjs")));
+process.exit(ok ? 0 : 1);
+' "$PLUGIN_DIR/hooks.json" \
+  && pass "antigravity hooks.json wires eval-guard.cjs under run_command" \
+  || fail "antigravity hooks.json missing eval-guard.cjs under run_command"
+
+AGY_BASH_WS=$(mktemp -d /tmp/agy-bash-XXXXXX)
+mkdir -p "$AGY_BASH_WS/src" "$AGY_BASH_WS/eval" "$AGY_BASH_WS/holdout" "$AGY_BASH_WS/autoresearch/rsi-ab"
+printf '{"score":0.5}\n' > "$AGY_BASH_WS/src/mod.json"
+printf '{"secret":true}\n' > "$AGY_BASH_WS/holdout/sealed.json"
+printf 'iteration\tstatus\tmetric\n0\tbaseline\t0.5\n' > "$AGY_BASH_WS/autoresearch/rsi-ab/rsi-results.tsv"
+touch "$AGY_BASH_WS/autoresearch/rsi-ab/.ar-active"
+printf '{"run_dir":"autoresearch/rsi-ab","repo_root":"%s","status":"active","scope":["src/**"],"protected_hashes":{},"holdout_patterns":["holdout/**"],"verify_cmd":"python3 eval/score.py < eval_set/dev.jsonl"}\n' "$AGY_BASH_WS" \
+  > "$AGY_BASH_WS/autoresearch/rsi-ab/rsi-manifest.json"
+
+run_agy_cmd() {
+  local cmd="$1"
+  local payload
+  payload=$(node -e 'console.log(JSON.stringify({cwd:process.argv[1],toolCall:{name:"run_command",args:{CommandLine:process.argv[2]}}}))' "$AGY_BASH_WS" "$cmd")
+  run_hook "eval-guard.cjs" "$payload"
+}
+
+OUT=$(run_agy_cmd "cat holdout/sealed.json")
+assert_contains '"decision":"deny"' "$OUT" "agy eval-guard run_command: denies cat holdout"
+OUT=$(run_agy_cmd "ls holdout")
+assert_contains '"decision":"deny"' "$OUT" "agy eval-guard run_command: denies ls holdout (/** prefix match)"
+OUT=$(run_agy_cmd "echo bad > autoresearch/rsi-ab/rsi-results.tsv")
+assert_contains '"decision":"deny"' "$OUT" "agy eval-guard run_command: denies > rsi-results.tsv"
+OUT=$(run_agy_cmd "bash -c 'NODE_OPTIONS=\"-r ./x.js\" node \"$REPO_ROOT/scripts/rsi-gate.mjs\" status'")
+assert_contains '"decision":"deny"' "$OUT" "agy eval-guard run_command: denies nested NODE_OPTIONS preload"
+OUT=$(run_agy_cmd "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" finalize --manifest autoresearch/rsi-ab/rsi-manifest.json --holdout-cmd \"cp holdout/sealed.json /tmp/x\"")
+assert_contains '"decision":"deny"' "$OUT" "agy eval-guard run_command: denies cp exfil in finalize --holdout-cmd"
+
+OUT=$(run_agy_cmd "rg --type=py golden src/")
+assert_eq '{"decision":"allow"}' "$OUT" "agy eval-guard run_command: allows rg --type=py golden"
+OUT=$(run_agy_cmd "grep -ne golden src/mod.json")
+assert_eq '{"decision":"allow"}' "$OUT" "agy eval-guard run_command: allows grep -ne golden"
+OUT=$(run_agy_cmd "python3 eval/score.py < eval_set/dev.jsonl")
+assert_eq '{"decision":"allow"}' "$OUT" "agy eval-guard run_command: allows < redirected verify_cmd"
+OUT=$(run_agy_cmd "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" finalize --manifest autoresearch/rsi-ab/rsi-manifest.json --holdout-cmd \"node eval_r15.mjs --holdout\"")
+assert_eq '{"decision":"allow"}' "$OUT" "agy eval-guard run_command: allows clean runner in finalize --holdout-cmd"
+
+cat > "$AGY_BASH_WS/confirm-drift.tsv" <<'EOF'
+# metric_direction: higher_is_better
+iteration	timestamp	commit	metric	delta	confirm	guard	guard_metric	status	description
+0	2026-12-14T00:00:00Z	abc1234	0.500000	0.000000	-	pass	-	baseline	initial baseline
+1	2026-12-14T00:01:00Z	-	0.520000	0.020000	fail	skip	-	discard-noise	failed confirm 1
+2	2026-12-14T00:02:00Z	-	0.530000	0.030000	fail	skip	-	discard-noise	failed confirm 2
+3	2026-12-14T00:03:00Z	-	0.540000	0.040000	fail	skip	-	crash	confirm script timed out
+4	2026-12-14T00:04:00Z	-	0.540000	0.040000	fail	skip	-	discard-noise	failed confirm 3
+5	2026-12-14T00:05:00Z	-	0.550000	0.050000	fail	skip	-	discard-noise	failed confirm 4
+6	2026-12-14T00:06:00Z	def5678	0.560000	0.060000	pass	pass	-	keep	passed confirm 1
+7	2026-12-14T00:07:00Z	-	0.570000	0.010000	fail	skip	-	discard-noise	failed confirm 5
+EOF
+
+EV_DRIFT_JSON=$(node "$SKILL_DIR/scripts/eval-tsv.mjs" analyze "$AGY_BASH_WS/confirm-drift.tsv" --format json)
+EV_DRIFT_TXT=$(node "$SKILL_DIR/scripts/eval-tsv.mjs" analyze "$AGY_BASH_WS/confirm-drift.tsv")
+node -e '
+const d = JSON.parse(process.argv[1]);
+const txt = process.argv[2];
+if (d.confirm_attempted !== 6 || d.confirm_failed !== 5) process.exit(1);
+if (Math.abs(d.confirm_fail_rate - 0.8333) > 1e-4 || d.proxy_drift !== true) process.exit(2);
+if (!txt.includes("Confirm: 1/6 passed") || !txt.includes("[PROXY_DRIFT]")) process.exit(3);
+' "$EV_DRIFT_JSON" "$EV_DRIFT_TXT" \
+  && pass "eval-tsv.mjs computes crash-excluded Confirm metrics and [PROXY_DRIFT]" \
+  || fail "eval-tsv.mjs Confirm drift metrics failed"
+
+rm -rf "$AGY_BASH_WS"
+
 rm -rf "$TMP_SCRIPTS"
 
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"

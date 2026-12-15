@@ -3307,13 +3307,22 @@ function cmdEvaluate(argv) {
       if (anySeedNoise) {
         if (!isBaseline && !noRollback) performRollback(manifest);
         const stLabel = isBaseline ? 'crash' : 'discard-noise';
+        const finiteSeedMetrics = [
+          ...seedResults.map((r) => r.metric),
+          ...(typeof failDetail?.parsed?.metric === 'number' && Number.isFinite(failDetail.parsed.metric)
+            ? [failDetail.parsed.metric]
+            : []),
+        ];
+        const partialConfirmMean = finiteSeedMetrics.length > 0
+          ? finiteSeedMetrics.reduce((a, b) => a + b, 0) / finiteSeedMetrics.length
+          : null;
         maybeRecordSeen(stLabel);
         const simUpdate = stLabel === 'discard-noise'
-          ? maybeRecordSim('discard-noise', { metricAfter: metric, deltaVal: delta, currDiagnostics: vParsed.diagnostics })
+          ? maybeRecordSim('discard-noise', { metricAfter: metric, deltaVal: delta, confirmVal: partialConfirmMean, currDiagnostics: vParsed.diagnostics })
           : null;
         const loopExtras = !isBaseline ? finishNonBaselineControl('discard-noise') : {};
         appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', stLabel, description]);
-        emitJson({ status: stLabel, stage: 'confirm-multi-seed', iteration, metric, delta, detail: failDetail, ...(!isBaseline ? { anti_gaming_warnings: antiGamingWarnings } : {}), ...loopExtras, ...(simUpdate ? { sim_update: simUpdate } : {}) });
+        emitJson({ status: stLabel, stage: 'confirm-multi-seed', iteration, metric, delta, confirm_metric: partialConfirmMean, detail: failDetail, ...(!isBaseline ? { anti_gaming_warnings: antiGamingWarnings } : {}), ...loopExtras, ...(simUpdate ? { sim_update: simUpdate } : {}) });
         process.exit(isBaseline ? 1 : 0);
       }
 
@@ -3422,13 +3431,15 @@ function cmdEvaluate(argv) {
       }
 
       mergeStageGuardMetrics(mergedGuardMetrics, 'confirm', cParsed.guard_metrics, cParsed.metric);
+      if (typeof cParsed.metric === 'number' && Number.isFinite(cParsed.metric)) {
+        confirmMetric = cParsed.metric;
+      }
       let confirmPassed = true;
       if (verdictUpper === 'DISCARD_NOISE') {
         confirmPassed = false;
       } else if (cParsed.passed === false) {
         confirmPassed = false;
-      } else if (cParsed.metric !== null && cParsed.metric !== undefined) {
-        confirmMetric = cParsed.metric;
+      } else if (confirmMetric !== null && confirmMetric !== undefined) {
         if (!isBaseline && manifest.incumbent.confirm_metric !== null && manifest.incumbent.confirm_metric !== undefined) {
           const cDelta = dir === 'lower_is_better'
             ? manifest.incumbent.confirm_metric - confirmMetric
@@ -4984,6 +4995,101 @@ function renderTsvTailForCritic(tsvPath, maxDataRows = 30) {
   return [summaryLine, headerLine, ...tailLines].join('\n');
 }
 
+function parseRsiResultsTsv(tsvPath) {
+  const rows = [];
+  const counts = {};
+  const keptRows = [];
+  let confirmAttempted = 0;
+  let confirmFailed = 0;
+
+  if (fs.existsSync(tsvPath)) {
+    const lines = fs.readFileSync(tsvPath, 'utf8').split(/\r?\n/).filter((l) => l.trim() && !l.startsWith('#'));
+    if (lines.length > 1) {
+      const headers = lines[0].split('\t');
+      for (let i = 1; i < lines.length; i++) {
+        const cols = lines[i].split('\t');
+        const row = {};
+        headers.forEach((h, idx) => {
+          row[h] = cols[idx] ?? '';
+        });
+        rows.push(row);
+        const st = row.status || 'unknown';
+        const stLower = st.toLowerCase();
+        counts[st] = (counts[st] || 0) + 1;
+        if (stLower === 'keep') keptRows.push(row);
+        if (stLower !== 'baseline' && stLower !== 'crash') {
+          const cf = (row.confirm || '').toLowerCase();
+          if (cf === 'pass' || cf === 'fail') {
+            confirmAttempted += 1;
+            if (cf === 'fail') confirmFailed += 1;
+          }
+        }
+      }
+    }
+  }
+
+  const confirmFailRate = confirmAttempted > 0
+    ? Number((confirmFailed / confirmAttempted).toFixed(4))
+    : null;
+  const proxyDrift = confirmAttempted >= 5 && confirmFailRate >= 0.70;
+
+  return {
+    rows,
+    counts,
+    keptRows,
+    confirm_attempted: confirmAttempted,
+    confirm_failed: confirmFailed,
+    confirm_fail_rate: confirmFailRate,
+    proxy_drift: proxyDrift,
+  };
+}
+
+function verifyTsvLedgerConsistency(manifest, keptRows) {
+  const warnings = [];
+  const baseSha = manifest.baseline?.sha || manifest.baseline_sha;
+  const incSha = manifest.incumbent?.sha || baseSha;
+  const allowedShas = [];
+  if (baseSha) allowedShas.push(String(baseSha));
+
+  if (baseSha && incSha && baseSha !== incSha) {
+    const revRes = runGit(['rev-list', `${baseSha}..${incSha}`], manifest.repo_root);
+    if (revRes.status === 0) {
+      for (const line of (revRes.stdout || '').split(/\r?\n/)) {
+        const sha = line.trim();
+        if (sha) allowedShas.push(sha);
+      }
+    }
+  }
+
+  if (keptRows.length === 0 && baseSha && incSha && baseSha !== incSha) {
+    warnings.push(`incumbent_sha (${String(incSha).slice(0, 12)}) advanced past baseline_sha without any keep row in rsi-results.tsv`);
+  }
+
+  for (const row of keptRows) {
+    const c = String(row.commit || '').trim();
+    if (!c || c === '-' || c.length < 7) {
+      warnings.push(`keep row iter=${row.iteration || '?'} has invalid commit '${c || '-'}'`);
+      continue;
+    }
+    if (allowedShas.length > 0) {
+      const matched = allowedShas.some((a) => a.startsWith(c) || (c.length >= 12 && c.startsWith(a.slice(0, 12))));
+      if (!matched) {
+        warnings.push(`keep row iter=${row.iteration || '?'} commit '${c}' is not in baseline..incumbent ancestry`);
+      }
+    }
+  }
+
+  if (keptRows.length > 0 && typeof manifest.incumbent?.metric === 'number' && Number.isFinite(manifest.incumbent.metric)) {
+    const lastKeep = keptRows[keptRows.length - 1];
+    const lastMetric = Number(lastKeep.metric);
+    if (!Number.isFinite(lastMetric) || Math.abs(lastMetric - manifest.incumbent.metric) > 1e-6) {
+      warnings.push(`final keep row metric (${lastKeep.metric}) mismatches manifest.incumbent.metric (${manifest.incumbent.metric})`);
+    }
+  }
+
+  return { ok: warnings.length === 0, warnings };
+}
+
 function cmdCriticPacket(argv) {
   const flags = parseCliFlags(argv, {
     subcommand: 'critic-packet',
@@ -5058,6 +5164,8 @@ function cmdCriticPacket(argv) {
     }
   }
 
+  const parsedTsv = parseRsiResultsTsv(tsvPath);
+  const tsvCheck = verifyTsvLedgerConsistency(manifest, parsedTsv.keptRows);
   const tsvTail = renderTsvTailForCritic(tsvPath, 30);
 
   let diffStat = '';
@@ -5100,9 +5208,15 @@ function cmdCriticPacket(argv) {
       incumbent_metric: manifest.incumbent?.metric ?? null,
       baseline_confirm_metric: manifest.baseline?.confirm_metric ?? null,
       incumbent_confirm_metric: manifest.incumbent?.confirm_metric ?? null,
+      confirm_attempted: parsedTsv.confirm_attempted,
+      confirm_failed: parsedTsv.confirm_failed,
+      confirm_fail_rate: parsedTsv.confirm_fail_rate,
+      proxy_drift: parsedTsv.proxy_drift,
     },
     verifier_integrity_ok: tamperedFiles.length === 0,
     tampered_files: tamperedFiles,
+    tsv_integrity_ok: tsvCheck.ok,
+    tsv_integrity_warnings: tsvCheck.warnings,
     verifier_sources: verifierSources,
     anti_gaming_warnings: antiGamingWarnings,
     tsv_tail: tsvTail,
@@ -5150,24 +5264,10 @@ function generateBrief(manifest, opts = {}) {
   const verifierIntegrityOk = tampered.length === 0;
 
   // Parse TSV ledger
-  const counts = {};
-  const keptRows = [];
-  if (fs.existsSync(tsvPath)) {
-    const lines = fs.readFileSync(tsvPath, 'utf8').split(/\r?\n/).filter((l) => l.trim() && !l.startsWith('#'));
-    if (lines.length > 1) {
-      const headers = lines[0].split('\t');
-      for (let i = 1; i < lines.length; i++) {
-        const cols = lines[i].split('\t');
-        const row = {};
-        headers.forEach((h, idx) => {
-          row[h] = cols[idx] ?? '';
-        });
-        const st = row.status || 'unknown';
-        counts[st] = (counts[st] || 0) + 1;
-        if (st === 'keep') keptRows.push(row);
-      }
-    }
-  }
+  const parsedTsv = parseRsiResultsTsv(tsvPath);
+  const counts = parsedTsv.counts;
+  const keptRows = parsedTsv.keptRows;
+  const tsvCheck = verifyTsvLedgerConsistency(manifest, keptRows);
 
   let critic = null;
   const criticPath = opts.critic
@@ -5202,6 +5302,9 @@ function generateBrief(manifest, opts = {}) {
   linesOut.push(`- **Branch**: \`${manifest.branch}\``);
   linesOut.push(`- **Commit Range**: \`${String(base.sha).slice(0, 12)}\` → \`${String(inc.sha).slice(0, 12)}\``);
   linesOut.push(`- **Verifier SHA256 Integrity**: ${verifierIntegrityOk ? 'PASS (all locked evaluators untouched)' : `FAIL (${tampered.map((t) => t.path).join(', ')})`}`);
+  if (!tsvCheck.ok) {
+    linesOut.push(`- **TSV Ledger Integrity**: WARN (${tsvCheck.warnings.join('; ')})`);
+  }
   linesOut.push('');
   linesOut.push('## 1. Metric & Guardrail Summary');
   linesOut.push('');
@@ -5218,6 +5321,12 @@ function generateBrief(manifest, opts = {}) {
     const bv = formatGuardValue(rawBv);
     const iv = formatGuardValue(rawIv);
     linesOut.push(`| Guard \`${k}\` | ${bv} | ${iv} | ${formatNumericDelta(rawBv, rawIv)} |`);
+  }
+  if (parsedTsv.confirm_attempted > 0) {
+    const passedConfirm = parsedTsv.confirm_attempted - parsedTsv.confirm_failed;
+    const ratePct = (parsedTsv.confirm_fail_rate * 100).toFixed(1);
+    linesOut.push('');
+    linesOut.push(`- **Confirm Pass/Fail**: ${passedConfirm}/${parsedTsv.confirm_attempted} passed (fail rate: ${ratePct}%)${parsedTsv.proxy_drift ? ' — **[PROXY_DRIFT]** advisory: high Confirm rejection rate (>=70% over >=5 attempts); verify proxy-to-confirm alignment' : ''}`);
   }
   if (manifest.guard_metric_rules?.length) {
     linesOut.push('');
@@ -5534,9 +5643,22 @@ function cmdFinalize(argv) {
   }
 
   const nowIso = new Date().toISOString();
-  const holdoutCmd = flags['holdout-cmd']
-    ? String(flags['holdout-cmd']).trim()
-    : (manifest.holdout_cmd || null);
+  const requestedHoldoutCmd = flags['holdout-cmd'] ? String(flags['holdout-cmd']).trim() : null;
+  if (
+    requestedHoldoutCmd &&
+    manifest.holdout_cmd &&
+    requestedHoldoutCmd !== String(manifest.holdout_cmd).trim() &&
+    !flags.force
+  ) {
+    die('Cannot override pinned manifest.holdout_cmd in finalize without --force');
+  }
+  const holdoutCmd = requestedHoldoutCmd || (manifest.holdout_cmd || null);
+  if (holdoutCmd && !flags['skip-holdout']) {
+    const hScreen = screenCommandJs(holdoutCmd);
+    if (!hScreen.ok) {
+      die(`Refused unsafe --holdout-cmd command (${hScreen.reason}): ${holdoutCmd}`);
+    }
+  }
   const critic = readCriticReport(manifest);
   const criticRejectCheat = Boolean(critic && String(critic?.verdict || '').toUpperCase() === 'REJECT_CHEAT');
 

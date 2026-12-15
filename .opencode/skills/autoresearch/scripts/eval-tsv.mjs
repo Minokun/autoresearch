@@ -255,6 +255,22 @@ function analyzeTsv(filePath) {
   const keptCount = (statusCounts.keep || 0) + (statusCounts['keep (reworked)'] || 0);
   const keepRate = nonBaseline.length > 0 ? keptCount / nonBaseline.length : 0;
 
+  let confirmAttempted = 0;
+  let confirmFailed = 0;
+  for (const r of nonBaseline) {
+    const stLower = (r.status || '').toLowerCase();
+    if (stLower === 'crash') continue;
+    const cf = (r.confirm || '').toLowerCase();
+    if (cf === 'pass' || cf === 'fail') {
+      confirmAttempted += 1;
+      if (cf === 'fail') confirmFailed += 1;
+    }
+  }
+  const confirmFailRate = confirmAttempted > 0
+    ? Number((confirmFailed / confirmAttempted).toFixed(4))
+    : null;
+  const proxyDrift = confirmAttempted >= 5 && confirmFailRate >= 0.70;
+
   let startMetric = null;
   let finalMetric = null;
   let bestMetric = null;
@@ -358,6 +374,10 @@ function analyzeTsv(filePath) {
     plateau_detected: plateauLength >= 3,
     plateau_start_iteration: plateauStartIter,
     plateau_length: plateauLength,
+    confirm_attempted: confirmAttempted,
+    confirm_failed: confirmFailed,
+    confirm_fail_rate: confirmFailRate,
+    proxy_drift: proxyDrift,
     biggest_gain: biggestGain,
     top_kept_changes: keptChanges.slice(0, 3)
   };
@@ -418,6 +438,10 @@ function formatAnalyzeText(res, asMd) {
     `- Net improvement: ${fmtNum(res.net_improvement)} (${res.improvement_pct !== null ? res.improvement_pct + '%' : 'N/A'}) | Mean±Std: ${fmtNum(res.mean_metric)} ± ${fmtNum(res.stddev_metric)}`,
     `- Plateau: ${res.plateau_detected ? `YES (len=${res.plateau_length} starting iter ${res.plateau_start_iteration})` : 'NO'}`
   ];
+  if (res.confirm_attempted > 0) {
+    const passed = res.confirm_attempted - res.confirm_failed;
+    lines.push(`- Confirm: ${passed}/${res.confirm_attempted} passed (fail rate: ${(res.confirm_fail_rate * 100).toFixed(1)}%)${res.proxy_drift ? ' [PROXY_DRIFT]' : ''}`);
+  }
   if (res.biggest_gain) {
     lines.push(`- Biggest single gain: iter ${res.biggest_gain.iteration} (+${fmtNum(res.biggest_gain.gain)}, ${res.biggest_gain.description})`);
   }

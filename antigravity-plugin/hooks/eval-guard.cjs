@@ -6,6 +6,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const {
   isEnabled,
   readStdinJson,
@@ -13,9 +14,12 @@ const {
   realpathSafe,
   resolveGitWorktreeContext,
   findActiveRun,
+  shellSegments,
+  shellSegmentsWithEnv,
   emitPreToolAllow,
   emitPreTool
 } = require('./lib/agy-hook-utils.cjs');
+const { createBashEvaluator } = require('./lib/eval-guard-bash.cjs');
 
 const HOOK_NAME = 'eval-guard';
 const CONTROL_PLANE_FILES = new Set([
@@ -95,6 +99,10 @@ function matchesHoldout(relPath, patterns) {
   for (const raw of patterns || []) {
     const p = toPosix(raw);
     if (!p) continue;
+    if (p.endsWith('/**')) {
+      const prefix = p.slice(0, -3);
+      if (norm === prefix || norm.startsWith(prefix + '/')) return true;
+    }
     if (p.includes('*') || p.includes('?')) {
       if (globToRegExp(p).test(norm)) return true;
     } else if (norm === p || lower.includes(p.toLowerCase())) {
@@ -126,20 +134,36 @@ function isInsideDir(absTarget, absRoot) {
   return Boolean(rel && rel !== '..' && !rel.startsWith('../') && !path.isAbsolute(rel));
 }
 
-function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
+function readOpenManifest(activeDir) {
   const manifestPath = path.join(activeDir, 'rsi-manifest.json');
   if (!fs.existsSync(manifestPath)) return null;
-
   let manifest;
   try {
     manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   } catch {
     return null;
   }
-
-  if (manifest.status === 'closed' || manifest.closed_at) {
+  if (!manifest || manifest.status === 'closed' || manifest.closed_at) {
     return null;
   }
+  return manifest;
+}
+
+function normalizeRunDirRel(manifest, manifestRepoRoot) {
+  const raw = manifest && manifest.run_dir ? String(manifest.run_dir) : '';
+  if (!raw) return '';
+  if (!path.isAbsolute(raw)) return toPosix(raw);
+  const rel = toPosix(path.relative(manifestRepoRoot, realpathSafe(raw)));
+  return rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel : toPosix(raw);
+}
+
+function checkRsiManifestGuard(activeDir, cwd, modeOrToolName, targetPath) {
+  const manifest = readOpenManifest(activeDir);
+  if (!manifest) return null;
+
+  const isRead = modeOrToolName === 'read' || modeOrToolName === 'read_file';
+  const isWrite = modeOrToolName === 'write' || (!isRead && (modeOrToolName === 'write_file' || modeOrToolName === 'edit_file'));
+  if (!isRead && !isWrite) return null;
 
   const manifestRepoRoot = realpathSafe(manifest.repo_root || cwd);
   const originRepoRoot = manifest.origin_repo_root ? realpathSafe(manifest.origin_repo_root) : null;
@@ -150,7 +174,7 @@ function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
     : realpathSafe(path.resolve(cwd, targetPath));
 
   // Protect control-plane files under the active run directory even if effectiveRoot differs.
-  if (toolName !== 'read_file' && isInsideDir(absTarget, absActiveDir)) {
+  if (isWrite && isInsideDir(absTarget, absActiveDir)) {
     const base = path.basename(absTarget);
     if (CONTROL_PLANE_FILES.has(base)) {
       return {
@@ -188,11 +212,11 @@ function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
   const protectedHashes = manifest.protected_hashes || {};
   const isPinnedVerifier = Object.prototype.hasOwnProperty.call(protectedHashes, relTarget);
 
-  const runDirRel = toPosix(manifest.run_dir);
+  const runDirRel = normalizeRunDirRel(manifest, manifestRepoRoot);
   const isRunSim = runDirRel && relTarget === `${runDirRel}/sim-memory.json`;
   const isPersistentSim = relTarget === 'autoresearch/sim' || relTarget.startsWith('autoresearch/sim/');
 
-  if (toolName === 'read_file') {
+  if (isRead) {
     if (isRunSim || isPersistentSim) {
       return { decision: 'allow' };
     }
@@ -256,6 +280,21 @@ function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
   return { decision: 'allow' };
 }
 
+const evaluateBashCommand = createBashEvaluator({
+  fs,
+  path,
+  crypto,
+  shellSegments,
+  shellSegmentsWithEnv,
+  realpathSafe,
+  readOpenManifest,
+  checkRsiManifestGuard,
+  matchesHoldout,
+  isProtectedEvalPath,
+  CONTROL_PLANE_FILES,
+  hookDir: __dirname
+});
+
 try {
   if (!isEnabled(HOOK_NAME)) emitPreToolAllow();
 
@@ -263,11 +302,19 @@ try {
   if (!stdin || !stdin.toolCall) emitPreToolAllow();
 
   const { name, args = {} } = stdin.toolCall;
-  if (name !== 'read_file' && name !== 'write_file' && name !== 'edit_file') emitPreToolAllow();
+  if (name !== 'read_file' && name !== 'write_file' && name !== 'edit_file' && name !== 'run_command') emitPreToolAllow();
 
   const cwd = getAgentCwd(stdin);
   const active = findActiveRun(cwd);
   if (!active) emitPreToolAllow();
+
+  if (name === 'run_command') {
+    const command = typeof args.CommandLine === 'string' ? args.CommandLine : '';
+    if (!command) emitPreToolAllow();
+    const bashRes = evaluateBashCommand(active.dir, cwd, command);
+    if (!bashRes || bashRes.decision === 'allow') emitPreToolAllow();
+    emitPreTool(bashRes.decision, bashRes.reason);
+  }
 
   const targetPath = typeof args.Path === 'string' ? args.Path : '';
   if (!targetPath) emitPreToolAllow();

@@ -315,11 +315,13 @@ function tokenizeShell(command) {
 
 const REDIRECT = /^&?[<>]+[&|]?$/;
 
-function unwrapCommand(tokens) {
+function unwrapCommandWithEnv(tokens) {
   let index = 0;
   const moved = [];
+  const envAssignments = [];
   while (index < tokens.length) {
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[index])) {
+      envAssignments.push(tokens[index]);
       index += 1;
       continue;
     }
@@ -341,8 +343,11 @@ function unwrapCommand(tokens) {
       index += 1;
       while (tokens[index]) {
         const option = tokens[index];
-        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(option)) index += 1;
-        else if (option === '-S' || option === '--split-string') return [];
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(option)) {
+          envAssignments.push(option);
+          index += 1;
+        }
+        else if (option === '-S' || option === '--split-string') return { tokens: [], envAssignments };
         else if (['-u', '--unset', '-C', '--chdir'].includes(option)) index += 2;
         else if (option.startsWith('-')) index += 1;
         else break;
@@ -360,31 +365,46 @@ function unwrapCommand(tokens) {
     }
     break;
   }
-  return tokens.slice(index).concat(moved);
+  return { tokens: tokens.slice(index).concat(moved), envAssignments };
 }
 
-function shellSegments(command, depth = 0) {
+function unwrapCommand(tokens) {
+  return unwrapCommandWithEnv(tokens).tokens;
+}
+
+function shellSegmentsWithEnv(command, depth = 0, inheritedEnv = []) {
   if (depth > 8 || typeof command !== 'string') return [];
   const parsed = tokenizeShell(command);
   const segments = [];
   for (const original of parsed.segments) {
-    if (path.basename(original[0] || '').toLowerCase() === 'env') {
-      const splitIndex = original.findIndex((item) => item === '-S' || item === '--split-string');
+    let envPrefixCount = 0;
+    const preEnv = [...inheritedEnv];
+    while (envPrefixCount < original.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(original[envPrefixCount])) {
+      preEnv.push(original[envPrefixCount]);
+      envPrefixCount += 1;
+    }
+    if (path.basename(original[envPrefixCount] || '').toLowerCase() === 'env') {
+      const splitIndex = original.findIndex((item, idx) => idx > envPrefixCount && (item === '-S' || item === '--split-string'));
       if (splitIndex >= 0 && original[splitIndex + 1]) {
-        segments.push(...shellSegments(original[splitIndex + 1], depth + 1));
+        const betweenEnv = original
+          .slice(envPrefixCount + 1, splitIndex)
+          .filter((item) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(item));
+        segments.push(...shellSegmentsWithEnv(original[splitIndex + 1], depth + 1, preEnv.concat(betweenEnv)));
         continue;
       }
     }
-    let tokens = unwrapCommand(original);
+    const unwrapped = unwrapCommandWithEnv(original);
+    let tokens = unwrapped.tokens;
+    const segmentEnv = inheritedEnv.concat(unwrapped.envAssignments);
     if (!tokens.length) continue;
     while (tokens.length && /^(?:if|then|elif|else|fi|while|until|do|done|for|case|esac|select|time|!|\{|\})$/.test(tokens[0])) tokens = tokens.slice(1);
     if (!tokens.length) continue;
-    segments.push(tokens);
+    segments.push({ tokens, envAssignments: segmentEnv });
     const executable = path.basename(tokens[0]).toLowerCase();
     if (['sh', 'bash', 'dash', 'zsh', 'ksh'].includes(executable)) {
       const commandIndex = tokens.findIndex((item, index) => index > 0 && (/^-[^-]*c/.test(item) || item === '--command'));
       if (commandIndex >= 0 && tokens[commandIndex + 1]) {
-        segments.push(...shellSegments(tokens[commandIndex + 1], depth + 1));
+        segments.push(...shellSegmentsWithEnv(tokens[commandIndex + 1], depth + 1, segmentEnv));
       }
     }
     if (executable === 'xargs') {
@@ -393,24 +413,28 @@ function shellSegments(command, depth = 0) {
         const option = tokens[commandIndex++];
         if (['-a', '--arg-file', '-d', '--delimiter', '-E', '-I', '--replace', '-L', '--max-lines', '-n', '--max-args', '-P', '--max-procs', '-s', '--max-chars'].includes(option)) commandIndex += 1;
       }
-      if (tokens[commandIndex]) segments.push(tokens.slice(commandIndex));
+      if (tokens[commandIndex]) segments.push({ tokens: tokens.slice(commandIndex), envAssignments: segmentEnv });
     }
     if (executable === 'find') {
       for (let i = 1; i < tokens.length; i++) {
         if ((tokens[i] === '-exec' || tokens[i] === '-execdir') && tokens[i + 1]) {
           const end = tokens.findIndex((item, index) => index > i && (item === ';' || item === '+'));
-          segments.push(tokens.slice(i + 1, end === -1 ? undefined : end));
+          segments.push({ tokens: tokens.slice(i + 1, end === -1 ? undefined : end), envAssignments: segmentEnv });
         }
       }
     }
     if (executable === 'eval' && tokens[1]) {
-      segments.push(...shellSegments(tokens.slice(1).join(' '), depth + 1));
+      segments.push(...shellSegmentsWithEnv(tokens.slice(1).join(' '), depth + 1, segmentEnv));
     }
   }
   for (const substitution of parsed.substitutions) {
-    segments.push(...shellSegments(substitution, depth + 1));
+    segments.push(...shellSegmentsWithEnv(substitution, depth + 1, inheritedEnv));
   }
   return segments;
+}
+
+function shellSegments(command, depth = 0) {
+  return shellSegmentsWithEnv(command, depth).map((entry) => entry.tokens);
 }
 
 function output(obj) {
@@ -701,6 +725,7 @@ module.exports = {
   readTsvTail,
   findRecentTsv,
   shellSegments,
+  shellSegmentsWithEnv,
   unwrapCommand,
   output,
   block,
