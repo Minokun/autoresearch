@@ -646,6 +646,16 @@ assert_contains '"decision":"deny"' "$OUT" "agy eval-guard run_command: denies p
 OUT=$(run_agy_cmd "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" amend request --manifest autoresearch/rsi-ab/rsi-manifest.json --target eval/verify.mjs --evidence c1 --impact 1")
 assert_eq '{"decision":"allow"}' "$OUT" "agy eval-guard run_command: allows amend request"
 
+# Sibling run directory isolation
+AGY_SIB1=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$AGY_BASH_WS\",\"toolCall\":{\"name\":\"write_file\",\"args\":{\"Path\":\"$AGY_BASH_WS/autoresearch/discover-other/discovery-report.md\",\"Content\":\"ok\"}}}")
+assert_eq '{"decision":"allow"}' "$AGY_SIB1" "agy eval-guard write_file: allows sibling discover-other/discovery-report.md"
+AGY_SIB2=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$AGY_BASH_WS\",\"toolCall\":{\"name\":\"write_file\",\"args\":{\"Path\":\"$AGY_BASH_WS/autoresearch/discover-other/discovery-state.json\",\"Content\":\"{}\"}}}")
+assert_eq '{"decision":"allow"}' "$AGY_SIB2" "agy eval-guard write_file: allows sibling discover-other/discovery-state.json"
+AGY_SIB3=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$AGY_BASH_WS\",\"toolCall\":{\"name\":\"write_file\",\"args\":{\"Path\":\"$AGY_BASH_WS/autoresearch/rsi-other/rsi-manifest.json\",\"Content\":\"{}\"}}}")
+assert_contains '"decision":"deny"' "$AGY_SIB3" "agy eval-guard write_file: denies sibling rsi-other/rsi-manifest.json"
+AGY_SIB4=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$AGY_BASH_WS\",\"toolCall\":{\"name\":\"write_file\",\"args\":{\"Path\":\"$AGY_BASH_WS/autoresearch/rsi-other/stage-ledger.json\",\"Content\":\"{}\"}}}")
+assert_contains '"decision":"deny"' "$AGY_SIB4" "agy eval-guard write_file: denies sibling rsi-other/stage-ledger.json"
+
 # Boundary-breaking & anti-conservatism synced protocol markers
 (grep -q "Axis Ω" "$PLUGIN_DIR/commands/autoresearch/discover.md" 2>/dev/null || grep -q "Axis Ω" "$SKILL_DIR/discover.md") \
   && grep -q "Gate -0.5" "$SKILL_DIR/references/research-charter-protocol.md" \

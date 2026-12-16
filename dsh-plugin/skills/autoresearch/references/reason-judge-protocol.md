@@ -32,9 +32,10 @@ The critic MUST:
 1. Tag every weakness `[BLOCKING]` (architectural flaw, security bypass, false claim, broken test contract within `Scope Anchor`, OR **Defensive Value Erosion** under `Domain: product` / `core_differentiators[]` where a verified core differentiator is buried/omitted merely to dodge overclaim risk instead of using honest dual-track framing) or `[MINOR]` (editorial phrasing, line-number nit, or minor formatting)
 2. Identify at least 3 concrete weaknesses in Round 1; in Round ≥2, report `0 [BLOCKING]` honestly when only `[MINOR]` polish remains
 3. Provide concrete evidence for each weakness and suggest what a superior candidate would do differently for `[BLOCKING]` items
-4. Rate candidate on domain-specific criteria (1-10 scale)
-5. Never compliment the candidate — role is purely adversarial
-6. **Pre-Judge Short-Circuit (Round ≥2)**: if Critic reports `0 [BLOCKING]` issues, skip Generate-B, Synthesize, and Blind Judges; keep `Candidate-A` (incumbent) and increment `convergence_count++` (`CONVERGED_NO_BLOCKING` at target).
+4. Tag any unbacktested executable/quantitative/algorithmic rule addition or modification introduced during debate as `[UNVERIFIED_RULE_DELTA]` requiring mandatory post-debate parity verification
+5. Rate candidate on domain-specific criteria (1-10 scale)
+6. Never compliment the candidate — role is purely adversarial
+7. **Pre-Judge Short-Circuit (Round ≥2)**: if Critic reports `0 [BLOCKING]` issues, skip Generate-B, Synthesize, and Blind Judges; keep `Candidate-A` (incumbent) and increment `convergence_count++` (`CONVERGED_NO_BLOCKING` at target).
 
 ## Judge Protocol
 
@@ -80,8 +81,8 @@ If the incumbent changes more than 5 times in the last 8 rounds → recommend ea
 |---|---|
 | `reason-results.tsv` | Per-round: round, candidate_label, judge_verdict, convergence_count, description |
 | `lineage.md` | Full history of all candidates + critiques + judge reasoning |
-| `summary.md` | Final winner, convergence trajectory, key insights |
-| `handoff.json` | Chain handoff with winner as primary finding |
+| `summary.md` | Final winner, convergence trajectory, key insights, and any `[UNVERIFIED_RULE_DELTA]` items requiring end-to-end parity backtest/benchmark before implementation sign-off |
+| `handoff.json` | Chain handoff with winner as primary finding and `unverified_rule_deltas[]` when executable rules changed during debate |
 
 ## TSV Schema
 

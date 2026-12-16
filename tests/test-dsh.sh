@@ -489,6 +489,35 @@ execFileSync('git', ['worktree', 'remove', '--force', wtPath], { cwd: repo });
     command: "python3 -c \"import os; os.popen('node scripts/rsi-gate.mjs amend apply')\"",
   });
   assert.equal(rPyPopen.decision, 'deny', 'DSH must deny python3 os.popen bypass');
+
+  const rStageLedger = await runFor(mainSession, 'write', {
+    file_path: path.join(repo, 'autoresearch/rsi-dsh1/stage-ledger.json'),
+  });
+  assert.equal(rStageLedger.decision, 'deny', 'DSH must deny hand-editing stage-ledger.json');
+  const rHoldoutLedgerRead = await runFor(mainSession, 'read', {
+    file_path: path.join(repo, 'autoresearch/holdout-ledger.json'),
+  });
+  assert.equal(rHoldoutLedgerRead.decision, 'allow', 'DSH must allow reading holdout-ledger.json');
+  const rHoldoutLedgerWrite = await runFor(mainSession, 'write', {
+    file_path: path.join(repo, 'autoresearch/holdout-ledger.json'),
+  });
+  assert.equal(rHoldoutLedgerWrite.decision, 'deny', 'DSH must deny hand-editing holdout-ledger.json');
+  const rSibDiscRep = await runFor(mainSession, 'write', {
+    file_path: path.join(repo, 'autoresearch/discover-other/discovery-report.md'),
+  });
+  assert.equal(rSibDiscRep.decision, 'allow', 'DSH must allow sibling discover-other/discovery-report.md');
+  const rSibDiscState = await runFor(mainSession, 'write', {
+    file_path: path.join(repo, 'autoresearch/discover-other/discovery-state.json'),
+  });
+  assert.equal(rSibDiscState.decision, 'allow', 'DSH must allow sibling discover-other/discovery-state.json');
+  const rSibRsiMan = await runFor(mainSession, 'write', {
+    file_path: path.join(repo, 'autoresearch/rsi-other/rsi-manifest.json'),
+  });
+  assert.equal(rSibRsiMan.decision, 'deny', 'DSH must deny sibling rsi-other/rsi-manifest.json');
+  const rSibStage = await runFor(mainSession, 'write', {
+    file_path: path.join(repo, 'autoresearch/rsi-other/stage-ledger.json'),
+  });
+  assert.equal(rSibStage.decision, 'deny', 'DSH must deny sibling rsi-other/stage-ledger.json');
 }
 
 console.log('UNIT_OK');

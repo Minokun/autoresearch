@@ -256,6 +256,14 @@ OUT=$(run_hook eval-guard.cjs "$(rsi_json Write "{\"file_path\":\"$TMP_RSI/autor
 assert_eq '{}' "$OUT" "eval-guard RSI: allows autoresearch/LEARNINGS.md"
 OUT=$(run_hook eval-guard.cjs "$(rsi_json Write "{\"file_path\":\"$TMP_RSI/autoresearch/playbook.md\"}")" "$TMP_RSI")
 assert_eq '{}' "$OUT" "eval-guard RSI: allows autoresearch/playbook.md"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json Write "{\"file_path\":\"$TMP_RSI/autoresearch/discover-other/discovery-report.md\"}")" "$TMP_RSI")
+assert_eq '{}' "$OUT" "eval-guard RSI: allows sibling discover-other/discovery-report.md"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json Write "{\"file_path\":\"$TMP_RSI/autoresearch/discover-other/discovery-state.json\"}")" "$TMP_RSI")
+assert_eq '{}' "$OUT" "eval-guard RSI: allows sibling discover-other/discovery-state.json"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json Write "{\"file_path\":\"$TMP_RSI/autoresearch/rsi-other/rsi-manifest.json\"}")" "$TMP_RSI")
+assert_contains 'control-plane guard' "$OUT" "eval-guard RSI: denies sibling rsi-other/rsi-manifest.json"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json Write "{\"file_path\":\"$TMP_RSI/autoresearch/rsi-other/stage-ledger.json\"}")" "$TMP_RSI")
+assert_contains 'control-plane guard' "$OUT" "eval-guard RSI: denies sibling rsi-other/stage-ledger.json"
 
 # Bash shell-channel checks
 OUT=$(run_hook eval-guard.cjs "$(rsi_json Bash '{"command":"cat tests/holdout/expected.json"}')" "$TMP_RSI")

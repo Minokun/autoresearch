@@ -12,6 +12,20 @@ import { execFileSync } from 'node:child_process';
 
 const DEFAULT_PROTECTED_RE =
   /(^|[\/_-])(holdout|heldout|ground[-_]?truth|golden|eval[-_]?set|test[-_]?labels)([\/._-]|$)/i;
+const SIBLING_RUN_DIR_RE =
+  /^autoresearch\/(?:discover|rsi|research|reason|plan|debug|fix|security|ship|scenario|predict|learn|probe|improve|evals|regression|orchestrator|classic|autoresearch|staged|swarm)-[a-zA-Z0-9._-]+(?:\/|$)/;
+const SIBLING_CLI_CONTROL_FILES = new Set([
+  'rsi-manifest.json',
+  'rsi-results.tsv',
+  'sim-memory.json',
+  'initial-untracked.json',
+  'swarm-state.json',
+  'swarm-board.jsonl',
+  'stage-ledger.json',
+  'holdout-ledger.json',
+  'incumbent_items.json',
+  'eval-amendments.json',
+]);
 
 const CONTROL_PLANE_FILES = new Set([
   'rsi-manifest.json',
@@ -20,6 +34,12 @@ const CONTROL_PLANE_FILES = new Set([
   'initial-untracked.json',
   'swarm-state.json',
   'swarm-board.jsonl',
+  'stepping-stones.json',
+  'probe-ledger.tsv',
+  'discovery-state.json',
+  'stage-ledger.json',
+  'research-charter.md',
+  'holdout-ledger.json',
   'incumbent_items.json',
   'eval-amendments.json',
 ]);
@@ -399,9 +419,12 @@ function checkRsiManifestGuard(activeDir, cwd, mode, targetPath) {
   const isRunSim = runDirRel && relTarget === `${runDirRel}/sim-memory.json`;
   const isPersistentSim =
     relTarget === 'autoresearch/sim' || relTarget.startsWith('autoresearch/sim/');
+  const isHoldoutLedger =
+    relTarget === 'autoresearch/holdout-ledger.json' ||
+    (originRepoRoot && absTarget === path.join(originRepoRoot, 'autoresearch', 'holdout-ledger.json'));
 
   if (mode === 'read') {
-    if (isRunSim || isPersistentSim) {
+    if (isRunSim || isPersistentSim || isHoldoutLedger) {
       return { decision: 'allow' };
     }
     if (
@@ -432,6 +455,12 @@ function checkRsiManifestGuard(activeDir, cwd, mode, targetPath) {
       reason: `Autoresearch RSI SIM-guard: '${relTarget}' is managed exclusively by 'rsi-gate.mjs sim publish' and cannot be hand-edited during an active RSI run.`,
     };
   }
+  if (isHoldoutLedger) {
+    return {
+      decision: 'deny',
+      reason: `Autoresearch RSI control-plane guard: '${relTarget}' is managed exclusively by 'rsi-gate.mjs holdout' / 'finalize' and cannot be hand-edited during an active RSI run.`,
+    };
+  }
   if (
     relTarget === 'autoresearch/LEARNINGS.md' ||
     relTarget === 'autoresearch/playbook.md' ||
@@ -454,6 +483,17 @@ function checkRsiManifestGuard(activeDir, cwd, mode, targetPath) {
       decision: 'deny',
       reason: `Autoresearch RSI holdout-guard: '${relTarget}' is protected holdout/evaluation data and cannot be modified during an active RSI run.`,
     };
+  }
+
+  if (SIBLING_RUN_DIR_RE.test(relTarget)) {
+    const base = path.posix.basename(relTarget);
+    if (SIBLING_CLI_CONTROL_FILES.has(base)) {
+      return {
+        decision: 'deny',
+        reason: `Autoresearch RSI control-plane guard: '${relTarget}' is managed exclusively by rsi-gate.mjs / swarm-ctl.mjs and cannot be hand-edited.`,
+      };
+    }
+    return { decision: 'allow' };
   }
 
   if (

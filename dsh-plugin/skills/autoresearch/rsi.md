@@ -176,9 +176,9 @@ When the loop finishes, if `incumbent.sha != baseline.sha` (OR whenever a standa
 
 ## Phase 4: Paired Sealed Holdout, Promotion Brief & CRSI Compounding
 
-1. **Finalize & Paired Baseline-vs-Incumbent Sealed Holdout**: close the RSI run via the control plane BEFORE publishing SIM (if `critic-report.json` has `verdict: "REJECT_CHEAT"`, `finalize` automatically blocks running `holdout_cmd` so the sealed split is not burned; otherwise it executes `holdout_cmd` on both incumbent and baseline-restored scope files without leaking raw holdout items, verifies `active_branch_coverage` when reported, removes `.ar-active`, sets `status: "closed"`, regenerates `promotion-brief.md` with the holdout Baseline-vs-Incumbent table, and syncs the run ledger back to the origin repo if in a linked worktree):
+1. **Finalize & Paired Baseline-vs-Incumbent Sealed Holdout**: close the RSI run via the control plane BEFORE publishing SIM (if `critic-report.json` has `verdict: "REJECT_CHEAT"`, `finalize` automatically blocks running `holdout_cmd` so the sealed split is not burned; if `<repo>autoresearch/holdout-ledger.json` shows `opens_count >= 1` for that `holdout_id`, `finalize` fails closed with `holdout-budget-exhausted` unless `--ack-degraded-holdout` is explicitly passed with user approval; otherwise it executes `holdout_cmd` on both incumbent and baseline-restored scope files without leaking raw holdout items, verifies `active_branch_coverage` when reported, removes `.ar-active`, sets `status: "closed"`, regenerates `promotion-brief.md` with the holdout Baseline-vs-Incumbent table, and syncs the run ledger back to the origin repo if in a linked worktree):
    ```bash
-   node <skill_dir>/scripts/rsi-gate.mjs finalize --manifest <run_dir>/rsi-manifest.json [--holdout-cmd "<cmd>"] [--skip-baseline-holdout] [--publish-sim]
+   node <skill_dir>/scripts/rsi-gate.mjs finalize --manifest <run_dir>/rsi-manifest.json [--holdout-cmd "<cmd>"] [--holdout-id <id>] [--ack-degraded-holdout] [--skip-baseline-holdout] [--publish-sim]
    ```
 2. Present `<run_dir>/promotion-brief.md` to the user:
    - Baseline vs Incumbent metric + Guard-Metric compliance + Paired Sealed Holdout delta

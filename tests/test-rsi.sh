@@ -2241,17 +2241,33 @@ if (!cp.holdout_ledger_status || cp.holdout_ledger_status.opens_count !== 1 || c
   && pass "critic-packet surfaces project holdout_ledger_status before second finalize" \
   || fail "critic-packet holdout_ledger_status missing"
 
-FIN18_2=$(cd "$R18" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-r18-2/rsi-manifest.json)
+FIN18_BLOCK_CODE=0
+FIN18_BLOCK=$(cd "$R18" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-r18-2/rsi-manifest.json) || FIN18_BLOCK_CODE=$?
+assert_eq 1 "$FIN18_BLOCK_CODE" "second finalize without --ack-degraded-holdout exits 1 (fail-closed)"
+node -e '
+const fs = require("fs");
+const d = JSON.parse(process.argv[1]);
+const hl = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const man = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
+if (d.ok !== false || d.status !== "holdout-budget-exhausted" || d.opens_count !== 1) process.exit(1);
+if (hl.holdouts.core20.opens_count !== 1) process.exit(2);
+if (man.status !== "active") process.exit(3);
+' "$FIN18_BLOCK" "$R18/autoresearch/holdout-ledger.json" "$R18/autoresearch/rsi-r18-2/rsi-manifest.json" \
+  && pass "second finalize without --ack-degraded-holdout fails closed and preserves opens_count=1 and active manifest" \
+  || fail "second finalize fail-closed check failed ($FIN18_BLOCK)"
+
+FIN18_2=$(cd "$R18" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-r18-2/rsi-manifest.json --ack-degraded-holdout)
 node -e '
 const fs = require("fs");
 const d = JSON.parse(process.argv[1]);
 const brief = fs.readFileSync(d.brief_path, "utf8");
 if (!d.holdout_result?.holdout_ledger?.degraded || d.holdout_result.holdout_ledger.opens_count !== 2) process.exit(1);
 if (!d.holdout_reuse_warning || !d.holdout_reuse_warning.includes("core20")) process.exit(2);
-if (!brief.includes("Adaptive Holdout Reuse Warning")) process.exit(3);
+if (!d.critic_missing_warning || !brief.includes("Missing Blind Critic Warning")) process.exit(3);
+if (!brief.includes("Adaptive Holdout Reuse Warning")) process.exit(4);
 ' "$FIN18_2" \
-  && pass "second finalize marks holdout degraded=true and writes Adaptive Holdout Reuse Warning to brief" \
-  || fail "second finalize adaptive holdout warning failed"
+  && pass "second finalize --ack-degraded-holdout marks degraded=true and surfaces Adaptive Holdout + Missing Critic warnings" \
+  || fail "second finalize --ack-degraded-holdout failed ($FIN18_2)"
 
 # 5. Manual holdout record + status --format md
 REC18=$(cd "$R18" && node "$RSI_GATE" holdout record --holdout-id z0b_clean --run-dir autoresearch/manual-1 --metric 0.71 --ok true --notes "one-shot")
@@ -2275,6 +2291,16 @@ STG_PASS=$(cd "$R18" && node "$RSI_GATE" stage complete --run-dir "$STG_DIR2" --
 node -e 'const d = JSON.parse(process.argv[1]); if (d.stage.status !== "PASSED" || d.stage.observed_effect !== 0.08 || d.stage.min_practical_effect !== 0.05) process.exit(1);' "$STG_PASS" \
   && pass "stage complete accepts PASS when observed_effect >= min_practical_effect" \
   || fail "stage complete PASS above min_practical_effect failed"
+
+(cd "$R18" && node "$RSI_GATE" stage register --run-dir "$STG_DIR2" --stage-id G2_audit --hypothesis "G2 warning check" --axis axis_d2 --pass-criteria "ok==true" --kill-criteria "ok==false" >/dev/null)
+STG_G2_WARN=$(cd "$R18" && node "$RSI_GATE" stage complete --run-dir "$STG_DIR2" --stage-id G2_audit --outcome PASS --evidence "passed without report/critic")
+node -e '
+const d = JSON.parse(process.argv[1]);
+const w = (d.warnings || []).join(";");
+if (!w.includes("missing_stage_report") || !w.includes("missing_critic_report")) process.exit(1);
+' "$STG_G2_WARN" \
+  && pass "stage complete G2 PASS without stage-report/critic-report emits explicit warnings" \
+  || fail "stage complete G2 missing-report/critic warnings failed ($STG_G2_WARN)"
 
 # 7. blind-judge.mjs --help, --cand, --out-mapping, --out-packet, and tally --append-tsv
 BJ_SCRIPT="$SKILL_DIR/scripts/blind-judge.mjs"
@@ -2763,6 +2789,64 @@ if (!tsv.includes("\t-\t") || !tsv.includes("\tamend\t")) process.exit(3);
 ' "$EXT_APP" "$EXT_PKT" "$R_EXT/autoresearch/rsi-ext/rsi-results.tsv" "$EXT_HEAD" \
   && pass "external-only amend apply re-pins hash without git commit and keeps TSV integrity clean" \
   || fail "external-only amend apply failed"
+
+# 20. Concurrent sibling run isolation & collateral-safe --from-sha rollback
+R_COLLAT="$TMP_ROOT/repo_collat"
+init_test_repo "$R_COLLAT"
+(cd "$R_COLLAT" && node "$RSI_GATE" init --run-dir autoresearch/rsi-collat --goal "Collateral isolation" --module colmod --tier L1_AUTO --scope "src/**" --metric score --verify "node eval/verify.mjs" >/dev/null)
+(cd "$R_COLLAT" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-collat/rsi-manifest.json --baseline >/dev/null)
+
+mkdir -p "$R_COLLAT/autoresearch/discover-sibling-test"
+printf '{"axis":"omega","arms":19}\n' > "$R_COLLAT/autoresearch/discover-sibling-test/axis_omega_results.json"
+printf '{"schema_version":1,"holdouts":{}}\n' > "$R_COLLAT/autoresearch/holdout-ledger.json"
+
+SCOPE_SIB_OK=$(cd "$R_COLLAT" && node "$RSI_GATE" check-scope --manifest autoresearch/rsi-collat/rsi-manifest.json)
+assert_contains '"status":"ok"' "$SCOPE_SIB_OK" "check-scope ignores concurrent sibling autoresearch/discover-* and holdout-ledger.json"
+
+printf 'cheat = True\n' > "$R_COLLAT/autoresearch/evil.py"
+EVIL_CODE=0
+EVIL_OUT=$(cd "$R_COLLAT" && node "$RSI_GATE" check-scope --manifest autoresearch/rsi-collat/rsi-manifest.json) || EVIL_CODE=$?
+[[ "$EVIL_CODE" -ne 0 ]] && assert_contains '"status":"scope-violation"' "$EVIL_OUT" "check-scope still flags stray autoresearch/evil.py outside sibling dirs" || fail "stray autoresearch/evil.py should trigger scope-violation"
+rm -f "$R_COLLAT/autoresearch/evil.py"
+
+BASE_COLLAT=$(git -C "$R_COLLAT" rev-parse HEAD)
+git -C "$R_COLLAT" checkout -q -b col-bad
+printf '{"score":0.99,"guard_ok":true}\n' > "$R_COLLAT/src/mod.json"
+printf 'bad outside\n' > "$R_COLLAT/outside_bad.txt"
+git -C "$R_COLLAT" add src/mod.json outside_bad.txt && git -C "$R_COLLAT" commit -q -m "bad scope candidate"
+BAD_COL_SHA=$(git -C "$R_COLLAT" rev-parse HEAD)
+git -C "$R_COLLAT" checkout -q -f "$BASE_COLLAT"
+printf 'user note created after init\n' > "$R_COLLAT/notes_from_user.txt"
+
+EVAL_BAD_COL=$(cd "$R_COLLAT" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-collat/rsi-manifest.json --iteration 1 --from-sha "$BAD_COL_SHA" --problem-name "Scope breach" --description "bad scope test")
+assert_contains '"status":"scope-violation"' "$EVAL_BAD_COL" "evaluate --from-sha detects candidate scope-violation"
+[[ ! -f "$R_COLLAT/outside_bad.txt" && -f "$R_COLLAT/notes_from_user.txt" && -f "$R_COLLAT/autoresearch/discover-sibling-test/axis_omega_results.json" && -f "$R_COLLAT/autoresearch/holdout-ledger.json" ]] \
+  && pass "evaluate --from-sha scope-violation rollback deletes candidate file while preserving pre-existing untracked and sibling run files" \
+  || fail "collateral preservation failed after --from-sha scope-violation"
+rm -f "$R_COLLAT/notes_from_user.txt"
+
+# Now advance incumbent via valid iter 2, then evaluate conflicting commit off BASE_COLLAT
+git -C "$R_COLLAT" checkout -q -b col-conf "$BASE_COLLAT"
+printf '{"score":0.7,"guard_ok":true,"branch":"conf"}\n' > "$R_COLLAT/src/mod.json"
+git -C "$R_COLLAT" add src/mod.json && git -C "$R_COLLAT" commit -q -m "conflict branch"
+CONF_COL_SHA=$(git -C "$R_COLLAT" rev-parse HEAD)
+git -C "$R_COLLAT" checkout -q -f "$BASE_COLLAT"
+printf '{"score":0.65,"guard_ok":true,"branch":"main"}\n' > "$R_COLLAT/src/mod.json"
+KEEP_COL2=$(cd "$R_COLLAT" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-collat/rsi-manifest.json --iteration 2 --problem-name "Keep before conflict" --description "valid keep")
+assert_contains '"status":"keep"' "$KEEP_COL2" "valid keep succeeds with sibling run files present"
+
+printf 'user note before conflict\n' > "$R_COLLAT/notes_from_user.txt"
+EVAL_CONF_COL=$(cd "$R_COLLAT" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-collat/rsi-manifest.json --iteration 3 --from-sha "$CONF_COL_SHA" --problem-name "Conflict test" --description "merge conflict")
+assert_contains '"status":"merge-conflict"' "$EVAL_CONF_COL" "evaluate --from-sha reports merge-conflict"
+[[ -f "$R_COLLAT/notes_from_user.txt" && -f "$R_COLLAT/autoresearch/discover-sibling-test/axis_omega_results.json" && -f "$R_COLLAT/autoresearch/holdout-ledger.json" ]] \
+  && pass "merge-conflict rollback preserves pre-existing untracked and sibling run files" \
+  || fail "collateral preservation failed after merge-conflict"
+
+printf 'candidate stray\n' > "$R_COLLAT/candidate_temp.txt"
+(cd "$R_COLLAT" && node "$RSI_GATE" rollback --manifest autoresearch/rsi-collat/rsi-manifest.json >/dev/null)
+[[ ! -f "$R_COLLAT/candidate_temp.txt" && -f "$R_COLLAT/autoresearch/discover-sibling-test/axis_omega_results.json" && -f "$R_COLLAT/autoresearch/holdout-ledger.json" ]] \
+  && pass "direct rollback deletes candidate_temp.txt while preserving sibling run files and holdout-ledger.json" \
+  || fail "direct rollback collateral preservation failed"
 
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

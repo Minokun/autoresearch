@@ -76,6 +76,14 @@ node <skill_dir>/scripts/rsi-gate.mjs stage status --run-dir <run_dir> [--format
    - Enforces **Check 8 (`attribution_evidence_verified`)**: every claimed degradation cause (e.g. "low-light vs domain OOD") must match measured slice numbers (`luminance median`, per-line counts), blocking intuition-based misdiagnosis.
    - Enforces **Check 9 (`structural_baseline_checked`)**: verifies improvement exceeds the minimal non-LLM structural control.
 3. **One-Shot Sealed Holdout & Project-Level Budget**:
-   - Before touching a sealed holdout, check `<repo>autoresearch/holdout-ledger.json` via `node <skill_dir>/scripts/rsi-gate.mjs holdout check --holdout-id <id>`. If `opens_count >= 1`, acknowledge that opening the same split again degrades it to validation-set level (`degraded: true`) or rotate to a fresh untouched split.
+   - Before touching a sealed holdout, check `<repo>autoresearch/holdout-ledger.json` via `node <skill_dir>/scripts/rsi-gate.mjs holdout check --holdout-id <id>`. If `opens_count >= 1`, `rsi-gate.mjs finalize` now fails closed (`holdout-budget-exhausted`) unless `--ack-degraded-holdout` (with explicit user approval) is passed; NEVER label any re-opened holdout `"single_shot_sealed": true` — either acknowledge `degraded: true` (validation-set level) or rotate to a fresh untouched split.
    - Execute the sealed holdout (`rsi-gate.mjs finalize --holdout-cmd ...` or `rsi-gate.mjs holdout record --holdout-id <id> --run-dir <run_dir> --ok <true|false> --metric <val>`) ONLY AFTER G2 passes AND the Blind Critic returns `APPROVE` (or user explicitly overrides `NEEDS_HUMAN_REVIEW`).
 4. **Handoff Between Tracks**: When a Staged Research run establishes a new model/pipeline baseline, emit `handoff.json` pointing downstream to a Quick RSI run (`autoresearch:rsi`) for fine-grained policy/post-processing evolution with `--carry-sim`.
+
+---
+
+## 4. Branch, Session-Boundary & Closeout Hygiene
+
+1. **Zero Production Stacking on Unpromoted Branches**: NEVER stack production, serving, or UI edits on top of an unpromoted `research/*` or `rsi/*` branch. When a run is non-promoted (`KILL_STAGE` or below promotion gate), cherry-pick only explicitly promoted sub-components onto `main` and return checkout to `main` cleanly.
+2. **Mandatory Closeout Even on Non-Promotion**: Run Human-Gated Memory Closeout (`LEARNINGS.md` + `playbook.md` via `scripts/learnings.mjs`) at the end of every completed or killed staged track so negative mechanisms are never lost.
+3. **Session Boundary Hygiene**: Emit `handoff.json` and start a fresh session at major phase transitions (e.g., transitioning from multi-stage research to full-scale production rollout or UI delivery) to avoid long-session context compaction and protocol drift.

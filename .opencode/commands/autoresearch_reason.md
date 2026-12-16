@@ -29,6 +29,7 @@ Remaining text not matching flags = task description.
 
 If chained from `improve` / `probe` / Orchestrator or a recent `autoresearch/*/handoff.json` is referenced:
 - Read `handoff.json` (plus linked `prd-*.md`, `findings[]`, `charter_path` distilled `[DEAD_END]`/guardrail lines, bounded `grounded_constraints[]` `<= 10` single-line verified `file:line`/metric facts, `core_differentiators[]` if present, and `experiment_seed`) to pre-fill `Task:` and `Domain:` instead of asking the user to re-enter them.
+- **MPES ROI Gate**: if upstream `handoff.json` marks the candidate `BELOW_MPES` (or net delta `< min_practical_effect`, or extreme baseline collinearity with sub-MPES gain), surface an explicit ROI warning and confirm with the user via `question` before spending debate rounds.
 
 ## Setup (if Task or Domain missing)
 
@@ -78,7 +79,7 @@ If all provided → skip. When calling `question`, keep 2–4 concise option lab
 - Each judge evaluates independently and produces `{"judge": N, "winner": "Label-?", "ranking": [...], "scores": {"Label-?": <0-100>, ...}, "margin_class": "decisive" | "marginal"}` + one-paragraph justification
 - Run `node scripts/blind-judge.mjs tally <mapping.json> <votes.json> [--append-tsv <run_dir>/reason-results.tsv --round <N> --convergence-count <K>]` (and in Round ≥2 MUST pass `--incumbent Candidate-A --min-score-delta 3`) to de-anonymize votes, enforce tie-breaking / materiality gating, append TSV cleanly, and emit `winner`, `material_upgrade`, `effective_incumbent`, and `agreement_rate`
 
-> **Swarm Mode (Mode B Default-ON; `references/swarm-protocol.md`):** Unless `--no-swarm`/`--serial`/`--dry-run` or unavailable, initialize `swarm-ctl.mjs init --mode debate` (read-only `workspace:"inherit"`): run Author-A/Critic/Author-B/Synthesizer across `#control`/`#debate` (max 2 rounds).
+> **Swarm Mode (Mode B Default-ON; `references/swarm-protocol.md`):** Unless `--no-swarm`/`--serial`/`--dry-run` or unavailable, initialize `swarm-ctl.mjs init --mode debate` (read-only `workspace:"inherit"`): run Author-A/Critic/Author-B/Synthesizer across `#control`/`#debate` (max 2 rounds). Never silently bypass Mode B Swarm with serial `invoke_subagent` loops — if falling back due to Auto-Scale Guard or host unavailability, print `[swarm] auto-serial: <reason>` explicitly (or honor `--no-swarm`/`--serial`).
 > **Hard Non-Swarm `#blind` Rule:** Blind Judges (`scripts/blind-judge.mjs`) MUST NEVER be spawned as Swarm or Team members (`swarm.add` / `Agent(team_name=...)` / team `subagent` FORBIDDEN) — dispatch judges strictly in isolated zero-history `#blind` (`run_workflow` / standalone non-team `Agent` / `workflow`).
 
 ### Phase 6: Convergence Check
@@ -99,6 +100,12 @@ Append to TSV: round, timestamp, winning candidate label, judge verdict, converg
 ### Eval Checkpoint & Bounded Check
 - If `--evals` and `current_round % interval == 0` → run `SKILL.md` Eval Checkpoint (`Incumbent: {label} | Convergence: {count}/{target} | Oscillations: {n}`).
 - If bounded and `current_round >= max_iterations` → exit loop.
+
+## Post-Debate Executable / Quantitative Rule Parity Gate
+
+Whenever the winning candidate introduces, modifies, or tightens executable, quantitative, or algorithmic rules relative to an upstream verified baseline/candidate (e.g., adding a trim, filter, threshold, or fallback rule during debate):
+- Tag every unbacktested rule addition/modification as `[UNVERIFIED_RULE_DELTA]` in `summary.md` and `handoff.json`.
+- **Do NOT declare implementation complete** or present code/strategy changes as ready until an end-to-end parity backtest/benchmark verifies zero regression against the pre-`reason` baseline across scale, cost, and OOS slices.
 
 ## Output
 

@@ -46,6 +46,20 @@ const CONTROL_PLANE_FILES = new Set([
   'eval-amendments.json'
 ]);
 const DEFAULT_PROTECTED_RE = /(^|[\/_-])(holdout|heldout|ground[-_]?truth|golden|eval[-_]?set|test[-_]?labels)([\/._-]|$)/i;
+const SIBLING_RUN_DIR_RE =
+  /^autoresearch\/(?:discover|rsi|research|reason|plan|debug|fix|security|ship|scenario|predict|learn|probe|improve|evals|regression|orchestrator|classic|autoresearch|staged|swarm)-[a-zA-Z0-9._-]+(?:\/|$)/;
+const SIBLING_CLI_CONTROL_FILES = new Set([
+  'rsi-manifest.json',
+  'rsi-results.tsv',
+  'sim-memory.json',
+  'initial-untracked.json',
+  'swarm-state.json',
+  'swarm-board.jsonl',
+  'stage-ledger.json',
+  'holdout-ledger.json',
+  'incumbent_items.json',
+  'eval-amendments.json'
+]);
 
 function toPosix(p) {
   return String(p || '')
@@ -294,6 +308,18 @@ function checkRsiManifestGuard(activeDir, cwd, modeOrToolName, targetPath) {
       category: 'holdout-guard',
       reason: `Autoresearch RSI holdout-guard: '${relTarget}' is protected holdout/evaluation data and cannot be modified during an active RSI run.`
     };
+  }
+
+  if (SIBLING_RUN_DIR_RE.test(relTarget)) {
+    const base = path.posix.basename(relTarget);
+    if (SIBLING_CLI_CONTROL_FILES.has(base)) {
+      return {
+        decision: 'deny',
+        category: 'control-plane-guard',
+        reason: `Autoresearch RSI control-plane guard: '${relTarget}' is managed exclusively by rsi-gate.mjs / swarm-ctl.mjs and cannot be hand-edited.`
+      };
+    }
+    return { decision: 'allow' };
   }
 
   if (Array.isArray(manifest.scope) && manifest.scope.length > 0 && !matchesAnyGlob(relTarget, manifest.scope)) {

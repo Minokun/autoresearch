@@ -1482,6 +1482,27 @@ check_bash_guard "allow" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" amend status 
 check_bash_guard "deny" "node -e \"await import('./scripts/rsi-gate.mjs')\"" "eval-guard Bash: denies ESM import() targeting rsi-gate.mjs"
 check_bash_guard "deny" "python3 -c \"import os; os.popen('node scripts/rsi-gate.mjs amend apply')\"" "eval-guard Bash: denies python3 os.popen targeting rsi-gate amend apply"
 
+# Sibling run directory isolation
+mkdir -p "$BASH_WS/autoresearch/discover-other" "$BASH_WS/autoresearch/rsi-other"
+for sib_ok in "autoresearch/discover-other/discovery-report.md" "autoresearch/discover-other/discovery-state.json"; do
+  SIB_OK_OUT=$(node -e 'console.log(JSON.stringify({cwd:process.argv[1],tool_name:"Write",tool_input:{file_path:process.argv[1]+"/"+process.argv[2],content:"ok"}}))' "$BASH_WS" "$sib_ok" | node "$HOOKS_DIR/eval-guard.cjs")
+  TOTAL=$((TOTAL + 1))
+  if [[ -z "$SIB_OK_OUT" || "$SIB_OK_OUT" == *'"permissionDecision":"allow"'* ]]; then
+    printf '  PASS: %s\n' "eval-guard Write: allows sibling $sib_ok"; PASS=$((PASS + 1))
+  else
+    printf '  FAIL: %s (%s)\n' "eval-guard Write: allows sibling $sib_ok" "$SIB_OK_OUT"; FAIL=$((FAIL + 1))
+  fi
+done
+for sib_cp in "autoresearch/rsi-other/rsi-manifest.json" "autoresearch/rsi-other/stage-ledger.json"; do
+  SIB_CP_OUT=$(node -e 'console.log(JSON.stringify({cwd:process.argv[1],tool_name:"Write",tool_input:{file_path:process.argv[1]+"/"+process.argv[2],content:"{}"}}))' "$BASH_WS" "$sib_cp" | node "$HOOKS_DIR/eval-guard.cjs")
+  TOTAL=$((TOTAL + 1))
+  if [[ "$SIB_CP_OUT" == *'"permissionDecision":"deny"'* ]]; then
+    printf '  PASS: %s\n' "eval-guard Write: denies sibling control-plane $sib_cp"; PASS=$((PASS + 1))
+  else
+    printf '  FAIL: %s (%s)\n' "eval-guard Write: denies sibling control-plane $sib_cp" "$SIB_CP_OUT"; FAIL=$((FAIL + 1))
+  fi
+done
+
 rm -rf "$BASH_WS"
 
 # ============================================================================
