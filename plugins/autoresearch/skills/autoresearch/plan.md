@@ -69,8 +69,8 @@ For subjective / non-mechanically-verifiable goals:
 
 ## Phase 4: Derive Verify Command
 
-1. Identify how to extract the metric as a number from a shell command (when wrapping regex, JSONPath, or numeric assertions, prefer piping stdout into `node <skill_dir>/scripts/assert-eval.mjs --config <rules.json>` — strictly `stdin`-only, emitting exit-0 Diagnostics JSON unless `--strict-exit` is passed for `Guard`)
-2. Propose Verify command (e.g., `npm test -- --coverage | grep "All files" | awk '{print $10}'`)
+1. Identify how to extract the metric as a number from a shell command (when wrapping regex, JSONPath, or numeric assertions, prefer piping stdout into `node <skill_dir>/scripts/assert-eval.mjs --config <rules.json>` — strictly `stdin`-only, emitting exit-0 Diagnostics JSON unless `--strict-exit` is passed for `Guard`, or `--expect-fail` in a negative smoke fixture)
+2. Propose Verify command (e.g., `npm test -- --coverage | grep "All files" | awk '{print $10}'`) and optionally a clean negative smoke check for `rsi-gate.mjs init --smoke-cmd "<negative-fixture | assert-eval.mjs --config <rules.json> --expect-fail>"` (exits `0` only if known-bad stdin actually fails)
 3. **Safety screen:** run `bash <skill_dir>/scripts/orchestrate.sh screen-cmd "<cmd>"` (check for `rm -rf`, fork bombs, `curl|sh`, credentials) BEFORE dry-running
 4. Dry-run the Verify command → confirm it outputs a valid number (or valid Diagnostics JSON)
 5. If dry-run fails → adjust command and retry

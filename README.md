@@ -25,7 +25,7 @@ Actively maintained fork of [uditgoenka/autoresearch](https://github.com/uditgoe
 
 *You don't need AGI. You need a goal, a mechanical verifier, a leakage firewall, and a loop that compounds.*
 
-**Supports Google Antigravity, Claude Code, DeepSeek Harness (DSH), Devin, OpenCode, OpenAI Codex, pi, and Muse across the core 16-command skill, deterministic tooling, and verification surface. Native runtime guardrails ship for Antigravity, Claude Code, DSH, Devin, and pi; native Tri-Mode Swarm orchestration ships for Antigravity, Claude Code Agent Teams, and DSH.**
+**Supports Google Antigravity, Claude Code, DeepSeek Harness (DSH), OpenAI Codex, Devin, OpenCode, pi, and Muse across the core 16-command skill, deterministic tooling, and verification surface. Native runtime guardrails ship for Antigravity, Claude Code, DSH, OpenAI Codex, Devin, and pi; native Tri-Mode Swarm orchestration ships for Antigravity, Claude Code Agent Teams, DSH, and OpenAI Codex Multi-Agent.**
 
 > **v2.3.11 (`v3.1.1`) — Lossless Lightweight Product-Decision Lane, Symmetric `reason` Wiring & Blind-Judge Materiality Fix:** Refactors `improve --depth shallow` into a **`[swarm] auto-serial` Counter-Prior-First 5-iteration lane** (Iter 1 independent external ICP/competitor `WebSearch` *before* Iter 2 codebase/UX/contract audit and Iter 3 unit-economics/anti-leakage audit, CJK-fair `<= 120`-line `research-findings.md`, grounded Setup skip, shallow saturation, and fail-closed `USER_INTERRUPT` chain halt on conflict); **deduplicates redundant red-teaming** on `improve --chain reason` (skipping standalone Mode B `Pre-mortem` and unrequested PRDs while preserving inline `Pre-mortem & Falsification` and forwarding downstream `Domain: product Iterations: 4 --convergence 2 --judges 3`); wires symmetric `grounded_constraints[]` (`<= 10`), `charter_path`, `experiment_seed`, and `<= 250`-line candidate density discipline across `reason.md`; splits Phase 0 product routing into **Sub-Lane A vs. Sub-Lane B** with an **AI-SaaS triage override** and **6-Block Bounded Compact Charter** (never weakening `discover` / `rsi`); and fixes `scripts/blind-judge.mjs` so 3rd-place incumbents defeated by two close finalists (`+delta >= min_score_delta`) no longer falsely block `material_upgrade`.
 
@@ -105,14 +105,15 @@ This fork (`main` branch on `Minokun/autoresearch-swarm`; upstream reference tra
 5. **Pre-Submit & Serial `--scope-hash` Deduplication, Self-Metabolizing Memory & Hardened 4-Host Parity (`v2.3.06`)**
    - **Deduplication**: git-free `swarm-ctl.mjs hash-files` + `submit --scope-hash` pre-submit rejection and `rsi-gate.mjs` `<run_dir>/seen-hashes.json` serial rollback dedup.
    - **Self-Metabolizing Memory (`scripts/learnings.mjs`)**: first-class `[CORRECTION]` rules, `[scope:<glob>]`, monotonic `[L-xxx]` IDs (`os.tmpdir()` exclusive lock), CJK-aware `<=800`-token BM25 + `<=320`-token pinned slot, Coordinator `--resolve-origin`, `supersede`, and human-gated `consolidate --apply`.
-   - **Verification & 4-Host `eval-guard` Parity**: `stdin`-only ReDoS-safe `scripts/assert-eval.mjs`, `rsi-gate.mjs cmdInit` command screening, dual-domain `protected_hashes` + `external_tool_hashes`, static anti-gaming diff probes, safe Phase 0 auto-discovery (`plan.md` / `rsi.md`), and unified linked-worktree + swarm control-plane + `origin_repo_root` `LEARNINGS.md` protection across **Antigravity**, **Claude Code**, **DSH**, and **Devin**.
+   - **Verification & 5-Host `eval-guard` Parity**: `stdin`-only ReDoS-safe `scripts/assert-eval.mjs`, `rsi-gate.mjs cmdInit` command screening, dual-domain `protected_hashes` + `external_tool_hashes`, static anti-gaming diff probes, safe Phase 0 auto-discovery (`plan.md` / `rsi.md`), and unified linked-worktree + swarm control-plane + `origin_repo_root` `LEARNINGS.md` protection across **Antigravity**, **Claude Code**, **DSH**, **OpenAI Codex**, and **Devin**.
 6. **Tri-Mode Default-ON Swarm Engine (`references/swarm-protocol.md`, `scripts/swarm-ctl.mjs`)**
-   - **Default-ON with Graceful Opt-Out, Auto-Scale Guard & Multi-Track Sharding**: Swarm Mode is **ON by default** on Swarm-capable hosts (Antigravity native `swarm`, Claude Code Agent Teams, DSH `dsh-agent-team`), with `--no-swarm` / `--serial` opt-out (`--swarm` explicit alias, `--dry-run` topology preview), automatic fallback when team primitives are unavailable, **Auto-Scale Guard** (`[swarm] auto-serial: <reason>`) with `--execution-mode` / `--serial-reason` tracking, and **Multi-Track Mode C Sharding** for 2+ disjoint tracks.
+   - **Default-ON with Graceful Opt-Out, Auto-Scale Guard & Multi-Track Sharding**: Swarm Mode is **ON by default** on Swarm-capable hosts (Antigravity native `swarm`, Claude Code Agent Teams, DSH `dsh-agent-team`, OpenAI Codex Multi-Agent `spawn_agent` + `.codex/agents/autoresearch-*.toml`), with `--no-swarm` / `--serial` opt-out (`--swarm` explicit alias, `--dry-run` topology preview), automatic fallback when team primitives are unavailable, **Auto-Scale Guard** (`[swarm] auto-serial: <reason>`) with `--execution-mode` / `--serial-reason` tracking, and **Multi-Track Mode C Sharding** for 2+ disjoint tracks.
    - **Mode A / Mode B / Mode C**: **Mode A-RSI** (`coordinator` + `rsi-gate.mjs`, `diagnostician`, `#debate`-excluded `wildcard`, `live-critic`, `STALE_BASE` cherry-pick, `#blind` review) & **Mode A-Classic**; **Mode B** (`predict`, `reason` zero-history `#blind` via `blind-judge.mjs`, `probe --mode autonomous`, `improve` Pre-mortem); **Mode C** (`security`, `debug` Race-to-Repro `[FOUND_REPRO]`, `fix`, `improve`).
-7. **Four-Host Native Guardrails + Three-Host Swarm + `v2.3.04` Paired Holdout / Worktree Gate**
+7. **Five-Host Native Guardrails + Four-Host Swarm + `v2.3.04` Paired Holdout / Worktree Gate**
    - **Google Antigravity (`antigravity-plugin/`)**: native `swarm` + `workspace:"share"` + `swarm_monitor` + `run_workflow` `#blind` (`workflows/rsi-critic.py`) + linked-worktree & `origin_repo_root` `eval-guard.cjs`.
    - **Claude Code (`claude-plugin/`)**: Agent Teams (`TeamCreate` / `SendMessage` / `TaskCreate` / `isolation: "worktree"`, non-team `Agent` for `wildcard` and `#blind` judges) + linked-worktree `eval-guard.cjs` + Swarm-aware `subagent-context.cjs`.
    - **DeepSeek Harness (`dsh-plugin/`)**: `transform.sh --dsh`, `install.sh --dsh`, `subagent(cwd=worktree)` + `team_task_*` (`dsh-agent-team`) + native `workflow` `#blind` + **0-LLM-tool Cordis Guard plugin** (`dsh-autoresearch-guard`, `ctx.tools.guard` + `tools/pre-execute`).
+   - **OpenAI Codex (`plugins/autoresearch/`)**: `transform.sh --codex`, `install.sh --codex` (skills + 5 custom `.codex/agents/autoresearch-*.toml` roles + `hooks.json` guardrails), Default-ON Multi-Agent Swarm (`spawn_agent` / `send_input` / `wait_agent` / `close_agent` + isolated git worktrees, zero-history `autoresearch-blind-judge`), and full `Bash`/`apply_patch` linked-worktree `eval-guard.cjs` + `subagent-context.cjs`.
    - **Devin (`devin-plugin/`) & `v2.3.04` Paired Holdout / Worktree Gate**: native Devin CLI / Desktop plugin (`transform.sh --devin`, `install.sh --devin`, `PreToolUse` + `UserPromptSubmit` hooks) alongside `v2.3.04` paired baseline-vs-incumbent sealed holdout comparison and `rsi-gate.mjs` (`worktree-prep`, `evaluate --from-sha`, `worktree-clean`).
 8. **`/autoresearch:rsi` — RSI & CRSI Module-Improvement Control Plane, Tooling & Knowledge Compounding**
    - **4-Gate Readiness Audit** (`L1_AUTO` / `L2_GATED` / `L3_BLOCKED`), **SHA256 Immutable Verifier & Holdout Lock** (`scripts/rsi-gate.mjs`), **SIM / CRSI** (`autoresearch/sim/<module>.json`), **10-Point Anti-Goodhart Critic & Human Promotion Brief** (**never auto-merges or deploys**), deterministic CLI suite (`swarm-ctl.mjs`, `rsi-gate.mjs`, `assert-eval.mjs`, `eval-tsv.mjs`, `blind-judge.mjs`, `fork-select.mjs`, `learnings.mjs`), `references/algorithm-experiment-protocol.md`, `references/knowledge-loop.md`, and `references/product-optimization-zh.md`.
@@ -172,18 +173,18 @@ Before looping, the agent performs a one-time setup:
 
 ## Hooks & Safety
 
-Hooks are defense-in-depth guardrails, not a security sandbox. **Google Antigravity**, **Claude Code**, **DeepSeek Harness (DSH)** (via 0-LLM-tool Cordis plugin `dsh-autoresearch-guard`), and **Devin** ship native runtime guardrails; **pi** ships equivalent guardrails via extension events (`tool_call`, `before_agent_start`, `input`, `session_start`, `session_shutdown`). OpenCode, Codex, and Muse ship the core 15-command skill/runtime/install surface without hook parity.
+Hooks are defense-in-depth guardrails, not a security sandbox. **Google Antigravity**, **Claude Code**, **DeepSeek Harness (DSH)** (via 0-LLM-tool Cordis plugin `dsh-autoresearch-guard`), **OpenAI Codex**, and **Devin** ship native runtime guardrails; **pi** ships equivalent guardrails via extension events (`tool_call`, `before_agent_start`, `input`, `session_start`, `session_shutdown`). OpenCode and Muse ship the core 15-command skill/runtime/install surface without hook parity.
 
 ### What's Protected
 
-| Hook | What it does | Event (Claude Code / Antigravity / DSH / Devin) |
-|------|-------------|--------------------------------------------------|
-| **eval-guard** *(Antigravity, Claude Code, DSH, Devin)* | Resolves linked worktree context (`worktree-prep` / `isolation: "worktree"`); blocks holdout reads, blocks writes/edits on `rsi-manifest.json`, `rsi-results.tsv`, `sim-memory.json`, `swarm-state.json`, `swarm-board.jsonl`, locked verifiers, and `autoresearch/sim/`, and prompts on writes outside `Scope` (`ctx.tools.guard` + `tools/pre-execute` on DSH) | `PreToolUse` / `ctx.tools.guard` |
+| Hook | What it does | Event (Claude Code / Antigravity / DSH / Codex / Devin) |
+|------|-------------|----------------------------------------------------------|
+| **eval-guard** *(Antigravity, Claude Code, DSH, Codex, Devin)* | Resolves linked worktree context (`worktree-prep` / `isolation: "worktree"`); blocks holdout reads, blocks writes/edits/`apply_patch` on `rsi-manifest.json`, `rsi-results.tsv`, `sim-memory.json`, `swarm-state.json`, `swarm-board.jsonl`, locked verifiers, and `autoresearch/sim/`, and prompts on writes outside `Scope` (`ctx.tools.guard` + `tools/pre-execute` on DSH) | `PreToolUse` / `ctx.tools.guard` |
 | **scout-block** *(Claude Code)* | Blocks `node_modules/`, `.git/`, `__pycache__/`, etc. from filling your context | `PreToolUse` |
 | **privacy-block** | Blocks `.env`, SSH keys, credentials from being read or written in sessions | `PreToolUse` |
 | **dangerous-cmd-block** | Blocks force-push, `rm -rf`, `git reset --hard` | `PreToolUse` |
 | **iteration-context** | Injects recent TSV iteration data after context compaction | `UserPromptSubmit` / `PreInvocation` |
-| **subagent-context** *(Claude Code)* | Resolves linked worktrees and injects active RSI manifest, `incumbent_sha`, allowed scope, and Swarm state (`Mode`, `Evaluations`, `Critique Cap`, `wildcard` `#debate` exclusion) | `SubagentStart` |
+| **subagent-context** *(Claude Code, Codex)* | Resolves linked worktrees and injects active RSI manifest, `incumbent_sha`, allowed scope, and Swarm state (`Mode`, `Evaluations`, `Critique Cap`, `wildcard` `#debate` exclusion) | `SubagentStart` |
 | **dev-rules-reminder** *(Claude Code)* | Re-injects plan path and code standards after compaction | `UserPromptSubmit` |
 | **simplify-gate** *(Claude Code)* | Warns at 400 LOC, blocks at 800 LOC before shipping | `UserPromptSubmit` |
 | **session-init** *(Claude Code)* | Sets up project context at session start | `SessionStart` |
@@ -246,7 +247,7 @@ See [guide/hooks.md](guide/hooks.md) for full reference. Release preparation and
 >
 > **OpenCode users:** Commands use underscore naming (`/autoresearch_rsi`, `/autoresearch_debug`, `/autoresearch_fix`, etc.). All 16 commands available.
 >
-> **Codex users:** Invoke via `$autoresearch` mention syntax. Subcommands are keywords: `$autoresearch rsi`, `$autoresearch debug`, `$autoresearch plan`, etc.
+> **Codex users:** Invoke via `$autoresearch` mention syntax (`$autoresearch rsi`, `$autoresearch debug`, `$autoresearch plan`, etc.). Tri-Mode Swarm runs Default-ON via Multi-Agent (`spawn_agent` + `.codex/agents/autoresearch-*.toml` + isolated git worktrees) with native `PreToolUse` / `UserPromptSubmit` / `SubagentStart` hooks.
 
 ### Quick Decision Guide
 
@@ -406,21 +407,32 @@ cp autoresearch-swarm/.opencode/commands/autoresearch*.md ~/.config/opencode/com
 
 ### Codex Quick Start
 
-**Option A — Guided installer (recommended):**
+**Option A — Guided installer (recommended — installs skills + 5 Swarm agent roles + native hooks):**
 ```bash
 git clone https://github.com/Minokun/autoresearch-swarm.git
 cd autoresearch-swarm
-./scripts/install.sh --codex --global
+./scripts/install.sh --codex --global   # or --local for project .codex/
 ```
 
-**Option B — Manual copy:**
+1. Enable Multi-Agent Swarm in `~/.codex/config.toml` (or `.codex/config.toml`):
+```toml
+[features]
+multi_agent = true
+
+[agents]
+max_threads = 6
+max_depth = 1
+```
+2. Run `/hooks` in Codex CLI to review and trust the installed hooks (`eval-guard`, `privacy-block`, `dangerous-cmd-block`, `iteration-context`, `subagent-context`; ensure `[features] hooks = true` if disabled).
+
+**Option B — Manual skill-only copy (without hooks or Swarm agent templates):**
 ```bash
 git clone https://github.com/Minokun/autoresearch-swarm.git
 cp -r autoresearch-swarm/.agents/skills/autoresearch ~/.codex/skills/autoresearch
 ```
 
 > Invoke via `$autoresearch` mention syntax. Subcommands are keywords: `$autoresearch rsi`, `$autoresearch plan`, `$autoresearch debug`, `$autoresearch evals`, etc.
-> The installed Codex package includes the bundled orchestrator, RSI gate, and regression helpers under `plugins/autoresearch/skills/autoresearch/` and `.agents/skills/autoresearch/`.
+> The guided installer places the 5 custom Swarm role definitions (`autoresearch-explorer`, `autoresearch-wildcard`, `autoresearch-scout`, `autoresearch-critic`, `autoresearch-blind-judge`) under `.codex/agents/` and merges `hooks.json` alongside your existing Codex hooks.
 
 ### pi Quick Start
 
@@ -926,7 +938,7 @@ autoresearch/
 ## FAQ
 
 **Q: How does this fork differ from `uditgoenka/autoresearch`?**
-A: `main` on `Minokun/autoresearch-swarm` adds the Default-ON **Tri-Mode Swarm Engine** (`references/swarm-protocol.md`, `scripts/swarm-ctl.mjs`), `/autoresearch:rsi` (4-Gate readiness audit, SHA256 verifier/holdout lock, paired sealed holdout comparison, SIM/CRSI memory, 7-point Anti-Goodhart Critic, and Promotion Brief), native plugins and runtime guardrails for **Google Antigravity** (`antigravity-plugin/`), **DeepSeek Harness** (`dsh-plugin/`), and **Devin** (`devin-plugin/`) alongside linked-worktree **Claude Code Agent Teams** (full 4-host `eval-guard` parity), deterministic CLI helpers (`swarm-ctl.mjs`, `rsi-gate.mjs`, `assert-eval.mjs`, `eval-tsv.mjs`, `blind-judge.mjs`, `fork-select.mjs`, `learnings.mjs` with `[CORRECTION]` & BM25 metabolism), `Confirm-Seeds:` multi-seed confirmation, and Chinese product optimization (`product-optimization-zh.md`). The untouched upstream reference is mirrored on `upstream-master`.
+A: `main` on `Minokun/autoresearch-swarm` adds the Default-ON **Tri-Mode Swarm Engine** (`references/swarm-protocol.md`, `scripts/swarm-ctl.mjs`), `/autoresearch:rsi` (4-Gate readiness audit, SHA256 verifier/holdout lock, paired sealed holdout comparison, SIM/CRSI memory, 7-point Anti-Goodhart Critic, and Promotion Brief), native plugins and runtime guardrails for **Google Antigravity** (`antigravity-plugin/`), **DeepSeek Harness** (`dsh-plugin/`), **OpenAI Codex** (`plugins/autoresearch/`), and **Devin** (`devin-plugin/`) alongside linked-worktree **Claude Code Agent Teams** (full 5-host `eval-guard` parity), deterministic CLI helpers (`swarm-ctl.mjs`, `rsi-gate.mjs`, `assert-eval.mjs`, `eval-tsv.mjs`, `blind-judge.mjs`, `fork-select.mjs`, `learnings.mjs` with `[CORRECTION]` & BM25 metabolism), `Confirm-Seeds:` multi-seed confirmation, and Chinese product optimization (`product-optimization-zh.md`). The untouched upstream reference is mirrored on `upstream-master`.
 
 **Q: How do I sync updates from upstream if I clone this repo?**
 A: `main` is the maintained default branch. `upstream-master` mirrors `uditgoenka/autoresearch` `master` for easy diffing (`git diff upstream-master..main`) or cherry-picking upstream fixes.

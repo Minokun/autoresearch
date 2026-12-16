@@ -27,7 +27,9 @@ const hooks = JSON.parse(fs.readFileSync(hooksFile, 'utf8'));
 if (hooks.hooks) throw new Error('hooks.json must not use a wrapper');
 if (!Array.isArray(hooks.PreToolUse) || !Array.isArray(hooks.UserPromptSubmit)) throw new Error('missing hook arrays');
 const pre = hooks.PreToolUse;
-if (!pre.some((g) => g.matcher === '^exec$')) throw new Error('missing exec matcher');
+const execGroup = pre.find((g) => g.matcher === '^exec$');
+if (!execGroup) throw new Error('missing exec matcher');
+if (!JSON.stringify(execGroup).includes('./hooks/eval-guard.cjs')) throw new Error('exec matcher missing eval-guard.cjs');
 if (!pre.some((g) => g.matcher === '^(read|write|edit|apply_patch|notebook_read|notebook_edit|grep|glob|find_file_by_name)$')) throw new Error('missing file tool matcher');
 const commands = JSON.stringify(hooks);
 for (const name of ['dangerous-cmd-block.cjs', 'privacy-block.cjs', 'eval-guard.cjs', 'iteration-context.cjs']) {
@@ -193,6 +195,25 @@ OUT=$(run_hook eval-guard.cjs "$(rsi_json write "{\"file_path\":\"$TMP_RSI/autor
 assert_contains 'SIM-guard' "$OUT" "eval-guard RSI: blocks write in autoresearch/sim/"
 OUT=$(run_hook eval-guard.cjs "$(rsi_json edit "{\"file_path\":\"$TMP_RSI/scripts/verify.sh\"}")" "$TMP_RSI")
 assert_contains 'verifier-guard' "$OUT" "eval-guard RSI: blocks SHA256-pinned verifier"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json write "{\"file_path\":\"$RUN_DIR/incumbent_items.json\"}")" "$TMP_RSI")
+assert_contains 'control-plane guard' "$OUT" "eval-guard RSI: blocks write on incumbent_items.json"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json write "{\"file_path\":\"$RUN_DIR/eval-amendments.json\"}")" "$TMP_RSI")
+assert_contains 'control-plane guard' "$OUT" "eval-guard RSI: blocks write on eval-amendments.json"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json exec '{"command":"node scripts/rsi-gate.mjs amend --manifest m apply --id A-001 --reason x"}')" "$TMP_RSI")
+assert_contains '"decision":"block"' "$OUT" "eval-guard exec: blocks amend --manifest m apply"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json exec '{"command":"node scripts/swarm-ctl.mjs sync-incumbent --run-dir r --incumbent-sha abc"}')" "$TMP_RSI")
+assert_contains '"decision":"block"' "$OUT" "eval-guard exec: blocks sync-incumbent"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json exec '{"command":"node --eval=\"import('\''child_process'\'')\""}')" "$TMP_RSI")
+# --eval without sensitive target is allowed, with rsi-gate is blocked:
+assert_eq '{}' "$OUT" "eval-guard exec: allows benign --eval"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json exec '{"command":"node --eval=\"await import('\''./scripts/rsi-gate.mjs'\'')\""}')" "$TMP_RSI")
+assert_contains '"decision":"block"' "$OUT" "eval-guard exec: blocks --eval=... importing rsi-gate.mjs"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json exec '{"command":"node --import '\''data:text/javascript,import(\"./scripts/rsi-gate.mjs\")'\''"}')" "$TMP_RSI")
+assert_contains '"decision":"block"' "$OUT" "eval-guard exec: blocks -r/--import data:... importing rsi-gate.mjs"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json exec '{"command":"python3 -c \"import os; os.popen('\''node scripts/rsi-gate.mjs amend apply'\'')\""}')" "$TMP_RSI")
+assert_contains '"decision":"block"' "$OUT" "eval-guard exec: blocks python3 -c os.popen bypass"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json exec '{"command":"node scripts/rsi-gate.mjs amend request --manifest autoresearch/rsi-261204-0001/rsi-manifest.json --target scripts/verify.sh --evidence c1 --impact 1"}')" "$TMP_RSI")
+assert_eq '{}' "$OUT" "eval-guard exec: allows read-only amend request"
 OUT=$(run_hook eval-guard.cjs "$(rsi_json write "{\"file_path\":\"$TMP_RSI/tests/holdout/out.json\"}")" "$TMP_RSI")
 assert_contains 'holdout-guard' "$OUT" "eval-guard RSI: blocks write on holdout"
 OUT=$(run_hook eval-guard.cjs "$(rsi_json edit "{\"file_path\":\"$TMP_RSI/docs/outside.md\"}")" "$TMP_RSI")
@@ -383,7 +404,9 @@ const text = JSON.stringify(cfg.hooks);
 const hookEntries = [...cfg.hooks.PreToolUse, ...cfg.hooks.UserPromptSubmit]
   .flatMap((group) => Array.isArray(group.hooks) ? group.hooks : [])
   .filter((hook) => String(hook.command || '').includes('/hooks/autoresearch/'));
-if (hookEntries.length !== 5) throw new Error(`expected 5 idempotent hook commands, got ${hookEntries.length}`);
+if (hookEntries.length !== 6) throw new Error(`expected 6 idempotent hook commands, got ${hookEntries.length}`);
+const execReg = cfg.hooks.PreToolUse.find((g) => g.matcher === '^exec$');
+if (!execReg || !JSON.stringify(execReg).includes('eval-guard.cjs')) throw new Error('global ^exec$ missing eval-guard.cjs');
 if (!text.includes('dangerous-cmd-block.cjs') || !text.includes('privacy-block.cjs') || !text.includes('eval-guard.cjs') || !text.includes('iteration-context.cjs')) throw new Error('missing hook command');
 NODE
 if [[ $? -eq 0 ]]; then pass "global config preserves keys and hook registration is idempotent"; else fail "global config preserves keys and hook registration is idempotent"; fi
@@ -402,6 +425,8 @@ const fs = require('fs');
 const doc = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 if (doc.hooks) throw new Error('local hooks.v1.json must not use hooks wrapper');
 if (!Array.isArray(doc.PreToolUse) || !Array.isArray(doc.UserPromptSubmit)) throw new Error('local hooks missing event arrays');
+const localExec = doc.PreToolUse.find((g) => g.matcher === '^exec$');
+if (!localExec || !JSON.stringify(localExec).includes('eval-guard.cjs')) throw new Error('local hooks.v1.json ^exec$ missing eval-guard.cjs');
 NODE
 if [[ $? -eq 0 ]]; then pass "local install writes valid top-level hooks.v1.json"; else fail "local install writes valid top-level hooks.v1.json"; fi
 [[ -f "$PROJECT_DIR/.devin/skills/autoresearch/SKILL.md" ]] && pass "local install writes .devin/skills/autoresearch" || fail "local install writes .devin/skills/autoresearch"

@@ -15,7 +15,7 @@ Before the baseline, define:
 - the performance objective, workload, measurement method, and smallest useful
   gain;
 - user-visible, protocol, perceptual, or numerical behavior that must remain;
-- independent behavior checks that reject at least one known-bad change;
+- independent behavior checks that reject at least one known-bad change (legacy zero-diff `Guard:` pattern: `python3 -c 'import subprocess,sys; assert old_fn(x) == new_fn(x)'` or pipe known-bad fixture stdout into `assert-eval.mjs --config <rules.json> --expect-fail` via `init --smoke-cmd`);
 - resource boundaries for memory, startup, energy, bandwidth, deadline misses,
   and tail latency where relevant;
 - comparable artifact, configuration, hardware, and input provenance;

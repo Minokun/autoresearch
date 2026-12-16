@@ -51,6 +51,7 @@ const TERMINAL_PROPOSAL_STATES = new Set([
   'DISCARDED',
   'DISCARDED_NOISE',
   'DISCARDED_LOCAL',
+  'VERIFIED_NO_CHANGE',
   'REJECTED_CHEAT',
   'STALE_BASE',
   'DROPPED',
@@ -63,7 +64,7 @@ const TERMINAL_CANDIDATE_STATES = new Set([
   'STALE_BASE',
 ]);
 
-const BOOLEAN_FLAGS = new Set(['shared-resource', 'force', 'slim', 'summary', 'pretty', 'help']);
+const BOOLEAN_FLAGS = new Set(['shared-resource', 'require-pre-reg', 'force', 'slim', 'summary', 'pretty', 'help']);
 let PRETTY_JSON = process.env.AR_PRETTY_JSON === '1';
 
 const HASH_SKIP_DIRS = new Set([
@@ -149,6 +150,7 @@ const SWARM_HELP = {
     '  resolve        Finalize GATE_VERIFY outcome (promoted|discarded|discarded_noise|rejected_cheat|stale_base)',
     '  board          Read swarm-board.jsonl incrementally (--since, --channel, --limit)',
     '  status         Inspect swarm state & stall detection',
+    '  sync-incumbent Synchronize incumbent SHA/metric and mark stale queued candidates',
     '  close          Close swarm (converged|budget_exhausted|plateau|user_stop|found_repro|pivot_scope|scope_exhausted)',
     '  hash-files     Compute deterministic SHA256 hash over scoped files',
     '',
@@ -179,6 +181,9 @@ const SWARM_HELP = {
   ],
   close: [
     'Usage: swarm-ctl.mjs close --state <path> --reason <converged|budget_exhausted|plateau|user_stop|found_repro|pivot_scope|scope_exhausted>',
+  ],
+  'sync-incumbent': [
+    'Usage: swarm-ctl.mjs sync-incumbent --run-dir <dir> --incumbent-sha <sha> [--incumbent-metric <num>] [--reason <text>]',
   ],
 };
 
@@ -489,6 +494,7 @@ async function cmdInit(flags) {
       ? parseInteger(flags['critique-cap'], 'critique-cap', { min: 0 })
       : 1;
   const sharedResource = Boolean(flags['shared-resource']);
+  const requirePreReg = Boolean(flags['require-pre-reg']);
 
   const statePath = path.join(runDir, 'swarm-state.json');
   const boardPath = path.join(runDir, 'swarm-board.jsonl');
@@ -510,6 +516,7 @@ async function cmdInit(flags) {
       pivot_after: pivotAfter,
       critique_cap: critiqueCap,
       shared_resource: sharedResource,
+      require_pre_reg: requirePreReg,
       next_seq: 1,
       proposals: [],
       candidates: [],
@@ -525,6 +532,7 @@ async function cmdInit(flags) {
       budget,
       critique_cap: critiqueCap,
       shared_resource: sharedResource,
+      require_pre_reg: requirePreReg,
     });
     writeStateAtomic(statePath, state);
 
@@ -560,6 +568,10 @@ async function cmdPropose(flags) {
   }
   const mechSigRaw = optionalString(flags, 'mechanism-sig', undefined);
   const mechanismSig = mechSigRaw && mechSigRaw.trim() !== '' ? mechSigRaw.trim() : undefined;
+  const competingHypRaw = optionalString(flags, 'competing-hypothesis', undefined);
+  const competingHypothesis = competingHypRaw && competingHypRaw.trim() !== '' ? competingHypRaw.trim() : undefined;
+  const abortIfRaw = optionalString(flags, 'abort-if', undefined);
+  const abortIf = abortIfRaw && abortIfRaw.trim() !== '' ? abortIfRaw.trim() : undefined;
   const force = Boolean(flags.force);
 
   await withLock(runDir, () => {
@@ -574,6 +586,27 @@ async function cmdPropose(flags) {
         evaluations_used: state.evaluations_used,
         budget: state.budget,
       });
+    }
+
+    if (
+      state.require_pre_reg === true &&
+      state.mode === 'experiment' &&
+      changeKind !== 'bugfix_on_prior' &&
+      !force
+    ) {
+      const missing = [];
+      if (!competingHypothesis) missing.push('--competing-hypothesis');
+      if (!abortIf) missing.push('--abort-if');
+      if (missing.length > 0) {
+        throw new CliError(
+          `Pre-registration required for experiment proposals: missing ${missing.join(', ')}`,
+          {
+            exitCode: 2,
+            reason: 'missing_pre_registration',
+            extra: { missing },
+          }
+        );
+      }
     }
 
     if (!force && changeKind === 'param_tweak') {
@@ -660,6 +693,8 @@ async function cmdPropose(flags) {
       ...(axis ? { axis } : {}),
       ...(changeKind ? { change_kind: changeKind } : {}),
       ...(mechanismSig ? { mechanism_sig: mechanismSig } : {}),
+      ...(competingHypothesis ? { competing_hypothesis: competingHypothesis } : {}),
+      ...(abortIf ? { abort_if: abortIf } : {}),
       state: initialState,
       critique_rounds: 0,
       created_at: nowIso,
@@ -677,6 +712,8 @@ async function cmdPropose(flags) {
       ...(axis ? { axis } : {}),
       ...(changeKind ? { change_kind: changeKind } : {}),
       ...(mechanismSig ? { mechanism_sig: mechanismSig } : {}),
+      ...(competingHypothesis ? { competing_hypothesis: competingHypothesis } : {}),
+      ...(abortIf ? { abort_if: abortIf } : {}),
       state: initialState,
     });
     writeStateAtomic(statePath, state);
@@ -865,6 +902,13 @@ async function cmdDiscardLocal(flags) {
     );
   }
   const evidence = optionalString(flags, 'evidence', '');
+  const outcomeRaw = optionalString(flags, 'outcome', 'discard-local').trim().toLowerCase();
+  if (!['discard-local', 'verified-no-change'].includes(outcomeRaw)) {
+    throw new CliError(
+      `Invalid --outcome "${outcomeRaw}". Must be discard-local or verified-no-change.`,
+      { exitCode: 2, reason: 'invalid_outcome' }
+    );
+  }
 
   await withLock(runDir, () => {
     const state = readState(statePath);
@@ -891,13 +935,14 @@ async function cmdDiscardLocal(flags) {
     const nowIso = new Date().toISOString();
     const resolvedAxis = axis || proposal.axis;
     const resolvedKind = changeKind || proposal.change_kind;
-    proposal.state = 'DISCARDED_LOCAL';
+    proposal.state = outcomeRaw === 'verified-no-change' ? 'VERIFIED_NO_CHANGE' : 'DISCARDED_LOCAL';
     proposal.updated_at = nowIso;
     if (resolvedAxis && !proposal.axis) proposal.axis = resolvedAxis;
     if (resolvedKind && !proposal.change_kind) proposal.change_kind = resolvedKind;
     proposal.local_result = {
       worker,
       reason,
+      outcome: outcomeRaw,
       ...(fastMetric !== null ? { fast_metric: fastMetric } : {}),
       ...(scopeHash ? { scope_hash: scopeHash } : {}),
       ...(resolvedAxis ? { axis: resolvedAxis } : {}),
@@ -924,6 +969,7 @@ async function cmdDiscardLocal(flags) {
       problem_id: proposal.problem_id,
       worker,
       reason,
+      outcome: outcomeRaw,
       ...(fastMetric !== null ? { fast_metric: fastMetric } : {}),
       ...(resolvedAxis ? { axis: resolvedAxis } : {}),
       ...(resolvedKind ? { change_kind: resolvedKind } : {}),
@@ -1453,6 +1499,59 @@ async function cmdStatus(flags) {
   });
 }
 
+async function cmdSyncIncumbent(flags) {
+  const { statePath, runDir, boardPath } = resolvePaths(flags);
+  const incumbentSha = requireString(flags, 'incumbent-sha');
+  const hasMetric = flags['incumbent-metric'] !== undefined;
+  const incumbentMetric = hasMetric
+    ? parseFiniteNumber(flags['incumbent-metric'], 'incumbent-metric')
+    : undefined;
+  const reason = optionalString(flags, 'reason', 'incumbent_amended').trim() || 'incumbent_amended';
+
+  await withLock(runDir, () => {
+    const state = readState(statePath);
+    if (state.status !== 'active') {
+      reject3({ ok: false, reason: 'not_active', status: state.status });
+    }
+
+    const nowIso = new Date().toISOString();
+    const prevIncumbentSha = state.incumbent_sha;
+    const prevIncumbentMetric = state.incumbent_metric;
+    state.incumbent_sha = incumbentSha;
+    if (hasMetric) {
+      state.incumbent_metric = incumbentMetric;
+    }
+
+    const staleCandidates = [];
+    for (const cand of state.candidates || []) {
+      if (cand.state === 'QUEUED_FOR_GATE' && cand.base_sha !== incumbentSha) {
+        cand.state = 'STALE_BASE';
+        cand.current_incumbent_sha = incumbentSha;
+        cand.updated_at = nowIso;
+        staleCandidates.push(cand.id);
+      }
+    }
+
+    const event = appendBoardEvent(boardPath, state, 'control', 'incumbent_amended', {
+      prev_incumbent_sha: prevIncumbentSha,
+      incumbent_sha: incumbentSha,
+      prev_incumbent_metric: prevIncumbentMetric,
+      incumbent_metric: state.incumbent_metric,
+      stale_candidates: staleCandidates,
+      reason,
+    });
+    writeStateAtomic(statePath, state);
+
+    emit({
+      ok: true,
+      incumbent_sha: state.incumbent_sha,
+      incumbent_metric: state.incumbent_metric,
+      stale_candidates: staleCandidates,
+      seq: event.seq,
+    });
+  });
+}
+
 async function cmdClose(flags) {
   const { statePath, runDir, boardPath } = resolvePaths(flags);
   const reason = requireString(flags, 'reason').toLowerCase();
@@ -1628,6 +1727,9 @@ async function main() {
         break;
       case 'status':
         await cmdStatus(flags);
+        break;
+      case 'sync-incumbent':
+        await cmdSyncIncumbent(flags);
         break;
       case 'close':
         await cmdClose(flags);

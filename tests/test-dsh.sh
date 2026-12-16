@@ -444,6 +444,53 @@ execFileSync('git', ['worktree', 'remove', '--force', wtPath], { cwd: repo });
   execFileSync('git', ['worktree', 'remove', '--force', wtOwnRun], { cwd: wtOriginRepo });
 }
 
+// Phase 1 A3: direct write to incumbent_items.json must be denied
+{
+  const itemsGuard = await runFor(mainSession, 'write', {
+    file_path: path.join(repo, 'autoresearch/rsi-dsh1/incumbent_items.json'),
+  });
+  assert.equal(itemsGuard.decision, 'deny', 'DSH must deny direct writes to incumbent_items.json');
+  const amendFileGuard = await runFor(mainSession, 'write', {
+    file_path: path.join(repo, 'autoresearch/rsi-dsh1/eval-amendments.json'),
+  });
+  assert.equal(amendFileGuard.decision, 'deny', 'DSH must deny direct writes to eval-amendments.json');
+
+  const rAmendReordered = await runFor(mainSession, 'bash', {
+    command: 'node /tmp/copy.mjs amend --manifest m apply --id A-001',
+  });
+  assert.equal(rAmendReordered.decision, 'ask', 'DSH must ask on amend --manifest m apply');
+
+  const rShebang = await runFor(mainSession, 'bash', {
+    command: './scripts/rsi-gate.mjs amend apply --manifest m --id A-001',
+  });
+  assert.equal(rShebang.decision, 'ask', 'DSH must ask on ./scripts/rsi-gate.mjs amend apply');
+
+  const rSyncInc = await runFor(mainSession, 'bash', {
+    command: 'node scripts/swarm-ctl.mjs sync-incumbent --run-dir r --incumbent-sha abc',
+  });
+  assert.equal(rSyncInc.decision, 'ask', 'DSH must ask on sync-incumbent');
+
+  const rAmendReq = await runFor(mainSession, 'bash', {
+    command: 'node scripts/rsi-gate.mjs amend request --manifest autoresearch/rsi-dsh1/rsi-manifest.json --target eval/verify.mjs --evidence c1 --impact 1',
+  });
+  assert.equal(rAmendReq.decision, 'allow', 'DSH must allow read-only amend request');
+
+  const rEsmImport = await runFor(mainSession, 'bash', {
+    command: "node -e \"await import('./scripts/rsi-gate.mjs')\"",
+  });
+  assert.equal(rEsmImport.decision, 'deny', 'DSH must deny ESM import targeting rsi-gate.mjs');
+
+  const rNodeEqEval = await runFor(mainSession, 'bash', {
+    command: "node --eval=\"import('./scripts/rsi-gate.mjs')\"",
+  });
+  assert.equal(rNodeEqEval.decision, 'deny', 'DSH must extract --eval=... and deny');
+
+  const rPyPopen = await runFor(mainSession, 'bash', {
+    command: "python3 -c \"import os; os.popen('node scripts/rsi-gate.mjs amend apply')\"",
+  });
+  assert.equal(rPyPopen.decision, 'deny', 'DSH must deny python3 os.popen bypass');
+}
+
 console.log('UNIT_OK');
 NODE
 if [[ $? -eq 0 ]]; then

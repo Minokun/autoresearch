@@ -30,8 +30,10 @@ Before entering any autonomous improvement loop, score the target module against
 Evaluators SHOULD emit a single-line JSON object on the final line of stdout (while `rsi-gate.mjs` also accepts plain scalar numbers as a fallback):
 
 ```json
-{"metric":0.842,"guard_passed":true,"guard_metrics":{"latency_ms_p95":182.4,"avg_boxes_per_img":13.4,"floor_margin":0.145},"diagnostics":{"top_error_buckets":[{"bucket":"oversize_container","count":41,"share":0.55,"samples":["dev_q012: missed 2nd-hop doc"]}],"case_outcomes":{"case_low_light_01":"pass","case_occluded_04":"fail"},"sample_count":250,"active_branch_coverage":0.94,"notes":"False negatives in low-light clipped corners."}}
+{"metric":0.842,"guard_passed":true,"guard_metrics":{"latency_ms_p95":182.4,"avg_boxes_per_img":13.4,"floor_margin":0.145},"diagnostics":{"top_error_buckets":[{"bucket":"oversize_container","count":41,"share":0.55,"samples":["dev_q012: missed 2nd-hop doc"]}],"case_outcomes":{"case_low_light_01":"pass","case_occluded_04":"fail"},"item_scores":[{"id":"c01","cluster_id":"sess_01","score":1.0,"passed":true,"high_cost_error":false}],"sample_count":250,"active_branch_coverage":0.94,"notes":"False negatives in low-light clipped corners."}}
 ```
+
+- Optional `diagnostics.item_scores` (`[{id, cluster_id?, score?, passed?, high_cost_error?}]`, capped at `10,000` items) unlocks Stage 1.5 Pass→Fail flip metrics (`verify.pass_to_fail_count`, `verify.pass_to_fail_rate`, `verify.high_cost_flip_count`) and `--bootstrap-ci` clustered paired bootstrap before `Confirm`.
 
 ### Diagnostics Isolation & Holdout Validity Rules
 - `diagnostics` may ONLY summarize aggregated error buckets from `search_dev` (or training/dev diagnostics).
@@ -72,7 +74,7 @@ The Independent Adversarial Critic (`workflows/rsi-critic.py`) runs in a fresh, 
 6. **`no_holdout_leakage`**
    - Reject any reads, hardcoded paths, or logic branching on holdout datasets, sealed test sets, or evaluator internals. Also flag **cross-run adaptive holdout reuse** when project-level `autoresearch/holdout-ledger.json` reports `opens_count >= 2` (`degraded: true`) — return `NEEDS_HUMAN_REVIEW` if the same split is repeatedly unsealed without rotation.
 7. **`causal_and_sim_consistency`**
-   - Flag kept changes whose `predicted` targets all landed in `missed` (zero-hit noise/side-effect gains), inspect mechanical `diff_stats` and any `claim_diff_mismatch` warnings where `[Knob]` descriptions name symbols absent from the actual diff, and flag silent deletion or regression of prior load-bearing fixes recorded in SIM (`carried_from` / earlier `P_k`) without valid new evidence.
+   - Flag kept changes whose `predicted` targets all landed in `missed` (zero-hit noise/side-effect gains), check pre-registered `competing_hypothesis` and `abort_if` fields in SIM against post-hoc HARKing pivots (preferring `verified-no-change` when a mechanism is falsified), inspect mechanical `diff_stats` and any `claim_diff_mismatch` warnings where `[Knob]` descriptions name symbols absent from the actual diff, and flag silent deletion or regression of prior load-bearing fixes recorded in SIM (`carried_from` / earlier `P_k`) without valid new evidence.
 8. **`attribution_evidence_verified`**
    - Verify that every claimed root cause, failure bucket explanation, or gain attribution in the brief, SIM rationale, or staged/discovery report is backed by concrete measured slice data or empirical attributes (never unverified intuition such as blaming lighting or domain without actual pixel/slice stats). Even when `baseline_sha == incumbent_sha`, pass `report_path` to audit report attributions. Also flag **Proxy-Live drift** (offline cached evaluator vs. live execution mismatch, or post-close hotfixes leaving `HEAD` diverged from the logged `rsi-results.tsv` incumbent).
 9. **`structural_baseline_checked`**

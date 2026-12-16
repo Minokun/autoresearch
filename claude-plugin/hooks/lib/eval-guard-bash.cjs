@@ -15,10 +15,10 @@ const CLI_BOOLEAN_FLAGS = {
     'baseline', 'no-commit', 'no-rollback', 'allow-dirty', 'no-sim', 'no-fork',
     'force', 'force-eval', 'skip-holdout', 'skip-baseline-holdout', 'publish-sim',
     'record-round', 'shared-resource', 'all', 'all-superseded', 'force-order',
-    'summary', 'pretty', 'help',
+    'bootstrap-ci', 'summary', 'pretty', 'help',
   ]),
   'swarm-ctl.mjs': new Set([
-    'shared-resource', 'force', 'slim', 'summary', 'pretty', 'help',
+    'shared-resource', 'require-pre-reg', 'force', 'slim', 'summary', 'pretty', 'help',
   ]),
   'learnings.mjs': new Set([
     'resolve-origin', 'apply', 'pin', 'prune', 'pretty', 'help',
@@ -189,6 +189,13 @@ function worstDecision(results) {
     if (r.decision === 'ask' && !askRes) askRes = r;
   }
   return askRes || { decision: 'allow' };
+}
+
+function hasPrivilegedRsiSubcommand(pos) {
+  if (!Array.isArray(pos) || pos.length === 0) return false;
+  if (pos.includes('sync-incumbent')) return true;
+  const idx = pos.indexOf('amend');
+  return idx !== -1 && pos.indexOf('apply', idx + 1) !== -1;
 }
 
 function hasExplicitOptionBeforeEnd(args, shortChars, longNames) {
@@ -380,6 +387,24 @@ function createBashEvaluator(deps) {
       }
     }
 
+    const execOrDynImport =
+      /\b(?:child_process|spawnSync|execFileSync|execSync|execFile|subprocess|os\.system|os\.exec\w*|os\.popen|pty\.spawn|runpy)\b/.test(code) ||
+      /\bimport\s*\(|\brequire\s*\(|(?:^|[;\n\r\s])import\s+[^;\n]*['"]/.test(code);
+    if (execOrDynImport) {
+      const targetsControlOrCli =
+        /\b(?:rsi-gate|swarm-ctl|sync-incumbent)\b/.test(code) ||
+        (/\bamend\b/.test(code) && /\bapply\b/.test(code)) ||
+        Array.from(CONTROL_PLANE_FILES).some((cpName) => code.includes(cpName)) ||
+        (manifest && Object.keys(manifest.protected_hashes || {}).some((p) => code.includes(p)));
+      if (targetsControlOrCli) {
+        return {
+          decision: 'deny',
+          category: 'inline-bypass-guard',
+          reason: 'Autoresearch RSI guard: inline script invokes subprocess/import targeting RSI control plane or pinned verifier.',
+        };
+      }
+    }
+
     return { decision: 'allow' };
   }
 
@@ -502,6 +527,14 @@ function createBashEvaluator(deps) {
       for (const p of targetPos) {
         results.push(checkBashRead(activeDir, cwd, p));
       }
+    }
+
+    if ((cliName === 'rsi-gate.mjs' || cliName === 'swarm-ctl.mjs') && hasPrivilegedRsiSubcommand(positional)) {
+      results.push({
+        decision: 'ask',
+        category: 'privileged-rsi-subcommand',
+        reason: "Autoresearch RSI eval-guard: 'amend apply' / 'sync-incumbent' modifies locked evaluator baselines and requires operator confirmation.",
+      });
     }
 
     return worstDecision(results);
@@ -846,20 +879,48 @@ function createBashEvaluator(deps) {
           for (const pa of nodeInfo.preloadArgs) results.push(checkBashRead(activeDir, cwd, pa));
           for (const code of nodeInfo.inlineCodes) results.push(checkInlineScript(activeDir, cwd, code));
           const rest = nodeInfo.scriptIdx >= 0 ? words.slice(nodeInfo.scriptIdx) : [];
-          for (const p of positionalArgs(rest).pos) {
+          const restPos = positionalArgs(rest).pos;
+          if (hasPrivilegedRsiSubcommand(restPos)) {
+            results.push({
+              decision: 'ask',
+              category: 'privileged-rsi-subcommand',
+              reason: "Autoresearch RSI eval-guard: 'amend apply' / 'sync-incumbent' requires operator confirmation.",
+            });
+          }
+          for (const p of restPos) {
             if (inPlace) results.push(checkBashWrite(activeDir, cwd, p));
             else if (isPathLike(p, cwd, manifest)) results.push(checkBashRead(activeDir, cwd, p));
           }
         } else {
-          const codeFlagIdx = args.findIndex((a) => a === '-e' || a === '-c' || a === '--eval');
-          if (codeFlagIdx >= 0 && args[codeFlagIdx + 1]) {
-            results.push(checkInlineScript(activeDir, cwd, args[codeFlagIdx + 1]));
-            for (const p of positionalArgs(args.slice(codeFlagIdx + 2)).pos) {
+          const inlineMatch = args.findIndex((a) => /^(-e|-c|-p|--eval(?:=.*)?|--print(?:=.*)?|--command(?:=.*)?)$/.test(a));
+          if (inlineMatch >= 0) {
+            const flagTok = args[inlineMatch];
+            const eqIdx = flagTok.indexOf('=');
+            const inlineCode = eqIdx !== -1 ? flagTok.slice(eqIdx + 1) : args[inlineMatch + 1];
+            const tailStart = eqIdx !== -1 ? inlineMatch + 1 : inlineMatch + 2;
+            if (inlineCode) results.push(checkInlineScript(activeDir, cwd, inlineCode));
+            const tailPos = positionalArgs(args.slice(tailStart)).pos;
+            if (hasPrivilegedRsiSubcommand(tailPos)) {
+              results.push({
+                decision: 'ask',
+                category: 'privileged-rsi-subcommand',
+                reason: "Autoresearch RSI eval-guard: 'amend apply' / 'sync-incumbent' requires operator confirmation.",
+              });
+            }
+            for (const p of tailPos) {
               if (inPlace) results.push(checkBashWrite(activeDir, cwd, p));
               else if (isPathLike(p, cwd, manifest)) results.push(checkBashRead(activeDir, cwd, p));
             }
           } else {
-            for (const p of positionalArgs(args).pos) {
+            const allPos = positionalArgs(args).pos;
+            if (hasPrivilegedRsiSubcommand(allPos)) {
+              results.push({
+                decision: 'ask',
+                category: 'privileged-rsi-subcommand',
+                reason: "Autoresearch RSI eval-guard: 'amend apply' / 'sync-incumbent' requires operator confirmation.",
+              });
+            }
+            for (const p of allPos) {
               if (inPlace) results.push(checkBashWrite(activeDir, cwd, p));
               else if (isPathLike(p, cwd, manifest)) results.push(checkBashRead(activeDir, cwd, p));
             }
@@ -868,8 +929,16 @@ function createBashEvaluator(deps) {
         continue;
       }
 
-      // Generic executables: check redirects (done above) + path-like / holdout-matching operands only.
-      for (const p of positionalArgs(args).pos) {
+      // Generic executables: check redirects (done above) + privileged subcommands + path-like / holdout-matching operands.
+      const genericPos = positionalArgs(args).pos;
+      if (hasPrivilegedRsiSubcommand(genericPos)) {
+        results.push({
+          decision: 'ask',
+          category: 'privileged-rsi-subcommand',
+          reason: "Autoresearch RSI eval-guard: 'amend apply' / 'sync-incumbent' requires operator confirmation.",
+        });
+      }
+      for (const p of genericPos) {
         if (isPathLike(p, cwd, manifest)) {
           results.push(checkBashRead(activeDir, cwd, p));
         }

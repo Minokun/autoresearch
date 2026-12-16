@@ -14,6 +14,7 @@ const {
   realpathSafe,
   resolveGitWorktreeContext,
   findActiveRun,
+  shellSegments,
   extractToolPaths,
   emitPass,
   emitBlock
@@ -26,11 +27,102 @@ const CONTROL_PLANE_FILES = new Set([
   'sim-memory.json',
   'initial-untracked.json',
   'swarm-state.json',
-  'swarm-board.jsonl'
+  'swarm-board.jsonl',
+  'incumbent_items.json',
+  'eval-amendments.json'
 ]);
 const DEFAULT_PROTECTED_RE = /(^|[\/_-])(holdout|heldout|ground[-_]?truth|golden|eval[-_]?set|test[-_]?labels)([\/._-]|$)/i;
+const SHELL_TOOLS = new Set(['exec']);
 const READ_TOOLS = new Set(['read', 'notebook_read', 'grep', 'glob', 'find_file_by_name']);
 const WRITE_TOOLS = new Set(['write', 'edit', 'notebook_edit', 'apply_patch']);
+const INTERPRETER_EXES = new Set(['node', 'bun', 'deno', 'python', 'python3', 'ruby', 'perl']);
+
+function hasPrivilegedRsiSubcommand(pos) {
+  if (!Array.isArray(pos) || pos.length === 0) return false;
+  if (pos.includes('sync-incumbent')) return true;
+  const idx = pos.indexOf('amend');
+  return idx !== -1 && pos.indexOf('apply', idx + 1) !== -1;
+}
+
+function simplePositionalArgs(args) {
+  const pos = [];
+  let endOfOpts = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (!endOfOpts && a === '--') {
+      endOfOpts = true;
+      continue;
+    }
+    if (!endOfOpts && a.startsWith('-') && a.length > 1) {
+      const eq = a.indexOf('=');
+      if (eq !== -1 && a.slice(eq + 1)) pos.push(a.slice(eq + 1));
+      continue;
+    }
+    pos.push(a);
+  }
+  return pos;
+}
+
+function extractInlineCodesFromArgs(args) {
+  const inlineCodes = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    const eq = a.indexOf('=');
+    const opt = eq !== -1 ? a.slice(0, eq) : a;
+    const eqVal = eq !== -1 ? a.slice(eq + 1) : null;
+    if (['-e', '-c', '-p', '--eval', '--print', '--command'].includes(opt)) {
+      const val = eqVal !== null ? eqVal : (i + 1 < args.length ? args[++i] : '');
+      if (val) inlineCodes.push(val);
+      continue;
+    }
+    if (['-r', '--require', '--import'].includes(opt)) {
+      const val = eqVal !== null ? eqVal : (i + 1 < args.length ? args[++i] : '');
+      if (val && val.startsWith('data:')) inlineCodes.push(val);
+    }
+  }
+  return inlineCodes;
+}
+
+function readOpenManifest(activeDir) {
+  const manifestPath = path.join(activeDir, 'rsi-manifest.json');
+  if (!fs.existsSync(manifestPath)) return null;
+  try {
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    if (!manifest || manifest.status === 'closed' || manifest.closed_at) return null;
+    return manifest;
+  } catch {
+    return null;
+  }
+}
+
+function checkDevinInlineScript(activeDir, cwd, code) {
+  if (!code || typeof code !== 'string') return null;
+  const manifest = readOpenManifest(activeDir);
+  const execOrDynImport =
+    /\b(?:child_process|spawnSync|execFileSync|execSync|execFile|subprocess|os\.system|os\.exec\w*|os\.popen|pty\.spawn|runpy)\b/.test(code) ||
+    /\bimport\s*\(|\brequire\s*\(|(?:^|[;\n\r\s])import\s+[^;\n]*['"]/.test(code);
+  const writeIntent =
+    /\b(?:writeFile|writeFileSync|appendFile|appendFileSync|truncate|truncateSync|unlink|unlinkSync|rm|rmSync|rmdir|rename|renameSync|copyFile|copyFileSync|cpSync|write_text|write_bytes|remove|replace|rmtree|copyfile|copy2|chmod)\b/.test(code) ||
+    /open\s*\([^)]*,\s*['"][wax+]/i.test(code) ||
+    />\s*['"]?[^\s'"]+/.test(code);
+  const targetsSensitive =
+    /\b(?:rsi-gate|swarm-ctl|sync-incumbent)\b/.test(code) ||
+    (/\bamend\b/.test(code) && /\bapply\b/.test(code)) ||
+    Array.from(CONTROL_PLANE_FILES).some((cpName) => code.includes(cpName)) ||
+    (manifest && Object.keys(manifest.protected_hashes || {}).some((p) => code.includes(p)));
+  if ((execOrDynImport || writeIntent) && targetsSensitive) {
+    return 'Autoresearch RSI guard: inline script targets protected control-plane files, verifiers, or privileged subcommands.';
+  }
+  const quotedRe = /(['"])((?:\\.|(?!\1).)+)\1/g;
+  let m;
+  while ((m = quotedRe.exec(code)) !== null) {
+    const cand = m[2];
+    if (!cand || cand.includes('\n')) continue;
+    const rsi = checkRsiManifestGuard(activeDir, cwd, writeIntent ? 'edit' : 'read', cand);
+    if (rsi && rsi.action === 'block') return rsi.reason;
+  }
+  return null;
+}
 
 function toPosix(p) {
   return String(p || '')
@@ -274,11 +366,49 @@ try {
   if (!stdin || typeof stdin.tool_name !== 'string') emitPass();
 
   const toolName = stdin.tool_name;
-  if (!READ_TOOLS.has(toolName) && !WRITE_TOOLS.has(toolName)) emitPass();
+  const isShell = SHELL_TOOLS.has(toolName);
+  if (!isShell && !READ_TOOLS.has(toolName) && !WRITE_TOOLS.has(toolName)) emitPass();
 
   const cwd = getProjectDir(stdin);
   const active = findActiveRun(cwd);
   if (!active) emitPass();
+
+  if (isShell) {
+    const command = typeof stdin.tool_input?.command === 'string' ? stdin.tool_input.command : '';
+    if (!command) emitPass();
+    for (const seg of shellSegments(command)) {
+      if (!Array.isArray(seg) || seg.length === 0) continue;
+      for (let i = 0; i < seg.length; i++) {
+        const tok = seg[i];
+        let redirTarget = null;
+        if (/^(?:\d+)?(?:>>?|&>|&>>|>\|)$/.test(tok) && seg[i + 1]) {
+          redirTarget = seg[i + 1];
+        } else {
+          const m = tok.match(/^(?:\d+)?(?:>>?|&>|&>>|>\|)(.+)$/);
+          if (m && m[1]) redirTarget = m[1];
+        }
+        if (redirTarget) {
+          const wCheck = checkRsiManifestGuard(active.dir, cwd, 'write', redirTarget);
+          if (wCheck && wCheck.action === 'block') emitBlock(wCheck.reason);
+          if (!wCheck && isProtectedEvalPath(redirTarget)) {
+            emitBlock(`Autoresearch eval-guard: redirect writes protected path '${redirTarget}'.`);
+          }
+        }
+      }
+      const exe = path.basename(seg[0] || '').toLowerCase();
+      const args = seg.slice(1);
+      if (hasPrivilegedRsiSubcommand(simplePositionalArgs(args))) {
+        emitBlock("Autoresearch RSI eval-guard: 'amend apply' and 'sync-incumbent' are blocked inside Devin exec; run out-of-band as the operator.");
+      }
+      if (INTERPRETER_EXES.has(exe)) {
+        for (const code of extractInlineCodesFromArgs(args)) {
+          const inlineErr = checkDevinInlineScript(active.dir, cwd, code);
+          if (inlineErr) emitBlock(inlineErr);
+        }
+      }
+    }
+    emitPass();
+  }
 
   const targetPaths = extractToolPaths(toolName, stdin.tool_input);
   if (targetPaths.length === 0) emitPass();

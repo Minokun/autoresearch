@@ -350,9 +350,127 @@ install_opencode() {
 }
 
 install_codex() {
-  local t="$1"
-  mkdir -p "$t/skills"
+  local t="$1" hooks_file hook_root agent_toml
+  hooks_file="$t/hooks.json"
+  hook_root="$t/hooks/autoresearch"
+  if [[ -f "$hooks_file" ]]; then
+    node - "$hooks_file" <<'NODE'
+const fs = require('fs');
+const file = process.argv[2];
+let doc;
+try {
+  doc = JSON.parse(fs.readFileSync(file, 'utf8'));
+} catch {
+  console.error('Refusing to overwrite unreadable or malformed Codex hooks.json.');
+  process.exit(1);
+}
+if (!doc || Array.isArray(doc) || typeof doc !== 'object' ||
+    (doc.hooks !== undefined && (!doc.hooks || Array.isArray(doc.hooks) || typeof doc.hooks !== 'object'))) {
+  console.error('Refusing to overwrite malformed Codex hooks.json.');
+  process.exit(1);
+}
+NODE
+  fi
+
+  mkdir -p "$t/skills" "$t/agents" "$t/hooks"
   sync_dir "$REPO_ROOT/.agents/skills/autoresearch" "$t/skills/autoresearch"
+  for agent_toml in "$REPO_ROOT"/plugins/autoresearch/agents/autoresearch-*.toml; do
+    [[ -f "$agent_toml" ]] && sync_file "$agent_toml" "$t/agents/$(basename "$agent_toml")"
+  done
+  sync_dir "$REPO_ROOT/plugins/autoresearch/hooks" "$hook_root"
+  chmod +x "$hook_root/node-hook-runner.sh" 2>/dev/null || true
+
+  node - "$hooks_file" "$hook_root" <<'NODE'
+const fs = require('fs');
+const path = require('path');
+const configuredFile = process.argv[2];
+const file = fs.existsSync(configuredFile) ? fs.realpathSync(configuredFile) : configuredFile;
+const root = process.argv[3];
+
+let document = {};
+if (fs.existsSync(file)) {
+  try {
+    document = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    console.error('Refusing to overwrite unreadable or malformed Codex hooks.json.');
+    process.exit(1);
+  }
+  if (!document || Array.isArray(document) || typeof document !== 'object') {
+    console.error('Refusing to overwrite malformed Codex hooks.json.');
+    process.exit(1);
+  }
+}
+if (document.hooks !== undefined && (!document.hooks || Array.isArray(document.hooks) || typeof document.hooks !== 'object')) {
+  console.error('Refusing to overwrite malformed Codex hook settings.');
+  process.exit(1);
+}
+document.hooks = document.hooks || {};
+
+const command = (name) => `bash "${root}/node-hook-runner.sh" "${root}/${name}"`;
+const merge = (event, registrations) => {
+  const existing = Array.isArray(document.hooks[event]) ? document.hooks[event] : [];
+  const filtered = existing.flatMap((group) => {
+    if (!group || !Array.isArray(group.hooks)) return [group];
+    const hooks = group.hooks.filter((hook) => !JSON.stringify(hook).replace(/\\\\/g, '/').includes('/hooks/autoresearch/'));
+    return hooks.length > 0 ? [{ ...group, hooks }] : [];
+  });
+  document.hooks[event] = [...filtered, ...registrations];
+};
+
+merge('PreToolUse', [
+  {
+    matcher: '^(Bash|bash|shell|exec_command|local_shell)$',
+    hooks: [
+      { type: 'command', command: command('dangerous-cmd-block.cjs'), timeout: 10 },
+      { type: 'command', command: command('privacy-block.cjs'), timeout: 10 },
+      { type: 'command', command: command('eval-guard.cjs'), timeout: 10 }
+    ]
+  },
+  {
+    matcher: '^(apply_patch|Write|Edit|Read|Glob|Grep|write_file|edit_file|read_file|view_file)$',
+    hooks: [
+      { type: 'command', command: command('privacy-block.cjs'), timeout: 10 },
+      { type: 'command', command: command('eval-guard.cjs'), timeout: 10 }
+    ]
+  }
+]);
+merge('UserPromptSubmit', [
+  {
+    hooks: [
+      { type: 'command', command: command('iteration-context.cjs'), timeout: 10 }
+    ]
+  }
+]);
+merge('SubagentStart', [
+  {
+    hooks: [
+      { type: 'command', command: command('subagent-context.cjs'), timeout: 10 }
+    ]
+  }
+]);
+
+const temporary = `${file}.autoresearch-${process.pid}.tmp`;
+try {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const mode = fs.existsSync(file) ? fs.statSync(file).mode & 0o777 : 0o600;
+  fs.writeFileSync(temporary, JSON.stringify(document, null, 2) + '\n', { mode });
+  fs.renameSync(temporary, file);
+} catch (error) {
+  try { fs.unlinkSync(temporary); } catch {}
+  throw error;
+}
+NODE
+
+  printf '\nTo enable Multi-Agent Swarm in Codex, add this to %s/config.toml:\n\n' "$t"
+  cat <<'TOML'
+[features]
+multi_agent = true
+
+[agents]
+max_threads = 6
+max_depth = 1
+TOML
+  printf '\nThen run /hooks in Codex CLI to review and trust the installed autoresearch hooks\n(and ensure [features] hooks = true if hooks are disabled).\n\n'
 }
 
 install_pi() {
@@ -430,7 +548,8 @@ merge('PreToolUse', [
     matcher: '^exec$',
     hooks: [
       { type: 'command', command: command('dangerous-cmd-block.cjs'), timeout: 10 },
-      { type: 'command', command: command('privacy-block.cjs'), timeout: 10 }
+      { type: 'command', command: command('privacy-block.cjs'), timeout: 10 },
+      { type: 'command', command: command('eval-guard.cjs'), timeout: 10 }
     ]
   },
   {

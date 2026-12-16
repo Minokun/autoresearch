@@ -61,6 +61,9 @@ The orchestrator has no fixed iteration budget, so it uses its plateau signal in
 <!-- host:antigravity -->
      - Prefer `run_workflow(ScriptPath="<skill_dir>/workflows/fork-and-flush.py", Args=...)` (uses `parallel()` with `workspace="share"` or `"branch"`, falling back to `pipeline()` when `shared_resource=true`), or `invoke_subagent` with `Workspace: "share"` / `"branch"`.
 <!-- /host -->
+<!-- host:codex -->
+     - Pre-create one detached git worktree per branch (`git worktree add --detach` or `rsi-gate.mjs worktree-prep`), launch each fresh-context branch via `spawn_agent` (`autoresearch-explorer` role) scoped strictly to its worktree path, wait via `wait_agent`, and release non-winning threads via `close_agent`.
+<!-- /host -->
 <!-- host:dsh,none -->
      - Start a sub-agent with an empty conversation on its own isolated checkout/worktree.
 <!-- /host -->
@@ -95,6 +98,9 @@ The orchestrator has no fixed iteration budget, so it uses its plateau signal in
 <!-- /host -->
 <!-- host:antigravity -->
    Resume it with `send_message` so its context carries on; if not resumable, re-read the TSV and `git log` and treat prior hypotheses as stale.
+<!-- /host -->
+<!-- host:codex -->
+   Resume the winning branch via `send_input` / `resume_agent` so its context carries on; if already closed, re-read the TSV and `git log` and treat prior hypotheses as stale.
 <!-- /host -->
 <!-- host:dsh,none -->
    If the platform can resume it, carry on its context; otherwise re-read the TSV and `git log` and treat earlier hypotheses as stale.

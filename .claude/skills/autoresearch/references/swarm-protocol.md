@@ -5,7 +5,7 @@ Reference protocol for multi-agent parallel execution in `autoresearch` across:
 - **Mode B**: Adversarial Debate Swarm (`reason`, `predict`, `probe --mode autonomous`, `improve` Pre-mortem)
 - **Mode C**: Sharded Pipeline & Race-to-Repro Swarm (`security`, `debug`, `fix`, `improve` Research/PRD)
 
-Swarm Mode is **ON by default** on Swarm-capable hosts (Antigravity `swarm`, Claude Code Agent Teams, DSH `dsh-agent-team`) for Mode A, Mode B, and Mode C commands, backed by a deterministic local control plane (`scripts/swarm-ctl.mjs` — plus `scripts/rsi-gate.mjs` for Mode A-RSI). Pass `--no-swarm` or `--serial` to force single-agent serial / `run_workflow` execution (`--swarm` is accepted as an explicit backward-compatible alias; `--dry-run` prints the planned topology without spawning).
+Swarm Mode is **ON by default** on Swarm-capable hosts (Antigravity `swarm`, Claude Code Agent Teams, DSH `dsh-agent-team`, Codex Multi-Agent `spawn_agent` + `.codex/agents/autoresearch-*.toml`) for Mode A, Mode B, and Mode C commands, backed by a deterministic local control plane (`scripts/swarm-ctl.mjs` — plus `scripts/rsi-gate.mjs` for Mode A-RSI). Pass `--no-swarm` or `--serial` to force single-agent serial / `run_workflow` execution (`--swarm` is accepted as an explicit backward-compatible alias; `--dry-run` prints the planned topology without spawning).
 
 ---
 
@@ -53,7 +53,7 @@ When a user goal spans **2+ independent tracks or modules with disjoint file sco
 3. **Live Critic vs Zero-History Final Judge/Critic**
    - `live-critic` operates inside `#debate` to catch flawed hypotheses, Goodhart shortcuts, and load-bearing regressions early before compute is wasted.
    - Final evaluation **never** runs in `#debate`: Mode A-RSI Phase 3 `workflows/rsi-critic.py`, Mode B `reason` `scripts/blind-judge.mjs` panels, and `rsi-gate.mjs finalize` sealed holdouts always execute in an isolated `#blind` context with **zero `#debate` history and zero author lobbying**.
-   - **Hard Non-Swarm Blind Judge Rule (`reason`):** Blind Judges MUST NEVER be spawned as Swarm or Team members (`swarm.add` on Antigravity, `Agent(team_name=...)` on Claude Code, and team `subagent` on DSH are FORBIDDEN for judges).
+   - **Hard Non-Swarm Blind Judge Rule (`reason`):** Blind Judges MUST NEVER be spawned as Swarm or Team members (`swarm.add` on Antigravity, `Agent(team_name=...)` on Claude Code, team `subagent` on DSH, or reusing/#debate-sharing threads via `send_input`/`resume_agent` on Codex are FORBIDDEN for judges; on Codex, always `spawn_agent` a fresh read-only `autoresearch-blind-judge` thread with zero `#debate` history).
 4. **Critique Cap & Mechanical Arbitration**
    - Mode A enforces `critique_cap = 1`; Mode B allows max 2 `#debate` rounds; Mode C has **no forced 2-round debate** (`critique_cap = 1`, optional single challenge only on disputed exploitability/severity).
    - Disputes are settled mechanically, never by rhetoric: `Verify` / `Confirm` / `Guard` settles Mode A; `PoC` / `file:line` code evidence settles Mode B & Mode C `security`/`debug`; strict `Target` error-count reduction + `Guard` settles Mode C `fix`. After a single challenge in Mode A, the author must either `revise --action implement` or `revise --action drop`.
@@ -126,7 +126,10 @@ All `scripts/...` paths resolve relative to `<skill_dir>`. Pass `--slim` on writ
    node <skill_dir>/scripts/swarm-ctl.mjs init \
      --run-dir <run_dir> --mode experiment \
      --incumbent-sha <baseline_sha> --incumbent-metric <baseline_metric> \
-     --direction <higher_is_better|lower_is_better> --budget <N> --critique-cap 1 [--shared-resource]
+     --direction <higher_is_better|lower_is_better> --budget <N> --critique-cap 1 [--require-pre-reg] [--shared-resource]
+
+   # Note: pass --require-pre-reg for Mode A-RSI L2_GATED runs so experiment proposals enforce
+   # 3-part pre-registration (primary hypothesis, --competing-hypothesis, --abort-if).
 
    # For each code-editing worker (explorer-1..M, wildcard):
    node <skill_dir>/scripts/rsi-gate.mjs worktree-prep \
@@ -137,14 +140,18 @@ All `scripts/...` paths resolve relative to `<skill_dir>`. Pass `--slim` on writ
    # Explorer proposal (starts PROPOSED; checked for scope_conflict & param_tweak novelty):
    node <skill_dir>/scripts/swarm-ctl.mjs propose --slim \
      --state <run_dir>/swarm-state.json --worker explorer-1 --channel debate \
-     --problem-id <P_k|new> --hypothesis "<text>" --write-scopes "<glob1,glob2>" \
+     --problem-id <P_k|new> --hypothesis "<text>" \
+     [--competing-hypothesis "<alt explanation>"] [--abort-if "<falsification stop rule>"] \
+     --write-scopes "<glob1,glob2>" \
      --axis <axis_name> --change-kind <structural_new|bugfix_on_prior|param_tweak> --base-sha <sha>
 
    # Wildcard proposal (starts IMPLEMENTING; excludes #debate):
    node <skill_dir>/scripts/swarm-ctl.mjs board --state <run_dir>/swarm-state.json --exclude-channel debate --since <last_seq> --limit 20
    node <skill_dir>/scripts/swarm-ctl.mjs propose --slim \
      --state <run_dir>/swarm-state.json --worker wildcard --channel wildcard \
-     --problem-id <P_k|new> --hypothesis "<text>" --write-scopes "<glob1>" \
+     --problem-id <P_k|new> --hypothesis "<text>" \
+     [--competing-hypothesis "<alt explanation>"] [--abort-if "<falsification stop rule>"] \
+     --write-scopes "<glob1>" \
      --axis <axis_name> --change-kind structural_new --base-sha <sha>
 
    # Live-critic single-round review (enforces critique_cap=1):
@@ -214,7 +221,7 @@ Used for classic `/autoresearch` (`Metric:` / `Verify:` loops) unless Auto-Scale
        --incumbent-sha <baseline_sha> --incumbent-metric <baseline_metric> \
        --direction <higher_is_better|lower_is_better> --budget <N> --critique-cap 1 [--shared-resource]
      ```
-   - Isolate each editing worker using native `workspace:"share"` (Antigravity), `Agent(..., isolation:"worktree")` (Claude Code), or `git worktree add --detach` (DSH / fallback).
+   - Isolate each editing worker using native `workspace:"share"` (Antigravity), `Agent(..., isolation:"worktree")` (Claude Code), `git worktree add --detach` + `spawn_agent` (Codex), or `git worktree add --detach` (DSH / fallback).
 3. **Worker Propose, Local Verify & Submit**:
    - Explorers propose via `swarm-ctl.mjs propose --slim --channel debate` (or `wildcard` via `--channel wildcard` reading `board --exclude-channel debate --since <last_seq> --limit 20`), implement ONE focused change in their isolated workspace, run fast local `Verify`, commit locally, and submit the SHA via `swarm-ctl.mjs submit --slim`.
 4. **Coordinator Serial Squash-Merge Gate (Verify-before-Commit)**:
@@ -432,6 +439,50 @@ When running on **DeepSeek Harness (`0.2.2-rc.5`)** for Mode A, Mode B, or Mode 
    - **128-tool ceiling**: Keep total active tools under 128; `dsh-autoresearch-guard` adds 0 tools by design.
 7. **Clean Land & Teardown**:
    - Coordinator lands candidates (`rsi-gate.mjs evaluate --from-sha <sha>` for Mode A-RSI, or `git merge --squash <sha>` + `Verify`/`Target`/`Guard` for Mode A-Classic / Mode C `fix`), records outcomes via `swarm-ctl.mjs resolve`, closes with `swarm-ctl.mjs close` (`--reason found_repro` on early `debug` repro halt), cleans all worktrees, and finishes with `rsi-gate.mjs finalize` (if RSI).
+
+<!-- /host -->
+
+<!-- host:codex -->
+## 11. OpenAI Codex Native Implementation (Default-ON on Codex — Multi-Agent Subagents + `.codex/agents/*.toml`)
+
+When running on **OpenAI Codex** for Mode A (`rsi`, classic metric loops), Mode B (`reason`, `predict`, `probe --mode autonomous`, `improve` Pre-mortem), or Mode C (`security`, `debug`, `fix`, `improve` Research/PRD) without `--no-swarm` / `--serial`, `--dry-run`, or Auto-Scale Guard downgrade (`--swarm` accepted as explicit alias), orchestrate Codex's native Multi-Agent primitives (`spawn_agent`, `send_input`, `wait_agent`, `resume_agent`, `close_agent`) with custom role definitions (`.codex/agents/autoresearch-*.toml`), isolated git worktrees, and `scripts/swarm-ctl.mjs` (plus `scripts/rsi-gate.mjs` for Mode A-RSI):
+
+1. **Prerequisite (`~/.codex/config.toml` or `.codex/config.toml`)**:
+   - Multi-Agent Swarm requires enabling `multi_agent` and agent concurrency limits in `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`) or project `.codex/config.toml`:
+     ```toml
+     [features]
+     multi_agent = true
+
+     [agents]
+     max_threads = 6
+     max_depth = 1
+     ```
+   - **Graceful fallback**: if `spawn_agent` is unavailable in the current session, fall back silently to serial execution or `references/fork-and-flush.md` while keeping `swarm-ctl.mjs` tracking.
+2. **Bundled Custom Agent Role Templates (`~/.codex/agents/autoresearch-*.toml` or `.codex/agents/autoresearch-*.toml`)**:
+   - Installed automatically by `./scripts/install.sh --codex --global` (or `--local`):
+     - `autoresearch-explorer` (`sandbox_mode = "workspace-write"`): Mode A/C code-editing worker (`explorer-*`, `fixer-*`, `verify-poc`).
+     - `autoresearch-wildcard` (`sandbox_mode = "workspace-write"`): Flushed Wildcard explorer (`#debate`-excluded).
+     - `autoresearch-scout` (`sandbox_mode = "read-only"`): Read-only research/diagnostic/persona/debug/security worker (`diagnostician`, `predict`/`probe` personas, `security` scouts, `improve` scouts, `debug` investigators).
+     - `autoresearch-critic` (`sandbox_mode = "read-only"`): Adversarial `live-critic`, `pre-mortem`, and Mode A-RSI critique reviewer.
+     - `autoresearch-blind-judge` (`sandbox_mode = "read-only"`): Zero-history `#blind` evaluator for Mode B `reason` and Mode A-RSI final critic.
+   - All bundled templates omit `model` so workers inherit the user's configured Codex model (M6 compliant — never hardcode vendor model IDs).
+3. **Critical Shared-CWD Worktree Isolation Rule**:
+   - Codex subagents share the parent workspace root by default — letting two explorers or fixers edit the same checkout will clobber changes.
+   - **Mandatory rule**: Coordinator MUST pre-create one isolated git worktree per editing worker via `node <skill_dir>/scripts/rsi-gate.mjs worktree-prep --manifest <run_dir>/rsi-manifest.json --name <worker_slug>` (Mode A-RSI) or `git worktree add --detach .autoresearch-worktrees/<run_slug>/<worker_slug> HEAD` (Mode A-Classic / Mode C `fix`), pass the absolute `<worktree_path>` in the `spawn_agent` prompt, and require all edits, local checks, and commits to occur strictly inside `<worktree_path>`. Read-only roles (`autoresearch-scout`, `autoresearch-critic`, `autoresearch-blind-judge`) rely on `sandbox_mode = "read-only"`.
+4. **Orchestration Lifecycle (`spawn_agent` / `send_input` / `wait_agent` / `resume_agent` / `close_agent` + `swarm-ctl.mjs`)**:
+   - Respect `agents.max_threads` (default `6`, `max_depth = 1`): wait on active subagents via `wait_agent`, route `#debate` challenges, `STALE_BASE` notices, and `incumbent_updated` rebases via `send_input` (or `resume_agent` when paused), and immediately release finished threads with `close_agent` so the active thread budget is never exhausted.
+   - Only Coordinator runs `rsi-gate.mjs evaluate --from-sha <sha>`, squash-merges onto the incumbent branch, and records `swarm-ctl.mjs resolve`.
+   - **`[FOUND_REPRO]` Early Halt (`debug`):** immediately run `swarm-ctl.mjs close --state <run_dir>/swarm-state.json --reason found_repro` and call `close_agent` on sibling read-only scouts.
+   - **Mode C `improve` Straggler Drop:** release any timed-out read-only scout's `IMPLEMENTING` lock via `swarm-ctl.mjs revise --action drop` before calling `close_agent` (`<= 1` targeted follow-up); **NEVER** call `close_agent` on an isolated code-editing worker (`autoresearch-explorer` / `autoresearch-wildcard`) mid-flight before inspecting/landing its committed SHA.
+5. **Flushed Wildcard & Zero-History `#blind` Isolation**:
+   - **Wildcard (`autoresearch-wildcard`):** always launch via a fresh `spawn_agent` with NO `#debate` history and **never** `send_input` `#debate` messages to it; it reads state exclusively via `swarm-ctl.mjs board --state <run_dir>/swarm-state.json --exclude-channel debate` plus repository artifacts (`*-results.tsv`, `last_diagnostics.json`, `sim-memory.json`, `stepping-stones.json`). On periodic Wildcard Flush (every 4–6 evaluations or `trigger_fork`), `close_agent` the old wildcard and `spawn_agent` a fresh one in a new worktree from `incumbent_sha`.
+   - **Zero-History `#blind` Judges/Critic (`autoresearch-blind-judge`):** always launch fresh `autoresearch-blind-judge` (`sandbox_mode = "read-only"`) instances via `spawn_agent` fed ONLY anonymized `Label-X/Y/Z` candidates from `scripts/blind-judge.mjs prepare` (tallied with `blind-judge.mjs tally`) or `rsi-gate.mjs critic-packet --manifest <run_dir>/rsi-manifest.json` output — **never** reuse or `send_input` to any `#debate` or explorer thread.
+6. **Native Codex Hooks Guardrails (`~/.codex/hooks.json` or `.codex/hooks.json`)**:
+   - `./scripts/install.sh --codex` installs 5 native Codex CLI hooks (`eval-guard.cjs`, `privacy-block.cjs`, `dangerous-cmd-block.cjs`, `iteration-context.cjs`, `subagent-context.cjs`) enforcing worktree-aware holdout/verifier/control-plane/scope locks across `Bash` and `apply_patch` plus `UserPromptSubmit` and `SubagentStart` context injection.
+   - Remind users to run `/hooks` inside Codex CLI to review and trust the installed hooks (and verify `[features] hooks = true` if disabled).
+7. **Clean Land & Teardown**:
+   - Land winning candidate SHAs (`rsi-gate.mjs evaluate --from-sha` + `rsi-gate.mjs worktree-sync --all` for Mode A-RSI, or `git merge --squash <sha>` + `Verify`/`Target`/`Guard` for Mode A-Classic / Mode C `fix`) BEFORE `worktree-clean --all` and `close_agent`.
+   - Close with `swarm-ctl.mjs close --state <run_dir>/swarm-state.json --reason <reason>`, release remaining threads with `close_agent`, and finish (`rsi-gate.mjs finalize` for Mode A-RSI).
 
 <!-- /host -->
 

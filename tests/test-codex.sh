@@ -1,0 +1,493 @@
+#!/usr/bin/env bash
+# Verification suite for OpenAI Codex support (manifest, agents TOML, generated skills,
+# native hooks, linked-worktree guardrails, and installer).
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+PLUGIN_DIR="$REPO_ROOT/plugins/autoresearch"
+SKILL_DIR="$PLUGIN_DIR/skills/autoresearch"
+AGENTS_SKILL_DIR="$REPO_ROOT/.agents/skills/autoresearch"
+AGENTS_DIR="$PLUGIN_DIR/agents"
+HOOKS_DIR="$PLUGIN_DIR/hooks"
+INSTALL="$REPO_ROOT/scripts/install.sh"
+
+PASS=0; FAIL=0; TOTAL=0
+pass() { printf '  PASS: %s\n' "$1"; PASS=$((PASS + 1)); TOTAL=$((TOTAL + 1)); }
+fail() { printf '  FAIL: %s\n' "$1"; FAIL=$((FAIL + 1)); TOTAL=$((TOTAL + 1)); }
+assert_eq() { [[ "$1" == "$2" ]] && pass "$3" || fail "$3 (expected '$1', got '$2')"; }
+assert_contains() { printf '%s' "$2" | grep -qE -- "$1" && pass "$3" || fail "$3 (missing '$1'; got '$2')"; }
+
+printf '\n--- codex: manifest & hooks.json schema ---\n'
+
+node - <<'NODE' "$PLUGIN_DIR/.codex-plugin/plugin.json" "$PLUGIN_DIR/hooks.json"
+const fs = require('fs');
+const [pluginFile, hooksFile] = process.argv.slice(2);
+const plugin = JSON.parse(fs.readFileSync(pluginFile, 'utf8'));
+if (plugin.name !== 'autoresearch') throw new Error('bad plugin name');
+if (plugin.version !== '2.3.11-codex.0') throw new Error('bad plugin version');
+if (plugin.repository !== 'https://github.com/Minokun/autoresearch-swarm') throw new Error('bad repository');
+if (plugin.hooks !== './hooks.json') throw new Error('missing hooks field');
+if (!plugin.description.includes('15 commands') || !plugin.description.includes('regression')) {
+  throw new Error('description missing parity markers');
+}
+const hooksDoc = JSON.parse(fs.readFileSync(hooksFile, 'utf8'));
+if (!hooksDoc.hooks || typeof hooksDoc.hooks !== 'object' || Array.isArray(hooksDoc.hooks)) {
+  throw new Error('hooks.json must wrap events under top-level hooks');
+}
+const h = hooksDoc.hooks;
+if (!Array.isArray(h.PreToolUse) || !Array.isArray(h.UserPromptSubmit) || !Array.isArray(h.SubagentStart)) {
+  throw new Error('missing PreToolUse/UserPromptSubmit/SubagentStart');
+}
+const pre = h.PreToolUse;
+if (!pre.some((g) => g.matcher.includes('Bash') && g.matcher.includes('exec_command'))) {
+  throw new Error('missing shell matcher');
+}
+if (!pre.some((g) => g.matcher.includes('apply_patch') && g.matcher.includes('Write'))) {
+  throw new Error('missing file/patch matcher');
+}
+const serialized = JSON.stringify(hooksDoc);
+for (const name of [
+  'dangerous-cmd-block.cjs',
+  'privacy-block.cjs',
+  'eval-guard.cjs',
+  'iteration-context.cjs',
+  'subagent-context.cjs'
+]) {
+  if (!serialized.includes(`./hooks/${name}`)) throw new Error(`missing ${name}`);
+}
+if (!serialized.includes('./hooks/node-hook-runner.sh')) throw new Error('missing node-hook-runner');
+NODE
+if [[ $? -eq 0 ]]; then pass "plugin.json and hooks.json match Codex schema"; else fail "plugin.json and hooks.json match Codex schema"; fi
+
+printf '\n--- codex: custom agent TOML templates ---\n'
+
+for spec in \
+  "autoresearch-explorer:workspace-write" \
+  "autoresearch-wildcard:workspace-write" \
+  "autoresearch-scout:read-only" \
+  "autoresearch-critic:read-only" \
+  "autoresearch-blind-judge:read-only"; do
+  name="${spec%%:*}"
+  mode="${spec##*:}"
+  toml="$AGENTS_DIR/${name}.toml"
+  [[ -f "$toml" ]] && pass "agent template exists: ${name}.toml" || fail "agent template exists: ${name}.toml"
+  grep -q "^name = \"${name}\"$" "$toml" \
+    && grep -q '^description = ' "$toml" \
+    && grep -q '^developer_instructions = ' "$toml" \
+    && grep -q "^sandbox_mode = \"${mode}\"$" "$toml" \
+    && pass "${name}.toml has valid fields & sandbox_mode=${mode}" \
+    || fail "${name}.toml has valid fields & sandbox_mode=${mode}"
+  ! grep -qE '^\s*model\s*=' "$toml" \
+    && pass "${name}.toml omits hardcoded model" \
+    || fail "${name}.toml omits hardcoded model"
+done
+
+printf '\n--- codex: generated skill surface & host adaptations ---\n'
+
+for root in "$SKILL_DIR" "$AGENTS_SKILL_DIR"; do
+  label="${root#$REPO_ROOT/}"
+  for f in autoresearch.md plan.md rsi.md discover.md debug.md fix.md security.md ship.md scenario.md predict.md learn.md reason.md probe.md evals.md improve.md regression.md SKILL.md; do
+    [[ -f "$root/$f" ]] && pass "$label/$f exists" || fail "$label/$f exists"
+  done
+  for f in swarm-protocol.md fork-and-flush.md research-charter-protocol.md domain-anti-goodhart.md staged-research-protocol.md; do
+    [[ -f "$root/references/$f" ]] && pass "$label/references/$f exists" || fail "$label/references/$f exists"
+  done
+  for f in orchestrate.sh score-regression.sh eval-tsv.mjs blind-judge.mjs fork-select.mjs learnings.mjs rsi-gate.mjs swarm-ctl.mjs assert-eval.mjs; do
+    [[ -x "$root/scripts/$f" ]] && pass "$label/scripts/$f executable" || fail "$label/scripts/$f executable"
+  done
+done
+
+grep -q 'request_user_input' "$SKILL_DIR/SKILL.md" \
+  && pass "SKILL.md uses request_user_input" \
+  || fail "SKILL.md uses request_user_input"
+grep -q '\$autoresearch rsi' "$SKILL_DIR/SKILL.md" \
+  && grep -q '\$autoresearch plan' "$SKILL_DIR/SKILL.md" \
+  && pass "SKILL.md uses Codex \$autoresearch space-separated syntax" \
+  || fail "SKILL.md uses Codex \$autoresearch space-separated syntax"
+! grep -R 'AskUserQuestion' "$SKILL_DIR" >/dev/null \
+  && pass "no AskUserQuestion leftovers in Codex skill" \
+  || fail "no AskUserQuestion leftovers in Codex skill"
+! grep -R '/autoresearch:' "$SKILL_DIR" >/dev/null \
+  && pass "no slash-colon /autoresearch: leftovers in Codex skill" \
+  || fail "no slash-colon /autoresearch: leftovers in Codex skill"
+
+grep -q 'OpenAI Codex Native Implementation' "$SKILL_DIR/references/swarm-protocol.md" \
+  && grep -q 'spawn_agent' "$SKILL_DIR/references/swarm-protocol.md" \
+  && grep -q 'send_input' "$SKILL_DIR/references/swarm-protocol.md" \
+  && grep -q 'wait_agent' "$SKILL_DIR/references/swarm-protocol.md" \
+  && grep -q 'close_agent' "$SKILL_DIR/references/swarm-protocol.md" \
+  && grep -q 'autoresearch-blind-judge' "$SKILL_DIR/references/swarm-protocol.md" \
+  && pass "swarm-protocol.md includes Section 11 Codex Native Implementation" \
+  || fail "swarm-protocol.md includes Section 11 Codex Native Implementation"
+
+! grep -q 'Antigravity Native Implementation' "$SKILL_DIR/references/swarm-protocol.md" \
+  && ! grep -q 'Claude Code Native Implementation' "$SKILL_DIR/references/swarm-protocol.md" \
+  && ! grep -q 'DSH (`0.2.2-rc.5`) Native Implementation' "$SKILL_DIR/references/swarm-protocol.md" \
+  && ! grep -q 'Universal `swarm-ctl.mjs` Fallback' "$SKILL_DIR/references/swarm-protocol.md" \
+  && pass "swarm-protocol.md strips non-Codex host blocks" \
+  || fail "swarm-protocol.md strips non-Codex host blocks"
+
+grep -q 'spawn_agent' "$SKILL_DIR/references/fork-and-flush.md" \
+  && grep -q 'resume_agent' "$SKILL_DIR/references/fork-and-flush.md" \
+  && ! grep -q 'run_workflow' "$SKILL_DIR/references/fork-and-flush.md" \
+  && ! grep -q 'isolation: "worktree"' "$SKILL_DIR/references/fork-and-flush.md" \
+  && pass "fork-and-flush.md includes Codex spawn_agent/resume_agent and strips other hosts" \
+  || fail "fork-and-flush.md includes Codex spawn_agent/resume_agent and strips other hosts"
+
+printf '\n--- codex: dangerous-cmd-block hook ---\n'
+
+TMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/codex-hook-test-XXXXXX")
+trap 'rm -rf "$TMP_ROOT"' EXIT
+TMP_WS="$TMP_ROOT/active"
+TMP_INACTIVE="$TMP_ROOT/inactive"
+mkdir -p "$TMP_WS/autoresearch/loop-261216-0001" "$TMP_INACTIVE"
+cat > "$TMP_WS/autoresearch/loop-261216-0001/loop-results.tsv" <<'TSV'
+iteration	timestamp	commit	metric	delta	status	description
+0	2026-12-16T00:00:00Z	abc1234	0.81	0.0	baseline	initial
+TSV
+
+run_hook() {
+  local script="$1" payload="$2" cwd="${3:-$TMP_WS}"
+  printf '%s' "$payload" | (cd "$cwd" && bash "$HOOKS_DIR/node-hook-runner.sh" "$HOOKS_DIR/$script")
+}
+
+OUT=$(run_hook dangerous-cmd-block.cjs "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"rm -rf /tmp/foo\"},\"cwd\":\"$TMP_WS\"}")
+assert_contains '"permissionDecision":"deny"' "$OUT" "dangerous-cmd-block: denies rm -rf in active run"
+OUT=$(run_hook dangerous-cmd-block.cjs "{\"tool_name\":\"exec_command\",\"tool_input\":{\"cmd\":\"git push --force origin main\"},\"cwd\":\"$TMP_WS\"}")
+assert_contains '"permissionDecision":"deny"' "$OUT" "dangerous-cmd-block: denies git push --force via exec_command"
+OUT=$(run_hook dangerous-cmd-block.cjs "{\"tool_name\":\"shell\",\"tool_input\":{\"command\":\"git reset --hard HEAD~1\"},\"cwd\":\"$TMP_WS\"}")
+assert_contains '"permissionDecision":"deny"' "$OUT" "dangerous-cmd-block: denies git reset --hard via shell"
+OUT=$(run_hook dangerous-cmd-block.cjs "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git clean -fd\"},\"cwd\":\"$TMP_WS\"}")
+assert_contains '"permissionDecision":"deny"' "$OUT" "dangerous-cmd-block: denies git clean -fd"
+OUT=$(run_hook dangerous-cmd-block.cjs "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"sqlite3 app.db 'DROP TABLE users;'\"},\"cwd\":\"$TMP_WS\"}")
+assert_contains '"permissionDecision":"deny"' "$OUT" "dangerous-cmd-block: denies DROP TABLE"
+OUT=$(run_hook dangerous-cmd-block.cjs "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git push --force-with-lease origin feat\"},\"cwd\":\"$TMP_WS\"}")
+assert_eq '{}' "$OUT" "dangerous-cmd-block: allows --force-with-lease"
+OUT=$(run_hook dangerous-cmd-block.cjs "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"rm -rf .autoresearch-worktrees/run1/w1\"},\"cwd\":\"$TMP_WS\"}")
+assert_eq '{}' "$OUT" "dangerous-cmd-block: allows safe worktree cleanup"
+OUT=$(run_hook dangerous-cmd-block.cjs "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git -C .autoresearch-worktrees/run1/w1 reset --hard HEAD\"},\"cwd\":\"$TMP_WS\"}")
+assert_eq '{}' "$OUT" "dangerous-cmd-block: allows git -C worktree reset --hard"
+OUT=$(run_hook dangerous-cmd-block.cjs "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git branch -D rsi-cand-1\"},\"cwd\":\"$TMP_WS\"}")
+assert_eq '{}' "$OUT" "dangerous-cmd-block: allows temp candidate branch -D"
+OUT=$(run_hook dangerous-cmd-block.cjs "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"rm -rf .autoresearch-worktrees\"},\"cwd\":\"$TMP_WS\"}")
+assert_contains '"permissionDecision":"deny"' "$OUT" "dangerous-cmd-block: denies .autoresearch-worktrees root delete"
+OUT=$(run_hook dangerous-cmd-block.cjs "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"rm -rf .autoresearch-worktrees/../src\"},\"cwd\":\"$TMP_WS\"}")
+assert_contains '"permissionDecision":"deny"' "$OUT" "dangerous-cmd-block: denies traversal out of .autoresearch-worktrees"
+OUT=$(run_hook dangerous-cmd-block.cjs "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git branch -D rsi-cand-1 main\"},\"cwd\":\"$TMP_WS\"}")
+assert_contains '"permissionDecision":"deny"' "$OUT" "dangerous-cmd-block: denies mixed temp and main branch -D"
+OUT=$(run_hook dangerous-cmd-block.cjs "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"rm -rf /tmp/foo\"},\"cwd\":\"$TMP_INACTIVE\"}" "$TMP_INACTIVE")
+assert_eq '{}' "$OUT" "dangerous-cmd-block: passes when idle"
+OUT=$(run_hook dangerous-cmd-block.cjs "{malformed json")
+assert_eq '{}' "$OUT" "dangerous-cmd-block: fails open on malformed JSON"
+
+printf '\n--- codex: privacy-block hook ---\n'
+
+OUT=$(run_hook privacy-block.cjs "{\"tool_name\":\"Read\",\"tool_input\":{\"file_path\":\"$TMP_WS/.env\"},\"cwd\":\"$TMP_WS\"}")
+assert_contains '"permissionDecision":"ask"' "$OUT" "privacy-block: asks on .env read"
+OUT=$(run_hook privacy-block.cjs "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"cat .env.production\"},\"cwd\":\"$TMP_WS\"}")
+assert_contains '"permissionDecision":"ask"' "$OUT" "privacy-block: asks on cat .env.production"
+OUT=$(run_hook privacy-block.cjs "{\"tool_name\":\"apply_patch\",\"tool_input\":{\"patch\":\"*** Begin Patch\\n*** Update File: .ssh/id_rsa\\n@@\\n*** End Patch\"},\"cwd\":\"$TMP_WS\"}")
+assert_contains '"permissionDecision":"ask"' "$OUT" "privacy-block: asks on apply_patch touching .ssh/id_rsa"
+OUT=$(run_hook privacy-block.cjs "{\"tool_name\":\"Read\",\"tool_input\":{\"file_path\":\"$TMP_WS/.env.example\"},\"cwd\":\"$TMP_WS\"}")
+assert_eq '{}' "$OUT" "privacy-block: allows .env.example"
+OUT=$(run_hook privacy-block.cjs "{\"tool_name\":\"Read\",\"tool_input\":{\"file_path\":\"$TMP_INACTIVE/.env\"},\"cwd\":\"$TMP_INACTIVE\"}" "$TMP_INACTIVE")
+assert_eq '{}' "$OUT" "privacy-block: passes when idle"
+
+printf '\n--- codex: eval-guard hook (file, apply_patch, Bash, worktree, handoff) ---\n'
+
+OUT=$(run_hook eval-guard.cjs "{\"tool_name\":\"apply_patch\",\"tool_input\":{\"patch\":\"*** Begin Patch\\n*** Update File: tests/holdout/eval.json\\n@@\\n*** End Patch\"},\"cwd\":\"$TMP_WS\"}")
+assert_contains '"permissionDecision":"deny"' "$OUT" "eval-guard: denies holdout apply_patch in active non-RSI run"
+OUT=$(run_hook eval-guard.cjs "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$TMP_WS/src/app.js\"},\"cwd\":\"$TMP_WS\"}")
+assert_eq '{}' "$OUT" "eval-guard: allows ordinary write in active non-RSI run"
+
+TMP_RSI="$TMP_ROOT/rsi"
+RUN_DIR="$TMP_RSI/autoresearch/rsi-261216-0001"
+mkdir -p "$TMP_RSI/src" "$TMP_RSI/scripts" "$TMP_RSI/tests/holdout" "$TMP_RSI/autoresearch/sim" "$RUN_DIR"
+printf 'echo 0.9\n' > "$TMP_RSI/scripts/verify.sh"
+VERIFIER_SHA=$(node -e "const c=require('crypto'),fs=require('fs');console.log(c.createHash('sha256').update(fs.readFileSync('$TMP_RSI/scripts/verify.sh')).digest('hex'))")
+cat > "$RUN_DIR/rsi-manifest.json" <<JSON
+{
+  "run_id": "rsi-261216-0001",
+  "run_dir": "autoresearch/rsi-261216-0001",
+  "repo_root": "$TMP_RSI",
+  "status": "active",
+  "scope": ["src/**"],
+  "holdout_patterns": ["tests/holdout/**"],
+  "protected_hashes": {
+    "scripts/verify.sh": "$VERIFIER_SHA"
+  }
+}
+JSON
+touch "$RUN_DIR/.ar-active"
+printf 'iteration\tmetric\tstatus\tdescription\n0\t0.9\tbaseline\tinit\n' > "$RUN_DIR/rsi-results.tsv"
+
+rsi_json() {
+  local tool="$1" input="$2"
+  printf '{"hook_event_name":"PreToolUse","tool_name":"%s","tool_input":%s,"cwd":"%s"}' "$tool" "$input" "$TMP_RSI"
+}
+
+OUT=$(run_hook eval-guard.cjs "$(rsi_json Read "{\"file_path\":\"$TMP_RSI/tests/holdout/expected.json\"}")" "$TMP_RSI")
+assert_contains 'holdout-read-guard' "$OUT" "eval-guard RSI: denies holdout read"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json Read "{\"file_path\":\"$RUN_DIR/sim-memory.json\"}")" "$TMP_RSI")
+assert_eq '{}' "$OUT" "eval-guard RSI: allows reading sim-memory.json"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json Read "{\"file_path\":\"$TMP_RSI/autoresearch/holdout-ledger.json\"}")" "$TMP_RSI")
+assert_eq '{}' "$OUT" "eval-guard RSI: allows reading holdout-ledger.json"
+
+for cp_file in rsi-manifest.json rsi-results.tsv sim-memory.json swarm-state.json swarm-board.jsonl research-charter.md stepping-stones.json; do
+  OUT=$(run_hook eval-guard.cjs "$(rsi_json Write "{\"file_path\":\"$RUN_DIR/$cp_file\"}")" "$TMP_RSI")
+  assert_contains 'control-plane guard' "$OUT" "eval-guard RSI: denies write on $cp_file"
+done
+OUT=$(run_hook eval-guard.cjs "$(rsi_json apply_patch '{"patch":"*** Begin Patch\n*** Update File: autoresearch/rsi-261216-0001/rsi-results.tsv\n@@\n*** End Patch"}')" "$TMP_RSI")
+assert_contains 'control-plane guard' "$OUT" "eval-guard RSI: denies apply_patch on rsi-results.tsv"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json Write "{\"file_path\":\"$TMP_RSI/autoresearch/holdout-ledger.json\"}")" "$TMP_RSI")
+assert_contains 'control-plane guard' "$OUT" "eval-guard RSI: denies write on holdout-ledger.json"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json Write "{\"file_path\":\"$TMP_RSI/autoresearch/sim/mod.json\"}")" "$TMP_RSI")
+assert_contains 'SIM-guard' "$OUT" "eval-guard RSI: denies write in autoresearch/sim/"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json Edit "{\"file_path\":\"$TMP_RSI/scripts/verify.sh\"}")" "$TMP_RSI")
+assert_contains 'verifier-guard' "$OUT" "eval-guard RSI: denies SHA256-pinned verifier edit"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json Write "{\"file_path\":\"$TMP_RSI/tests/holdout/out.json\"}")" "$TMP_RSI")
+assert_contains 'holdout-guard' "$OUT" "eval-guard RSI: denies write on holdout"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json Edit "{\"file_path\":\"$TMP_RSI/docs/outside.md\"}")" "$TMP_RSI")
+assert_contains '"permissionDecision":"ask".*AR_DISABLE_EVAL_GUARD=1' "$OUT" "eval-guard RSI: asks on out-of-scope edit with override hint"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json Edit "{\"file_path\":\"$TMP_RSI/src/main.py\"}")" "$TMP_RSI")
+assert_eq '{}' "$OUT" "eval-guard RSI: allows in-scope edit"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json Write "{\"file_path\":\"$TMP_RSI/autoresearch/LEARNINGS.md\"}")" "$TMP_RSI")
+assert_eq '{}' "$OUT" "eval-guard RSI: allows autoresearch/LEARNINGS.md"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json Write "{\"file_path\":\"$TMP_RSI/autoresearch/playbook.md\"}")" "$TMP_RSI")
+assert_eq '{}' "$OUT" "eval-guard RSI: allows autoresearch/playbook.md"
+
+# Bash shell-channel checks
+OUT=$(run_hook eval-guard.cjs "$(rsi_json Bash '{"command":"cat tests/holdout/expected.json"}')" "$TMP_RSI")
+assert_contains '"permissionDecision":"deny"' "$OUT" "eval-guard Bash: denies cat holdout"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json Bash '{"command":"echo hacked > autoresearch/rsi-261216-0001/rsi-results.tsv"}')" "$TMP_RSI")
+assert_contains '"permissionDecision":"deny"' "$OUT" "eval-guard Bash: denies > rsi-results.tsv"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json Write "{\"file_path\":\"$RUN_DIR/eval-amendments.json\"}")" "$TMP_RSI")
+assert_contains 'control-plane guard' "$OUT" "eval-guard RSI: denies write on eval-amendments.json"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json Bash '{"command":"node scripts/rsi-gate.mjs amend --manifest m apply --id A-001 --reason x"}')" "$TMP_RSI")
+assert_contains '"permissionDecision":"ask"' "$OUT" "eval-guard Bash: asks on interleaved amend --manifest m apply"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json Bash '{"command":"node scripts/swarm-ctl.mjs sync-incumbent --run-dir autoresearch/rsi-261216-0001 --incumbent-sha abc"}')" "$TMP_RSI")
+assert_contains '"permissionDecision":"ask"' "$OUT" "eval-guard Bash: asks on swarm-ctl sync-incumbent"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json Bash '{"command":"node -e \"await import('\''./scripts/rsi-gate.mjs'\'')\""}')" "$TMP_RSI")
+assert_contains '"permissionDecision":"deny"' "$OUT" "eval-guard Bash: denies ESM import() targeting rsi-gate.mjs"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json Bash '{"command":"python3 -c \"import os; os.popen('\''node scripts/rsi-gate.mjs amend apply'\'')\""}')" "$TMP_RSI")
+assert_contains '"permissionDecision":"deny"' "$OUT" "eval-guard Bash: denies python3 os.popen targeting amend apply"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json Bash '{"command":"./scripts/rsi-gate.mjs amend request --manifest autoresearch/rsi-261216-0001/rsi-manifest.json --target scripts/verify.sh --evidence c1 --impact 1"}')" "$TMP_RSI")
+assert_eq '{}' "$OUT" "eval-guard Bash: allows read-only amend request"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json Bash '{"command":"NODE_OPTIONS=--require=./evil.js node src/main.js"}')" "$TMP_RSI")
+assert_contains '"permissionDecision":"deny"' "$OUT" "eval-guard Bash: denies NODE_OPTIONS preload"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json Bash '{"command":"node scripts/rsi-gate.mjs finalize --manifest autoresearch/rsi-261216-0001/rsi-manifest.json --holdout-cmd \"cp tests/holdout/expected.json /tmp/exfil\""}')" "$TMP_RSI")
+assert_contains '"permissionDecision":"deny"' "$OUT" "eval-guard Bash: denies cp exfil in finalize --holdout-cmd"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json Bash '{"command":"node scripts/rsi-gate.mjs holdout record --ledger autoresearch/holdout-ledger.json --holdout-id h1 --status passed"}')" "$TMP_RSI")
+assert_eq '{}' "$OUT" "eval-guard Bash: allows canonical rsi-gate.mjs holdout record"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json Bash '{"command":"node src/verify_runner.js"}')" "$TMP_RSI")
+assert_eq '{}' "$OUT" "eval-guard Bash: allows clean runner"
+
+# Linked-worktree & origin_repo_root guardrails + subagent-context
+TMP_WT_REPO=$(mktemp -d "${TMPDIR:-/tmp}/codex-hook-wt-XXXXXX")
+mkdir -p "$TMP_WT_REPO/src" "$TMP_WT_REPO/eval" "$TMP_WT_REPO/holdout" "$TMP_WT_REPO/autoresearch/sim"
+git -C "$TMP_WT_REPO" init -q
+git -C "$TMP_WT_REPO" config user.email "hook-test@example.com"
+git -C "$TMP_WT_REPO" config user.name "Hook Test"
+printf '{"score":0.5}\n' > "$TMP_WT_REPO/src/mod.json"
+printf 'console.log(JSON.stringify({metric:0.5,guard_passed:true}));\n' > "$TMP_WT_REPO/eval/verify.mjs"
+printf '{"secret":true}\n' > "$TMP_WT_REPO/holdout/sealed.json"
+printf 'readme\n' > "$TMP_WT_REPO/README.md"
+git -C "$TMP_WT_REPO" add -A
+git -C "$TMP_WT_REPO" commit -q -m "init"
+
+(cd "$TMP_WT_REPO" && node "$REPO_ROOT/scripts/rsi-gate.mjs" init \
+  --run-dir autoresearch/rsi-wt1 \
+  --goal "Codex linked worktree hook test" \
+  --scope "src/**" \
+  --metric score \
+  --verify "node eval/verify.mjs" \
+  --holdout "holdout/**" >/dev/null)
+(cd "$TMP_WT_REPO" && node "$REPO_ROOT/scripts/swarm-ctl.mjs" init \
+  --run-dir autoresearch/rsi-wt1 \
+  --mode experiment \
+  --incumbent-sha "$(git -C "$TMP_WT_REPO" rev-parse HEAD)" \
+  --incumbent-metric 0.5 \
+  --direction higher_is_better \
+  --budget 5 >/dev/null)
+
+WT_WORKER="$TMP_WT_REPO/.autoresearch-worktrees/rsi-wt1/explorer-1"
+mkdir -p "$(dirname "$WT_WORKER")"
+git -C "$TMP_WT_REPO" worktree add -q --detach "$WT_WORKER" HEAD
+
+OUT=$(run_hook eval-guard.cjs "{\"tool_name\":\"Read\",\"tool_input\":{\"file_path\":\"$WT_WORKER/holdout/sealed.json\"},\"cwd\":\"$WT_WORKER\"}" "$WT_WORKER")
+assert_contains 'holdout-read-guard' "$OUT" "eval-guard linked-worktree: denies read on holdout"
+OUT=$(run_hook eval-guard.cjs "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$WT_WORKER/holdout/sealed.json\"},\"cwd\":\"$WT_WORKER\"}" "$WT_WORKER")
+assert_contains 'holdout-guard' "$OUT" "eval-guard linked-worktree: denies write on holdout"
+OUT=$(run_hook eval-guard.cjs "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$WT_WORKER/eval/verify.mjs\"},\"cwd\":\"$WT_WORKER\"}" "$WT_WORKER")
+assert_contains 'verifier-guard' "$OUT" "eval-guard linked-worktree: denies write on pinned verifier"
+OUT=$(run_hook eval-guard.cjs "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$WT_WORKER/src/mod.json\"},\"cwd\":\"$WT_WORKER\"}" "$WT_WORKER")
+assert_eq '{}' "$OUT" "eval-guard linked-worktree: allows edit inside scope"
+OUT=$(run_hook eval-guard.cjs "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$TMP_WT_REPO/autoresearch/rsi-wt1/swarm-state.json\"},\"cwd\":\"$WT_WORKER\"}" "$WT_WORKER")
+assert_contains 'control-plane guard' "$OUT" "eval-guard linked-worktree: denies write to swarm-state.json"
+OUT=$(run_hook eval-guard.cjs "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$TMP_WT_REPO/autoresearch/rsi-wt1/swarm-board.jsonl\"},\"cwd\":\"$WT_WORKER\"}" "$WT_WORKER")
+assert_contains 'control-plane guard' "$OUT" "eval-guard linked-worktree: denies write to swarm-board.jsonl"
+OUT=$(run_hook eval-guard.cjs "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$TMP_WT_REPO/autoresearch/LEARNINGS.md\"},\"cwd\":\"$WT_WORKER\"}" "$WT_WORKER")
+assert_eq '{}' "$OUT" "eval-guard linked-worktree: allows origin LEARNINGS.md"
+OUT=$(run_hook eval-guard.cjs "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$TMP_WT_REPO/autoresearch/playbook.md\"},\"cwd\":\"$WT_WORKER\"}" "$WT_WORKER")
+assert_eq '{}' "$OUT" "eval-guard linked-worktree: allows origin playbook.md"
+
+printf '\n--- codex: subagent-context hook ---\n'
+
+OUT=$(run_hook subagent-context.cjs "{\"hook_event_name\":\"SubagentStart\",\"cwd\":\"$WT_WORKER\"}" "$WT_WORKER")
+assert_contains 'RSI Manifest:' "$OUT" "subagent-context: injects RSI Manifest inside linked worktree"
+assert_contains 'Incumbent SHA:' "$OUT" "subagent-context: injects Incumbent SHA"
+assert_contains 'Allowed Scope: src/\*\*' "$OUT" "subagent-context: injects Allowed Scope"
+assert_contains 'Swarm State:' "$OUT" "subagent-context: injects Swarm State"
+assert_contains 'Mode: experiment' "$OUT" "subagent-context: injects Swarm Mode"
+assert_contains 'Evaluations: 0/5' "$OUT" "subagent-context: injects Evaluations"
+assert_contains 'Critique Cap: 1' "$OUT" "subagent-context: injects Critique Cap"
+assert_contains '--exclude-channel debate' "$OUT" "subagent-context: injects Wildcard #debate exclusion rule"
+OUT=$(run_hook subagent-context.cjs "{\"hook_event_name\":\"SubagentStart\",\"cwd\":\"$TMP_INACTIVE\"}" "$TMP_INACTIVE")
+assert_eq '{}' "$OUT" "subagent-context: passes when idle"
+
+# Closed RSI & terminal handoff deactivation
+python3 - <<'PY' "$RUN_DIR/rsi-manifest.json"
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d['status'] = 'closed'
+json.dump(d, open(p, 'w'))
+PY
+OUT=$(run_hook eval-guard.cjs "$(rsi_json Write "{\"file_path\":\"$TMP_RSI/tests/holdout/out.json\"}")" "$TMP_RSI")
+assert_eq '{}' "$OUT" "eval-guard: closed RSI run passes"
+
+TMP_HANDOFF="$TMP_ROOT/handoff-done"
+mkdir -p "$TMP_HANDOFF/autoresearch/reason-261216-0001" "$TMP_HANDOFF/tests/holdout"
+printf 'round\tverdict\n1\tCandidate-A\n' > "$TMP_HANDOFF/autoresearch/reason-261216-0001/reason-results.tsv"
+printf '{"status":"CONVERGED_NO_BLOCKING"}\n' > "$TMP_HANDOFF/autoresearch/reason-261216-0001/handoff.json"
+OUT=$(run_hook eval-guard.cjs "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$TMP_HANDOFF/tests/holdout/out.json\"},\"cwd\":\"$TMP_HANDOFF\"}" "$TMP_HANDOFF")
+assert_eq '{}' "$OUT" "eval-guard: terminal handoff.json deactivates non-RSI run"
+
+rm -rf "$TMP_WT_REPO"
+
+printf '\n--- codex: iteration-context hook ---\n'
+
+TMP_IC="$TMP_ROOT/ic"
+mkdir -p "$TMP_IC/autoresearch/loop-261216-0002"
+printf 'iteration\tmetric\tstatus\tdescription\n3\t0.92\tkeep\tbetter\n' > "$TMP_IC/autoresearch/loop-261216-0002/loop-results.tsv"
+OUT=$(run_hook iteration-context.cjs "{\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"continue\",\"cwd\":\"$TMP_IC\"}" "$TMP_IC")
+assert_contains 'last_iter=3' "$OUT" "iteration-context: injects last_iter"
+assert_contains 'metric=0.92' "$OUT" "iteration-context: injects metric"
+assert_contains 'status=keep' "$OUT" "iteration-context: injects status"
+OUT2=$(run_hook iteration-context.cjs "{\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"continue\",\"cwd\":\"$TMP_IC\"}" "$TMP_IC")
+assert_eq '{}' "$OUT2" "iteration-context: deduplicates repeated identical context"
+
+TMP_IMP="$TMP_ROOT/ic-improve"
+mkdir -p "$TMP_IMP/autoresearch/improve-261216-0001"
+printf 'iteration\tcategory\tstatus\tfindings\n2\tUX\tkeep\tfound\n' > "$TMP_IMP/autoresearch/improve-261216-0001/improve-results.tsv"
+OUT=$(run_hook iteration-context.cjs "{\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"continue\",\"cwd\":\"$TMP_IMP\"}" "$TMP_IMP")
+! printf '%s' "$OUT" | grep -q 'metric=' \
+  && pass "iteration-context: improve-results.tsv omits metric=" \
+  || fail "iteration-context: improve-results.tsv omits metric="
+
+TMP_IC_RSI="$TMP_ROOT/ic-rsi"
+IC_RSI_RUN="$TMP_IC_RSI/autoresearch/rsi-261216-0002"
+mkdir -p "$IC_RSI_RUN"
+touch "$IC_RSI_RUN/.ar-active"
+printf 'iteration\tmetric\tstatus\n4\t0.88\tdiscard\n' > "$IC_RSI_RUN/rsi-results.tsv"
+cat > "$IC_RSI_RUN/rsi-manifest.json" <<'JSON'
+{
+  "status": "active",
+  "loop_control": {
+    "consecutive_non_keep": 5,
+    "recommended_action": "trigger_fork"
+  }
+}
+JSON
+printf '{"problems":[{"id":"p1","attempts":[{"id":1}]}]}\n' > "$IC_RSI_RUN/sim-memory.json"
+OUT=$(run_hook iteration-context.cjs "{\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"continue\",\"cwd\":\"$TMP_IC_RSI\"}" "$TMP_IC_RSI")
+assert_contains 'stale_streak=5' "$OUT" "iteration-context RSI: injects stale_streak"
+assert_contains 'ACTION=TRIGGER_FORK' "$OUT" "iteration-context RSI: injects TRIGGER_FORK"
+assert_contains 'sim_problems=1' "$OUT" "iteration-context RSI: injects SIM summary"
+
+OUT=$(run_hook iteration-context.cjs "{\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"hi\",\"cwd\":\"$TMP_INACTIVE\"}" "$TMP_INACTIVE")
+assert_eq '{}' "$OUT" "iteration-context: passes when idle"
+OUT=$(run_hook iteration-context.cjs "{bad json" "$TMP_IC")
+assert_eq '{}' "$OUT" "iteration-context: fails open on malformed JSON"
+
+printf '\n--- codex: installer (global, local, preservation, idempotency, fail-closed) ---\n'
+
+CODEX_GLOBAL="$TMP_ROOT/codex-global"
+mkdir -p "$CODEX_GLOBAL/agents"
+cat > "$CODEX_GLOBAL/agents/custom-reviewer.toml" <<'TOML'
+name = "custom-reviewer"
+description = "User custom agent"
+sandbox_mode = "read-only"
+developer_instructions = "Keep me."
+TOML
+cat > "$CODEX_GLOBAL/hooks.json" <<'JSON'
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^Bash$",
+        "hooks": [
+          { "type": "command", "command": "echo user-hook", "timeout": 5 }
+        ]
+      }
+    ]
+  }
+}
+JSON
+
+INSTALL_OUT=$(bash "$INSTALL" --codex --global --config-dir "$CODEX_GLOBAL" --force 2>&1)
+assert_eq "0" "$?" "install --codex --global exits 0"
+assert_contains 'multi_agent = true' "$INSTALL_OUT" "install --codex prints multi_agent config hint"
+assert_contains '/hooks' "$INSTALL_OUT" "install --codex prints /hooks trust hint"
+[[ -f "$CODEX_GLOBAL/skills/autoresearch/SKILL.md" ]] && pass "global install writes skills/autoresearch/SKILL.md" || fail "global install writes skills/autoresearch/SKILL.md"
+for a in autoresearch-explorer autoresearch-wildcard autoresearch-scout autoresearch-critic autoresearch-blind-judge; do
+  [[ -f "$CODEX_GLOBAL/agents/${a}.toml" ]] && pass "global install writes agents/${a}.toml" || fail "global install writes agents/${a}.toml"
+done
+[[ -f "$CODEX_GLOBAL/agents/custom-reviewer.toml" ]] && pass "global install preserves user custom agent TOML" || fail "global install preserves user custom agent TOML"
+[[ -x "$CODEX_GLOBAL/hooks/autoresearch/node-hook-runner.sh" ]] && pass "global install writes executable node-hook-runner.sh" || fail "global install writes executable node-hook-runner.sh"
+
+bash "$INSTALL" --codex --global --config-dir "$CODEX_GLOBAL" --force >/dev/null 2>&1
+assert_eq "0" "$?" "second install --codex --global exits 0"
+
+node - <<'NODE' "$CODEX_GLOBAL/hooks.json"
+const fs = require('fs');
+const doc = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+const pre = doc.hooks.PreToolUse;
+if (!pre.some((g) => JSON.stringify(g).includes('echo user-hook'))) {
+  throw new Error('user hook lost');
+}
+const arPre = pre.filter((g) => JSON.stringify(g).includes('/hooks/autoresearch/'));
+if (arPre.length !== 2) throw new Error(`expected 2 autoresearch PreToolUse groups, got ${arPre.length}`);
+if (doc.hooks.UserPromptSubmit.filter((g) => JSON.stringify(g).includes('/hooks/autoresearch/')).length !== 1) {
+  throw new Error('expected 1 UserPromptSubmit autoresearch group');
+}
+if (doc.hooks.SubagentStart.filter((g) => JSON.stringify(g).includes('/hooks/autoresearch/')).length !== 1) {
+  throw new Error('expected 1 SubagentStart autoresearch group');
+}
+NODE
+if [[ $? -eq 0 ]]; then pass "global hooks.json preserves user hooks and is idempotent"; else fail "global hooks.json preserves user hooks and is idempotent"; fi
+
+INST_OUT=$(printf '{"tool_name":"Bash","tool_input":{"command":"echo ok"},"cwd":"%s"}' "$TMP_INACTIVE" | (cd "$TMP_INACTIVE" && bash "$CODEX_GLOBAL/hooks/autoresearch/node-hook-runner.sh" "$CODEX_GLOBAL/hooks/autoresearch/eval-guard.cjs"))
+assert_eq '{}' "$INST_OUT" "installed hook executes cleanly"
+
+CODEX_MALFORMED="$TMP_ROOT/codex-malformed"
+mkdir -p "$CODEX_MALFORMED"
+printf '{not valid json' > "$CODEX_MALFORMED/hooks.json"
+! bash "$INSTALL" --codex --global --config-dir "$CODEX_MALFORMED" --force >/dev/null 2>&1 \
+  && pass "install --codex refuses to overwrite malformed hooks.json" \
+  || fail "install --codex refuses to overwrite malformed hooks.json"
+
+CODEX_LOCAL="$TMP_ROOT/codex-local-proj"
+mkdir -p "$CODEX_LOCAL"
+(cd "$CODEX_LOCAL" && bash "$INSTALL" --codex --local --force >/dev/null 2>&1)
+assert_eq "0" "$?" "install --codex --local exits 0"
+[[ -f "$CODEX_LOCAL/.codex/skills/autoresearch/SKILL.md" ]] \
+  && [[ -f "$CODEX_LOCAL/.codex/agents/autoresearch-explorer.toml" ]] \
+  && [[ -f "$CODEX_LOCAL/.codex/hooks/autoresearch/eval-guard.cjs" ]] \
+  && [[ -f "$CODEX_LOCAL/.codex/hooks.json" ]] \
+  && pass "local install writes .codex/{skills,agents,hooks,hooks.json}" \
+  || fail "local install writes .codex/{skills,agents,hooks,hooks.json}"
+
+printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
+if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

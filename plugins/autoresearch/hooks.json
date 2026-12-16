@@ -1,0 +1,63 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^(Bash|bash|shell|exec_command|local_shell)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"./hooks/node-hook-runner.sh\" \"./hooks/dangerous-cmd-block.cjs\"",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "bash \"./hooks/node-hook-runner.sh\" \"./hooks/privacy-block.cjs\"",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "bash \"./hooks/node-hook-runner.sh\" \"./hooks/eval-guard.cjs\"",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "^(apply_patch|Write|Edit|Read|Glob|Grep|write_file|edit_file|read_file|view_file)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"./hooks/node-hook-runner.sh\" \"./hooks/privacy-block.cjs\"",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "bash \"./hooks/node-hook-runner.sh\" \"./hooks/eval-guard.cjs\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"./hooks/node-hook-runner.sh\" \"./hooks/iteration-context.cjs\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"./hooks/node-hook-runner.sh\" \"./hooks/subagent-context.cjs\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

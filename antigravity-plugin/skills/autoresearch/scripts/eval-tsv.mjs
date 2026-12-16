@@ -233,7 +233,7 @@ function analyzeTsv(filePath) {
     if (status === 'keep' || status === 'keep (reworked)') {
       currentKeepStreak += 1;
       if (currentKeepStreak > longestKeepStreak) longestKeepStreak = currentKeepStreak;
-    } else if (status !== 'baseline') {
+    } else if (status !== 'baseline' && status !== 'amend') {
       currentKeepStreak = 0;
     }
 
@@ -251,7 +251,10 @@ function analyzeTsv(filePath) {
     }
   });
 
-  const nonBaseline = rows.filter((r) => (r.status || '').toLowerCase() !== 'baseline');
+  const nonBaseline = rows.filter((r) => {
+    const st = (r.status || '').toLowerCase();
+    return st !== 'baseline' && st !== 'amend';
+  });
   const keptCount = (statusCounts.keep || 0) + (statusCounts['keep (reworked)'] || 0);
   const keepRate = nonBaseline.length > 0 ? keptCount / nonBaseline.length : 0;
 
@@ -259,7 +262,7 @@ function analyzeTsv(filePath) {
   let confirmFailed = 0;
   for (const r of nonBaseline) {
     const stLower = (r.status || '').toLowerCase();
-    if (stLower === 'crash') continue;
+    if (stLower === 'crash' || stLower === 'amend') continue;
     const cf = (r.confirm || '').toLowerCase();
     if (cf === 'pass' || cf === 'fail') {
       confirmAttempted += 1;
@@ -475,7 +478,7 @@ function summarizePriorNegatives(priorRows) {
 
   for (const r of priorRows) {
     const st = String(r.status || '').toLowerCase().trim();
-    if (!st || st === 'baseline' || st === 'keep' || st === 'keep (reworked)') continue;
+    if (!st || st === 'baseline' || st === 'amend' || st === 'keep' || st === 'keep (reworked)') continue;
     negativeTotal += 1;
     negativeCounts[st] = (negativeCounts[st] || 0) + 1;
     const iter = String(r.iteration || '?').trim();

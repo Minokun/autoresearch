@@ -168,5 +168,18 @@ RC=0
 OUT=$(node "$EVAL" --config "$TMP_ROOT/thresh.json" <<< "OK only") || RC=$?
 assert_js "$OUT" 'data.metric === 0.5 && data.guard_passed === false && data.diagnostics.failed_rules.some(r => r.id === "pass_threshold")' "pass_threshold failure flips guard_passed=false"
 
+printf '\n=== 6. --expect-fail negative smoke mode & mutual exclusion ===\n'
+RC=0
+OUT=$(node "$EVAL" --config "$TMP_ROOT/multi.json" --expect-fail <<< $'PANIC in worker\nall tests passed') || RC=$?
+[[ "$RC" -eq 0 ]] && pass "--expect-fail exits 0 when failing input violates guard" || fail "--expect-fail expected 0 on fail input (got $RC)"
+
+RC=0
+OUT=$(node "$EVAL" --config "$TMP_ROOT/multi.json" --expect-fail <<< "all tests passed") || RC=$?
+[[ "$RC" -eq 1 ]] && pass "--expect-fail exits 1 when hollow check passes bad input" || fail "--expect-fail expected 1 on passing input (got $RC)"
+
+RC=0
+OUT=$(node "$EVAL" --config "$TMP_ROOT/multi.json" --expect-fail --strict-exit <<< "all tests passed" 2>&1) || RC=$?
+[[ "$RC" -eq 2 && "$OUT" == *"invalid_args"* ]] && pass "--expect-fail + --strict-exit rejects with exit 2" || fail "expected exit 2 invalid_args (got rc=$RC)"
+
 printf '\n=== Summary: %d/%d passed ===\n' "$PASS" "$TOTAL"
 [[ "$FAIL" -eq 0 ]]

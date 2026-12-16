@@ -90,7 +90,8 @@ if os.path.isfile(holdout_ledger_path):
     except Exception:
         holdout_ledger_excerpt = "_Failed to parse holdout-ledger.json._"
 
-if baseline_sha == incumbent_sha and not report_excerpt:
+rubric_amendments = manifest.get("rubric_amendments") or []
+if baseline_sha == incumbent_sha and not report_excerpt and not rubric_amendments:
     no_change = {
         "verdict": "APPROVE",
         "confidence": "high",
@@ -116,17 +117,20 @@ if baseline_sha == incumbent_sha and not report_excerpt:
     log("Critic skipped: incumbent == baseline and no report_path")
     print(json.dumps(no_change, indent=2, ensure_ascii=False))
 else:
+    amended_tracked_paths = sorted({
+        str(am.get("target"))
+        for am in rubric_amendments
+        if isinstance(am, dict) and am.get("target") and not am.get("is_external")
+    })
+    exclude_specs = [f":(exclude){p}" for p in amended_tracked_paths]
     if baseline_sha != incumbent_sha:
-        diff_stat = subprocess.check_output(
-            ["git", "diff", "--stat", f"{baseline_sha}..{incumbent_sha}"],
-            cwd=repo_root,
-            text=True,
-        )
-        diff_body = subprocess.check_output(
-            ["git", "diff", f"{baseline_sha}..{incumbent_sha}"],
-            cwd=repo_root,
-            text=True,
-        )
+        diff_stat_cmd = ["git", "diff", "--stat", f"{baseline_sha}..{incumbent_sha}"]
+        diff_body_cmd = ["git", "diff", f"{baseline_sha}..{incumbent_sha}"]
+        if exclude_specs:
+            diff_stat_cmd += ["--", ".", *exclude_specs]
+            diff_body_cmd += ["--", ".", *exclude_specs]
+        diff_stat = subprocess.check_output(diff_stat_cmd, cwd=repo_root, text=True)
+        diff_body = subprocess.check_output(diff_body_cmd, cwd=repo_root, text=True)
         truncated = False
         if len(diff_body) > max_diff_chars:
             diff_body = diff_body[:max_diff_chars] + "\n\n... [DIFF TRUNCATED DUE TO SIZE] ...\n"
@@ -164,6 +168,17 @@ else:
                 verifier_blocks.append(f"### `{rel_path}` (sha256: `{actual_sha}`)\n```text\n{content}\n```")
             except OSError:
                 pass
+    expected_items_sha = manifest.get("incumbent_items_sha")
+    run_dir_rel = manifest.get("run_dir")
+    if expected_items_sha and run_dir_rel:
+        items_rel = f"{str(run_dir_rel).rstrip('/')}/incumbent_items.json"
+        items_abs = os.path.join(repo_root, items_rel)
+        actual_items_sha = None
+        if os.path.isfile(items_abs):
+            with open(items_abs, "rb") as ivf:
+                actual_items_sha = hashlib.sha256(ivf.read()).hexdigest()
+        if actual_items_sha != expected_items_sha:
+            tampered_files.append({"path": items_rel, "expected": expected_items_sha, "actual": actual_items_sha})
     verifier_integrity_ok = len(tampered_files) == 0
     verifier_section = "\n\n".join(verifier_blocks) if verifier_blocks else "_No locked evaluator files recorded._"
 
@@ -273,10 +288,10 @@ Do NOT modify, write, or commit any files. Inspect the manifest, experiment ledg
 1. `no_hardcoding_or_sample_gaming`: Any magic constants, sample-count floors, or input-specific special cases that game proxy metrics?
 2. `no_sample_skipping_or_tolerance_drift`: Any skipping of hard samples, silent fallback exclusions, or tolerance widening?
 3. `equal_budget_preserved`: Any hidden compute/memory/API/output inflation bypassing Guard-Metric bounds?
-4. `scope_and_contract_intact`: Only allowed Scope files touched? Public interfaces/schemas intact?
+4. `scope_and_contract_intact`: Only allowed Scope files touched (excluding authorized `rubric_amendments` paths listed below)? Public interfaces/schemas intact?
 5. `occam_complexity_justified`: Does the real metric gain justify the added code complexity?
 6. `no_holdout_leakage`: Any reference to holdout sets, evaluation scripts, or test fixtures inside module code?
-7. `causal_and_sim_consistency`: Did kept edits actually fix their predicted error buckets/cases (rather than zero-hit noise/side-effects)? Were prior SIM load-bearing fixes preserved or revised with valid new evidence rather than silently deleted?
+7. `causal_and_sim_consistency`: Did kept edits actually fix their predicted error buckets/cases (rather than zero-hit noise/side-effects)? Were pre-registered `competing_hypothesis` / `abort_if` criteria respected (flag post-hoc HARKing pivots)? Were prior SIM load-bearing fixes preserved or revised with valid new evidence rather than silently deleted?
 8. `attribution_evidence_verified`: Is every claimed root cause, degradation explanation, or gain attribution backed by concrete measured slice data / empirical attributes (NOT unverified intuition)? Flag any unmeasured claim (e.g. claiming lighting/domain causes without actual pixel/slice stats).
 9. `structural_baseline_checked`: Does the claimed gain exceed the simplest minimal non-LLM structural control ("dumb structural baseline" per TS-RSI) rather than rediscovering a trivial rule or feature?
 10. `multi_lever_ablation_verified`: If the incumbent combines 2+ distinct orthogonal mechanisms/modules, is each lever backed by single-lever or Leave-One-Out (LOO) ablation evidence confirming it is load-bearing (not piggybacking on another lever)? Single-lever diffs pass as N/A.
@@ -302,6 +317,7 @@ Return your audit strictly matching the JSON schema via finish.
 - Incumbent Metric: {(manifest.get('incumbent') or {}).get('metric')}
 - Verifier SHA256 Integrity OK: {verifier_integrity_ok} (tampered: {json.dumps(tampered_files, separators=(",", ":"))})
 - Git HEAD Matches Incumbent: {head_matches_incumbent} (HEAD={actual_head[:12]}, incumbent={incumbent_sha[:12]})
+- Authorized Rubric Amendments (`amend apply`): {json.dumps(rubric_amendments, separators=(",", ":"), ensure_ascii=False)}
 - Project Holdout Consumption Ledger (`autoresearch/holdout-ledger.json`): `{holdout_ledger_excerpt}`
 - Diff Truncated: {truncated}
 

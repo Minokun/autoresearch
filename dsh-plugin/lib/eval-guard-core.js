@@ -20,6 +20,8 @@ const CONTROL_PLANE_FILES = new Set([
   'initial-untracked.json',
   'swarm-state.json',
   'swarm-board.jsonl',
+  'incumbent_items.json',
+  'eval-amendments.json',
 ]);
 
 const READ_TOOLS = new Set(['read', 'read_image', 'glob', 'grep']);
@@ -963,6 +965,13 @@ function positionalArgs(args, optionsWithValue = new Set()) {
   return result;
 }
 
+function hasPrivilegedRsiSubcommand(pos) {
+  if (!Array.isArray(pos) || pos.length === 0) return false;
+  if (pos.includes('sync-incumbent')) return true;
+  const idx = pos.indexOf('amend');
+  return idx !== -1 && pos.indexOf('apply', idx + 1) !== -1;
+}
+
 function checkInlineScript(activeDir, cwd, code) {
   if (!code || typeof code !== 'string') return { decision: 'allow' };
   const manifest = readOpenManifest(activeDir);
@@ -1008,16 +1017,30 @@ function checkInlineScript(activeDir, cwd, code) {
         }
       }
       for (const pinned of Object.keys(manifest.protected_hashes || {})) {
-        if (code.includes(pinned) || code.includes(path.posix.basename(pinned))) {
-          // Only deny on full pinned relative path match to avoid unrelated basename collisions.
-          if (code.includes(pinned)) {
-            return {
-              decision: 'deny',
-              reason: `Autoresearch RSI verifier-guard: inline script modifies pinned verifier '${pinned}'.`,
-            };
-          }
+        if (code.includes(pinned)) {
+          return {
+            decision: 'deny',
+            reason: `Autoresearch RSI verifier-guard: inline script modifies pinned verifier '${pinned}'.`,
+          };
         }
       }
+    }
+  }
+
+  const execOrDynImport =
+    /\b(?:child_process|spawnSync|execFileSync|execSync|execFile|subprocess|os\.system|os\.exec\w*|os\.popen|pty\.spawn|runpy)\b/.test(code) ||
+    /\bimport\s*\(|\brequire\s*\(|(?:^|[;\n\r\s])import\s+[^;\n]*['"]/.test(code);
+  if (execOrDynImport) {
+    const targetsControlOrCli =
+      /\b(?:rsi-gate|swarm-ctl|sync-incumbent)\b/.test(code) ||
+      (/\bamend\b/.test(code) && /\bapply\b/.test(code)) ||
+      Array.from(CONTROL_PLANE_FILES).some((cpName) => code.includes(cpName)) ||
+      (manifest && Object.keys(manifest.protected_hashes || {}).some((p) => code.includes(p)));
+    if (targetsControlOrCli) {
+      return {
+        decision: 'deny',
+        reason: 'Autoresearch RSI guard: inline script invokes subprocess/import targeting RSI control plane or pinned verifier.',
+      };
     }
   }
 
@@ -1070,6 +1093,13 @@ function evaluateBashCommand(activeDir, cwd, command) {
 
     const exe = path.basename(words[0] || '').toLowerCase();
     const args = words.slice(1);
+
+    if (hasPrivilegedRsiSubcommand(positionalArgs(args))) {
+      results.push({
+        decision: 'ask',
+        reason: "Autoresearch RSI eval-guard: 'amend apply' / 'sync-incumbent' modifies locked evaluator baselines and requires operator confirmation.",
+      });
+    }
 
     if (
       ['tee', 'touch', 'truncate', 'rm', 'rmdir', 'unlink', 'shred', 'chmod', 'chown', 'chattr'].includes(
@@ -1150,17 +1180,31 @@ function evaluateBashCommand(activeDir, cwd, command) {
 
     if (['node', 'bun', 'deno', 'python', 'python3', 'ruby', 'perl'].includes(exe)) {
       const inPlace = (exe === 'perl' || exe === 'ruby') && args.some((a) => /^-([^-]*i)/.test(a));
-      const codeFlagIdx = args.findIndex((a) => a === '-e' || a === '-c' || a === '--eval');
-      if (codeFlagIdx >= 0 && args[codeFlagIdx + 1]) {
-        results.push(checkInlineScript(activeDir, cwd, args[codeFlagIdx + 1]));
-        const rest = args.slice(codeFlagIdx + 2);
-        for (const p of positionalArgs(rest)) {
-          results.push(inPlace ? checkBashWrite(activeDir, cwd, p) : checkBashRead(activeDir, cwd, p));
+      const inlineCodes = [];
+      const restArgs = [];
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i];
+        const eq = a.indexOf('=');
+        const opt = eq !== -1 ? a.slice(0, eq) : a;
+        const eqVal = eq !== -1 ? a.slice(eq + 1) : null;
+        if (['-e', '-c', '-p', '--eval', '--print', '--command'].includes(opt)) {
+          const val = eqVal !== null ? eqVal : (i + 1 < args.length ? args[++i] : '');
+          if (val) inlineCodes.push(val);
+          continue;
         }
-      } else {
-        for (const p of positionalArgs(args)) {
-          results.push(inPlace ? checkBashWrite(activeDir, cwd, p) : checkBashRead(activeDir, cwd, p));
+        if (['-r', '--require', '--import'].includes(opt)) {
+          const val = eqVal !== null ? eqVal : (i + 1 < args.length ? args[++i] : '');
+          if (val && val.startsWith('data:')) inlineCodes.push(val);
+          else if (val) restArgs.push(val);
+          continue;
         }
+        restArgs.push(a);
+      }
+      for (const code of inlineCodes) {
+        results.push(checkInlineScript(activeDir, cwd, code));
+      }
+      for (const p of positionalArgs(restArgs)) {
+        results.push(inPlace ? checkBashWrite(activeDir, cwd, p) : checkBashRead(activeDir, cwd, p));
       }
       continue;
     }

@@ -630,6 +630,22 @@ assert_contains '"decision":"deny"' "$OUT" "agy eval-guard run_command: denies s
 OUT=$(run_agy_cmd "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" holdout record --holdout-id core20 --ok true")
 assert_eq '{"decision":"allow"}' "$OUT" "agy eval-guard run_command: allows canonical rsi-gate.mjs holdout record"
 
+# Phase 2 A1: eval-amendments.json & privileged subcommands / inline bypasses
+AGY_EA_W=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$AGY_BASH_WS\",\"toolCall\":{\"name\":\"write_file\",\"args\":{\"Path\":\"$AGY_BASH_WS/autoresearch/rsi-ab/eval-amendments.json\",\"Content\":\"{}\"}}}")
+assert_contains '"decision":"deny"' "$AGY_EA_W" "agy eval-guard write_file: denies hand-editing eval-amendments.json"
+OUT=$(run_agy_cmd "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" amend --manifest m apply --id A-001 --reason ok")
+assert_contains '"decision":"ask"' "$OUT" "agy eval-guard run_command: asks on amend --manifest m apply"
+OUT=$(run_agy_cmd "./scripts/rsi-gate.mjs amend apply --manifest m --id A-001 --reason ok")
+assert_contains '"decision":"ask"' "$OUT" "agy eval-guard run_command: asks on direct shebang amend apply"
+OUT=$(run_agy_cmd "node \"$REPO_ROOT/scripts/swarm-ctl.mjs\" sync-incumbent --run-dir r --incumbent-sha abc")
+assert_contains '"decision":"ask"' "$OUT" "agy eval-guard run_command: asks on sync-incumbent"
+OUT=$(run_agy_cmd "node -e \"await import('./scripts/rsi-gate.mjs')\"")
+assert_contains '"decision":"deny"' "$OUT" "agy eval-guard run_command: denies ESM import() targeting rsi-gate.mjs"
+OUT=$(run_agy_cmd "python3 -c \"import os; os.popen('node scripts/rsi-gate.mjs amend apply')\"")
+assert_contains '"decision":"deny"' "$OUT" "agy eval-guard run_command: denies python3 os.popen targeting amend apply"
+OUT=$(run_agy_cmd "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" amend request --manifest autoresearch/rsi-ab/rsi-manifest.json --target eval/verify.mjs --evidence c1 --impact 1")
+assert_eq '{"decision":"allow"}' "$OUT" "agy eval-guard run_command: allows amend request"
+
 # Boundary-breaking & anti-conservatism synced protocol markers
 (grep -q "Axis Ω" "$PLUGIN_DIR/commands/autoresearch/discover.md" 2>/dev/null || grep -q "Axis Ω" "$SKILL_DIR/discover.md") \
   && grep -q "Gate -0.5" "$SKILL_DIR/references/research-charter-protocol.md" \

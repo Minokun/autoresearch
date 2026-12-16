@@ -279,7 +279,7 @@ transform_codex() {
   mkdir -p "$dst_skills/references" "$dst_agents/references"
 
   adapt_codex() {
-    strip_host_blocks none "$1" | sed \
+    strip_host_blocks codex "$1" | sed \
       -e 's|\.\./\.\./commands/autoresearch/<name>\.md|<name>.md|g' \
       -e 's|\.\./\.\./commands/autoresearch\.md|autoresearch.md|g' \
       -e 's/`AskUserQuestion`/`request_user_input`/g' \

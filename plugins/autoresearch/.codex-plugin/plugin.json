@@ -1,17 +1,20 @@
 {
   "name": "autoresearch",
   "version": "2.3.11-codex.0",
-  "description": "Autonomous improvement engine for Codex. 15 commands: iterate, rsi, plan, debug, fix, security, ship, scenario, predict, learn, reason, probe, evals, improve, regression.",
+  "description": "Autonomous improvement & Tri-Mode Swarm engine for Codex. 15 commands: iterate, rsi, plan, debug, fix, security, ship, scenario, predict, learn, reason, probe, evals, improve, regression (plus discover).",
   "author": {
-    "name": "Udit Goenka",
-    "url": "https://github.com/uditgoenka"
+    "name": "Minokun (fork of uditgoenka/autoresearch)",
+    "url": "https://github.com/Minokun/autoresearch-swarm"
   },
-  "homepage": "https://github.com/uditgoenka/autoresearch",
-  "repository": "https://github.com/uditgoenka/autoresearch",
+  "homepage": "https://github.com/Minokun/autoresearch-swarm",
+  "repository": "https://github.com/Minokun/autoresearch-swarm",
   "license": "MIT",
   "keywords": [
     "autoresearch",
     "codex",
+    "swarm",
+    "multi-agent",
+    "rsi",
     "automation",
     "debugging",
     "security",
@@ -19,19 +22,20 @@
     "evals"
   ],
   "skills": "./skills/",
+  "hooks": "./hooks.json",
   "interface": {
     "displayName": "Autoresearch",
-    "shortDescription": "Autonomous improvement workflows for Codex.",
-    "longDescription": "15 self-contained commands: core iterate loop, rsi, plan, debug, fix, security, ship, scenario, predict, learn, reason, probe, evals, improve, regression. Thin routing SKILL.md + per-command instruction files.",
-    "developerName": "Udit Goenka",
+    "shortDescription": "Autonomous improvement & Multi-Agent Swarm workflows for Codex.",
+    "longDescription": "15 self-contained commands (plus discover) with Tri-Mode Multi-Agent Swarm (spawn_agent + .codex/agents/autoresearch-*.toml) and native Codex CLI hooks (eval-guard, privacy-block, dangerous-cmd-block, iteration-context, subagent-context).",
+    "developerName": "Minokun (fork of uditgoenka/autoresearch)",
     "category": "Productivity",
     "capabilities": [
       "Interactive",
       "Write"
     ],
-    "websiteURL": "https://github.com/uditgoenka/autoresearch",
-    "privacyPolicyURL": "https://github.com/uditgoenka/autoresearch/blob/main/LICENSE",
-    "termsOfServiceURL": "https://github.com/uditgoenka/autoresearch/blob/main/LICENSE",
+    "websiteURL": "https://github.com/Minokun/autoresearch-swarm",
+    "privacyPolicyURL": "https://github.com/Minokun/autoresearch-swarm/blob/main/LICENSE",
+    "termsOfServiceURL": "https://github.com/Minokun/autoresearch-swarm/blob/main/LICENSE",
     "defaultPrompt": [
       "$autoresearch plan Improve test coverage to 90%",
       "$autoresearch security --diff --fail-on critical",

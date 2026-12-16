@@ -599,5 +599,38 @@ assert_js "$MC_ST" 'data.probes_used === 0 && data.evaluations_used === 0' "revi
 MC_P2=$(node "$CTL" propose --state "$STATE_MC" --worker scout-ux-2 --channel pipeline --problem-id cat-ux --hypothesis "targeted follow-up" --write-scopes "autoresearch/r1/ux.md" --base-sha basemc)
 assert_js "$MC_P2" 'data.ok === true && data.proposal.id === "P-002" && data.proposal.state === "IMPLEMENTING"' "follow-up pipeline propose succeeds after revise --action drop"
 
+# A2 Opt-in 3-part pre-registration (--require-pre-reg) + verified-no-change outcome
+RUN_PRE="$TMP_ROOT/run_pre_reg"
+mkdir -p "$RUN_PRE"
+PRE_INIT=$(node "$CTL" init --run-dir "$RUN_PRE" --mode experiment --incumbent-sha basepre --require-pre-reg)
+assert_js "$PRE_INIT" 'data.ok === true && data.state.require_pre_reg === true' "init --require-pre-reg persists require_pre_reg=true"
+STATE_PRE="$RUN_PRE/swarm-state.json"
+
+PRE_FAIL_CODE=0
+PRE_FAIL=$(node "$CTL" propose --state "$STATE_PRE" --worker w1 --channel debate --problem-id P-1 --hypothesis "h1" --write-scopes "src/a.py" --change-kind structural_new 2>/dev/null) || PRE_FAIL_CODE=$?
+[[ "$PRE_FAIL_CODE" -eq 2 ]] && pass "propose with --require-pre-reg exits 2 on missing competing/abort fields" || fail "expected exit 2 (got $PRE_FAIL_CODE)"
+assert_js "$PRE_FAIL" 'data.ok === false && data.reason === "missing_pre_registration"' "propose fails with missing_pre_registration"
+
+PRE_BUG=$(node "$CTL" propose --state "$STATE_PRE" --worker w1 --channel debate --problem-id P-BUG --hypothesis "fix" --write-scopes "src/b.py" --change-kind bugfix_on_prior)
+assert_js "$PRE_BUG" 'data.ok === true && data.proposal.id === "P-001"' "bugfix_on_prior exempt from require_pre_reg"
+
+PRE_OK=$(node "$CTL" propose --state "$STATE_PRE" --worker w2 --channel debate --problem-id P-2 --hypothesis "h2" --competing-hypothesis "alt mechanism" --abort-if "delta <= 0" --write-scopes "src/c.py" --change-kind structural_new)
+assert_js "$PRE_OK" 'data.ok === true && data.proposal.competing_hypothesis === "alt mechanism" && data.proposal.abort_if === "delta <= 0"' "propose persists competing_hypothesis and abort_if"
+
+PRE_DISC=$(node "$CTL" discard-local --state "$STATE_PRE" --proposal P-002 --worker w2 --reason "falsified mechanism" --outcome verified-no-change)
+assert_js "$PRE_DISC" 'data.ok === true && data.proposal.state === "VERIFIED_NO_CHANGE" && data.probes_used === 1 && data.local_discard_streak === 1' "discard-local --outcome verified-no-change sets VERIFIED_NO_CHANGE and increments streak"
+
+# Phase 2 A1: sync-incumbent updates SHA/metric and sweeps stale QUEUED_FOR_GATE candidates
+RUN_SYNC="$TMP_ROOT/run_sync_inc"
+mkdir -p "$RUN_SYNC"
+node "$CTL" init --run-dir "$RUN_SYNC" --mode experiment --incumbent-sha sha0 --incumbent-metric 0.50 >/dev/null
+STATE_SYNC="$RUN_SYNC/swarm-state.json"
+node "$CTL" propose --state "$STATE_SYNC" --worker w1 --channel wildcard --problem-id P-S1 --hypothesis "h" --write-scopes "src/s1.py" --base-sha sha0 >/dev/null
+node "$CTL" submit --state "$STATE_SYNC" --proposal P-001 --worker w1 --sha cand1 --base-sha sha0 --fast-metric 0.65 --description "cand1" >/dev/null
+SYNC_SAME=$(node "$CTL" sync-incumbent --state "$STATE_SYNC" --incumbent-sha sha0 --incumbent-metric 0.55 --reason "external rubric rescore")
+assert_js "$SYNC_SAME" 'data.ok === true && data.incumbent_sha === "sha0" && data.incumbent_metric === 0.55 && data.stale_candidates.length === 0' "sync-incumbent with unchanged SHA preserves QUEUED_FOR_GATE candidates"
+SYNC_ADV=$(node "$CTL" sync-incumbent --state "$STATE_SYNC" --incumbent-sha sha1_amend --incumbent-metric 0.58 --reason "tracked amend")
+assert_js "$SYNC_ADV" 'data.ok === true && data.incumbent_sha === "sha1_amend" && data.incumbent_metric === 0.58 && data.stale_candidates[0] === "C-001"' "sync-incumbent with new SHA sweeps QUEUED_FOR_GATE to STALE_BASE"
+
 printf '\n=== Summary: %d/%d passed ===\n' "$PASS" "$TOTAL"
 [[ "$FAIL" -eq 0 ]]

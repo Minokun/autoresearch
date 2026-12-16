@@ -1460,6 +1460,28 @@ HL_WRITE=$(node -e 'console.log(JSON.stringify({cwd:process.argv[1],tool_name:"W
 check_bash_guard "deny" "echo '{}' > autoresearch/holdout-ledger.json" "eval-guard Bash: denies shell redirect write to autoresearch/holdout-ledger.json"
 check_bash_guard "allow" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" holdout record --holdout-id core20 --ok true" "eval-guard Bash: allows canonical rsi-gate.mjs holdout record"
 
+ITEMS_WRITE=$(node -e 'console.log(JSON.stringify({cwd:process.argv[1],tool_name:"Write",tool_input:{file_path:process.argv[1]+"/autoresearch/rsi-bash/incumbent_items.json",content:"[]"}}))' "$BASH_WS" | node "$HOOKS_DIR/eval-guard.cjs")
+[[ "$ITEMS_WRITE" == *'"permissionDecision":"deny"'* ]] \
+  && { printf '  PASS: %s\n' "eval-guard Write: denies hand-editing incumbent_items.json"; PASS=$((PASS + 1)); TOTAL=$((TOTAL + 1)); } \
+  || { printf '  FAIL: %s (%s)\n' "eval-guard Write: denies hand-editing incumbent_items.json" "$ITEMS_WRITE"; FAIL=$((FAIL + 1)); TOTAL=$((TOTAL + 1)); }
+check_bash_guard "deny" "echo '[]' > autoresearch/rsi-bash/incumbent_items.json" "eval-guard Bash: denies shell redirect write to incumbent_items.json"
+
+# Phase 2 A1: eval-amendments.json protection, non-adjacent amend..apply/sync-incumbent ask, and inline bypass deny
+EA_WRITE=$(node -e 'console.log(JSON.stringify({cwd:process.argv[1],tool_name:"Write",tool_input:{file_path:process.argv[1]+"/autoresearch/rsi-bash/eval-amendments.json",content:"{}"}}))' "$BASH_WS" | node "$HOOKS_DIR/eval-guard.cjs")
+[[ "$EA_WRITE" == *'"permissionDecision":"deny"'* ]] \
+  && { printf '  PASS: %s\n' "eval-guard Write: denies hand-editing eval-amendments.json"; PASS=$((PASS + 1)); TOTAL=$((TOTAL + 1)); } \
+  || { printf '  FAIL: %s (%s)\n' "eval-guard Write: denies hand-editing eval-amendments.json" "$EA_WRITE"; FAIL=$((FAIL + 1)); TOTAL=$((TOTAL + 1)); }
+check_bash_guard "deny" "echo '{}' > autoresearch/rsi-bash/eval-amendments.json" "eval-guard Bash: denies shell redirect write to eval-amendments.json"
+check_bash_guard "ask" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" --manifest autoresearch/rsi-bash/rsi-manifest.json amend apply --id A-001 --reason ok" "eval-guard Bash: asks on --manifest m amend apply"
+check_bash_guard "ask" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" amend --manifest autoresearch/rsi-bash/rsi-manifest.json apply --id A-001 --reason ok" "eval-guard Bash: asks on interleaved amend --manifest m apply"
+check_bash_guard "ask" "./scripts/rsi-gate.mjs amend apply --manifest autoresearch/rsi-bash/rsi-manifest.json --id A-001 --reason ok" "eval-guard Bash: asks on direct shebang amend apply"
+check_bash_guard "ask" "node /tmp/copy.mjs amend --manifest m apply --id A-001" "eval-guard Bash: asks on external script copy amend apply"
+check_bash_guard "ask" "node \"$REPO_ROOT/scripts/swarm-ctl.mjs\" sync-incumbent --run-dir autoresearch/rsi-bash --incumbent-sha abc" "eval-guard Bash: asks on swarm-ctl sync-incumbent"
+check_bash_guard "allow" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" amend request --manifest autoresearch/rsi-bash/rsi-manifest.json --target eval/verify.mjs --evidence c1 --impact 1" "eval-guard Bash: allows read-only amend request"
+check_bash_guard "allow" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" amend status --manifest autoresearch/rsi-bash/rsi-manifest.json" "eval-guard Bash: allows amend status"
+check_bash_guard "deny" "node -e \"await import('./scripts/rsi-gate.mjs')\"" "eval-guard Bash: denies ESM import() targeting rsi-gate.mjs"
+check_bash_guard "deny" "python3 -c \"import os; os.popen('node scripts/rsi-gate.mjs amend apply')\"" "eval-guard Bash: denies python3 os.popen targeting rsi-gate amend apply"
+
 rm -rf "$BASH_WS"
 
 # ============================================================================

@@ -38,7 +38,9 @@ const CONTROL_PLANE_FILES = new Set([
   'discovery-state.json',
   'stage-ledger.json',
   'research-charter.md',
-  'holdout-ledger.json'
+  'holdout-ledger.json',
+  'incumbent_items.json',
+  'eval-amendments.json'
 ]);
 const DEFAULT_PROTECTED_RE = /(^|[\/_-])(holdout|heldout|ground[-_]?truth|golden|eval[-_]?set|test[-_]?labels)([\/._-]|$)/i;
 

@@ -5,7 +5,7 @@ Reference protocol for multi-agent parallel execution in `autoresearch` across:
 - **Mode B**: Adversarial Debate Swarm (`reason`, `predict`, `probe --mode autonomous`, `improve` Pre-mortem)
 - **Mode C**: Sharded Pipeline & Race-to-Repro Swarm (`security`, `debug`, `fix`, `improve` Research/PRD)
 
-Swarm Mode is **ON by default** on Swarm-capable hosts (Antigravity `swarm`, Claude Code Agent Teams, DSH `dsh-agent-team`) for Mode A, Mode B, and Mode C commands, backed by a deterministic local control plane (`scripts/swarm-ctl.mjs` — plus `scripts/rsi-gate.mjs` for Mode A-RSI). Pass `--no-swarm` or `--serial` to force single-agent serial / `run_workflow` execution (`--swarm` is accepted as an explicit backward-compatible alias; `--dry-run` prints the planned topology without spawning).
+Swarm Mode is **ON by default** on Swarm-capable hosts (Antigravity `swarm`, Claude Code Agent Teams, DSH `dsh-agent-team`, Codex Multi-Agent `spawn_agent` + `.codex/agentsautoresearch-*.toml`) for Mode A, Mode B, and Mode C commands, backed by a deterministic local control plane (`scripts/swarm-ctl.mjs` — plus `scripts/rsi-gate.mjs` for Mode A-RSI). Pass `--no-swarm` or `--serial` to force single-agent serial / `run_workflow` execution (`--swarm` is accepted as an explicit backward-compatible alias; `--dry-run` prints the planned topology without spawning).
 
 ---
 
@@ -53,7 +53,7 @@ When a user goal spans **2+ independent tracks or modules with disjoint file sco
 3. **Live Critic vs Zero-History Final Judge/Critic**
    - `live-critic` operates inside `#debate` to catch flawed hypotheses, Goodhart shortcuts, and load-bearing regressions early before compute is wasted.
    - Final evaluation **never** runs in `#debate`: Mode A-RSI Phase 3 `workflows/rsi-critic.py`, Mode B `reason` `scripts/blind-judge.mjs` panels, and `rsi-gate.mjs finalize` sealed holdouts always execute in an isolated `#blind` context with **zero `#debate` history and zero author lobbying**.
-   - **Hard Non-Swarm Blind Judge Rule (`reason`):** Blind Judges MUST NEVER be spawned as Swarm or Team members (`swarm.add` on Antigravity, `Agent(team_name=...)` on Claude Code, and team `subagent` on DSH are FORBIDDEN for judges).
+   - **Hard Non-Swarm Blind Judge Rule (`reason`):** Blind Judges MUST NEVER be spawned as Swarm or Team members (`swarm.add` on Antigravity, `Agent(team_name=...)` on Claude Code, team `subagent` on DSH, or reusing/#debate-sharing threads via `send_input`/`resume_agent` on Codex are FORBIDDEN for judges; on Codex, always `spawn_agent` a fresh read-only `autoresearch-blind-judge` thread with zero `#debate` history).
 4. **Critique Cap & Mechanical Arbitration**
    - Mode A enforces `critique_cap = 1`; Mode B allows max 2 `#debate` rounds; Mode C has **no forced 2-round debate** (`critique_cap = 1`, optional single challenge only on disputed exploitability/severity).
    - Disputes are settled mechanically, never by rhetoric: `Verify` / `Confirm` / `Guard` settles Mode A; `PoC` / `file:line` code evidence settles Mode B & Mode C `security`/`debug`; strict `Target` error-count reduction + `Guard` settles Mode C `fix`. After a single challenge in Mode A, the author must either `revise --action implement` or `revise --action drop`.
@@ -126,7 +126,10 @@ All `scripts/...` paths resolve relative to `<skill_dir>`. Pass `--slim` on writ
    node <skill_dir>/scripts/swarm-ctl.mjs init \
      --run-dir <run_dir> --mode experiment \
      --incumbent-sha <baseline_sha> --incumbent-metric <baseline_metric> \
-     --direction <higher_is_better|lower_is_better> --budget <N> --critique-cap 1 [--shared-resource]
+     --direction <higher_is_better|lower_is_better> --budget <N> --critique-cap 1 [--require-pre-reg] [--shared-resource]
+
+   # Note: pass --require-pre-reg for Mode A-RSI L2_GATED runs so experiment proposals enforce
+   # 3-part pre-registration (primary hypothesis, --competing-hypothesis, --abort-if).
 
    # For each code-editing worker (explorer-1..M, wildcard):
    node <skill_dir>/scripts/rsi-gate.mjs worktree-prep \
@@ -137,14 +140,18 @@ All `scripts/...` paths resolve relative to `<skill_dir>`. Pass `--slim` on writ
    # Explorer proposal (starts PROPOSED; checked for scope_conflict & param_tweak novelty):
    node <skill_dir>/scripts/swarm-ctl.mjs propose --slim \
      --state <run_dir>/swarm-state.json --worker explorer-1 --channel debate \
-     --problem-id <P_k|new> --hypothesis "<text>" --write-scopes "<glob1,glob2>" \
+     --problem-id <P_k|new> --hypothesis "<text>" \
+     [--competing-hypothesis "<alt explanation>"] [--abort-if "<falsification stop rule>"] \
+     --write-scopes "<glob1,glob2>" \
      --axis <axis_name> --change-kind <structural_new|bugfix_on_prior|param_tweak> --base-sha <sha>
 
    # Wildcard proposal (starts IMPLEMENTING; excludes #debate):
    node <skill_dir>/scripts/swarm-ctl.mjs board --state <run_dir>/swarm-state.json --exclude-channel debate --since <last_seq> --limit 20
    node <skill_dir>/scripts/swarm-ctl.mjs propose --slim \
      --state <run_dir>/swarm-state.json --worker wildcard --channel wildcard \
-     --problem-id <P_k|new> --hypothesis "<text>" --write-scopes "<glob1>" \
+     --problem-id <P_k|new> --hypothesis "<text>" \
+     [--competing-hypothesis "<alt explanation>"] [--abort-if "<falsification stop rule>"] \
+     --write-scopes "<glob1>" \
      --axis <axis_name> --change-kind structural_new --base-sha <sha>
 
    # Live-critic single-round review (enforces critique_cap=1):
@@ -214,7 +221,7 @@ Used for classic `autoresearch` (`Metric:` / `Verify:` loops) unless Auto-Scale 
        --incumbent-sha <baseline_sha> --incumbent-metric <baseline_metric> \
        --direction <higher_is_better|lower_is_better> --budget <N> --critique-cap 1 [--shared-resource]
      ```
-   - Isolate each editing worker using native `workspace:"share"` (Antigravity), `Agent(..., isolation:"worktree")` (Claude Code), or `git worktree add --detach` (DSH / fallback).
+   - Isolate each editing worker using native `workspace:"share"` (Antigravity), `Agent(..., isolation:"worktree")` (Claude Code), `git worktree add --detach` + `spawn_agent` (Codex), or `git worktree add --detach` (DSH / fallback).
 3. **Worker Propose, Local Verify & Submit**:
    - Explorers propose via `swarm-ctl.mjs propose --slim --channel debate` (or `wildcard` via `--channel wildcard` reading `board --exclude-channel debate --since <last_seq> --limit 20`), implement ONE focused change in their isolated workspace, run fast local `Verify`, commit locally, and submit the SHA via `swarm-ctl.mjs submit --slim`.
 4. **Coordinator Serial Squash-Merge Gate (Verify-before-Commit)**:

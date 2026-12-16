@@ -55,7 +55,7 @@ The orchestrator has no fixed iteration budget, so it uses its plateau signal in
    it needs a single shared resource such as one local stack or one test database. In that shared-resource case run the
    branches one after another.
    - Each branch is a fresh-context sub-agent in its own isolated checkout/worktree, starting at the incumbent:
-     - Start a sub-agent with an empty conversation on its own isolated checkout/worktree.
+     - Pre-create one detached git worktree per branch (`git worktree add --detach` or `rsi-gate.mjs worktree-prep`), launch each fresh-context branch via `spawn_agent` (`autoresearch-explorer` role) scoped strictly to its worktree path, wait via `wait_agent`, and release non-winning threads via `close_agent`.
    - Branch budget & split: use `node scripts/fork-select.mjs plan-branches --iterations <N> [--forks K] [--guided R] [--shared-resource]` to compute deterministic K, branch budget (`max(2, round(0.06 × N))`, capped to `K = 2, budget = 2` and `<= max(4, floor(0.35 × N))` for `N < 16`), and `random`/`guided` assignments.
 3. **Ask the Advisor** (skip when there are no guided branches). One stateless call returns one experiment per
    guided branch. See Advisor below.
@@ -82,7 +82,7 @@ The orchestrator has no fixed iteration budget, so it uses its plateau signal in
    - If no branch beat the incumbent, the loop branch stays at the incumbent, and the winner's context still
      becomes the leader.
 7. **Hand over leadership.** The winning branch's agent continues as the leader until the next round.
-   If the platform can resume it, carry on its context; otherwise re-read the TSV and `git log` and treat earlier hypotheses as stale.
+   Resume the winning branch via `send_input` / `resume_agent` so its context carries on; if already closed, re-read the TSV and `git log` and treat prior hypotheses as stale.
 8. **Log.**
    - One TSV row per branch with status `fork-{k}`, carrying that branch's best metric. Start the description
      with `random:` or `guided: <experiment>`.

@@ -2324,5 +2324,445 @@ if (cols.length !== 6 || cols[0] !== "1" || cols[2] !== res.winner || !cols[5].i
   && pass "blind-judge.mjs tally --append-tsv writes 6-column TSV row safely" \
   || fail "blind-judge.mjs tally --append-tsv failed"
 
+# === Phase 1 Tests: A3 (Clustered Bootstrap + Flip Gate + incumbent_items.json), A2 (verified-no-change + SIM), A4 (--smoke-cmd) ===
+printf '\n--- Phase 1: A3 Clustered Bootstrap & Flip Gate ---\n'
+R_P1="$TMP_ROOT/repo_phase1_a3"
+init_test_repo "$R_P1"
+cat > "$R_P1/eval/confirm_counter.mjs" <<'EOF'
+import fs from "node:fs";
+const cfg = JSON.parse(fs.readFileSync("src/mod.json", "utf8"));
+fs.appendFileSync("confirm_calls.log", "called\n");
+console.log(JSON.stringify({ metric: cfg.score, passed: true, verdict: "CONFIRMED" }));
+EOF
+cat > "$R_P1/eval/item_verify.mjs" <<'EOF'
+import fs from "node:fs";
+const cfg = JSON.parse(fs.readFileSync("src/mod.json", "utf8"));
+if (cfg.mode === "omit_items") {
+  console.log(JSON.stringify({ metric: cfg.score, guard_passed: true }));
+  process.exit(0);
+}
+if (cfg.mode === "dup_id") {
+  console.log(JSON.stringify({
+    metric: cfg.score,
+    guard_passed: true,
+    diagnostics: { item_scores: [
+      { id: "c01", cluster_id: "g01", score: 1.0, passed: true, high_cost_error: false },
+      { id: "c01", cluster_id: "g02", score: 1.0, passed: true, high_cost_error: false }
+    ] }
+  }));
+  process.exit(0);
+}
+if (cfg.mode === "swap_id") {
+  const items = [];
+  for (let g = 1; g <= 12; g++) {
+    items.push({ id: `c_${g}_1`, cluster_id: `g${g}`, score: 1.0, passed: true, high_cost_error: false });
+    items.push({ id: g === 12 ? "c_extra" : `c_${g}_2`, cluster_id: `g${g}`, score: 1.0, passed: true, high_cost_error: false });
+  }
+  console.log(JSON.stringify({ metric: cfg.score, guard_passed: true, diagnostics: { item_scores: items } }));
+  process.exit(0);
+}
+const items = [];
+for (let g = 1; g <= 12; g++) {
+  for (let i = 1; i <= 2; i++) {
+    const id = `c_${g}_${i}`;
+    let score = 0.5;
+    let passed = true;
+    let hce = false;
+    if (cfg.mode === "baseline") {
+      score = (g === 1 && i === 1) ? 0.5 : 0.6;
+    } else if (cfg.mode === "pseudorep") {
+      // Huge win inside g1 (many correlated items), negative/zero in g2..g12 -> cluster bootstrap fails
+      if (g === 1) score = 2.0;
+      else score = (g % 2 === 0) ? 0.50 : 0.62;
+    } else if (cfg.mode === "high_cost_flip") {
+      score = 0.9;
+      if (g === 2 && i === 1) { passed = false; hce = true; }
+    } else if (cfg.mode === "lower_pseudorep") {
+      if (g === 1) score = 0.0;
+      else score = (g % 2 === 0) ? 0.72 : 0.58;
+    } else if (cfg.mode === "true_win") {
+      score = cfg.lower ? 0.2 : 0.95;
+    }
+    items.push({ id, cluster_id: `g${g}`, score, passed, high_cost_error: hce });
+  }
+}
+if (cfg.mode === "pseudorep") {
+  for (let k = 3; k <= 20; k++) {
+    items.push({ id: `c_extra_${k}`, cluster_id: "g1", score: 2.0, passed: true, high_cost_error: false });
+  }
+}
+console.log(JSON.stringify({
+  metric: cfg.score,
+  guard_passed: cfg.guard_ok !== false,
+  guard_metrics: { confirm_check: cfg.confirm_check ?? 1 },
+  diagnostics: { item_scores: items }
+}));
+EOF
+cat > "$R_P1/src/mod.json" <<'EOF'
+{"score": 0.60, "mode": "baseline", "guard_ok": true}
+EOF
+printf 'confirm_calls.log\n' >> "$R_P1/.gitignore"
+git -C "$R_P1" add -A && git -C "$R_P1" commit -q -m "phase1 A3 init"
+
+(cd "$R_P1" && node "$RSI_GATE" init --run-dir autoresearch/rsi-p1 --goal "A3 gate" --module a3mod --tier L2_GATED --scope "src/**" --metric score --verify "node eval/item_verify.mjs" --confirm "node eval/confirm_counter.mjs" --guard-metric "verify.high_cost_flip_count == 0" --bootstrap-ci >/dev/null)
+P1_BASE=$(cd "$R_P1" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-p1/rsi-manifest.json --baseline)
+node -e 'const d = JSON.parse(process.argv[1]); if (d.status !== "baseline" || d.guard_metrics["verify.high_cost_flip_count"] !== 0) process.exit(1);' "$P1_BASE" \
+  && pass "evaluate --baseline seeds verify.high_cost_flip_count=0 so baseline clears flip guard" \
+  || fail "baseline zero-flip seeding failed ($P1_BASE)"
+
+rm -f "$R_P1/confirm_calls.log"
+cat > "$R_P1/src/mod.json" <<'EOF'
+{"score": 0.90, "mode": "high_cost_flip", "guard_ok": true}
+EOF
+P1_FLIP=$(cd "$R_P1" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-p1/rsi-manifest.json --iteration 1 --description "flip regression")
+node -e 'const d = JSON.parse(process.argv[1]); if (d.status !== "guard-fail" || d.stage !== "verify-flip-guard") process.exit(1);' "$P1_FLIP" \
+  && pass "Stage 1.5 high_cost_flip_count > 0 rejects as guard-fail" \
+  || fail "Stage 1.5 high_cost_flip failed ($P1_FLIP)"
+[[ ! -f "$R_P1/confirm_calls.log" ]] && pass "Stage 1.5 rejection skips Confirm command completely" || fail "Confirm ran despite Stage 1.5 rejection"
+
+cat > "$R_P1/src/mod.json" <<'EOF'
+{"score": 0.91, "mode": "omit_items", "guard_ok": true}
+EOF
+P1_OMIT=$(cd "$R_P1" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-p1/rsi-manifest.json --iteration 2 --description "omit items")
+node -e 'const d = JSON.parse(process.argv[1]); if (d.status !== "guard-fail" || d.reason !== "missing-item-scores") process.exit(1);' "$P1_OMIT" \
+  && pass "Stage 1.5 fail-closed rejects omitted item_scores as missing-item-scores" \
+  || fail "missing-item-scores failed ($P1_OMIT)"
+
+cat > "$R_P1/src/mod.json" <<'EOF'
+{"score": 0.92, "mode": "dup_id", "guard_ok": true}
+EOF
+P1_DUP=$(cd "$R_P1" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-p1/rsi-manifest.json --iteration 3 --description "dup id")
+node -e 'const d = JSON.parse(process.argv[1]); if (d.status !== "guard-fail" || d.reason !== "duplicate-item-id") process.exit(1);' "$P1_DUP" \
+  && pass "Stage 1.5 rejects duplicate item ids" \
+  || fail "duplicate-item-id failed ($P1_DUP)"
+
+cat > "$R_P1/src/mod.json" <<'EOF'
+{"score": 0.93, "mode": "swap_id", "guard_ok": true}
+EOF
+P1_SWAP=$(cd "$R_P1" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-p1/rsi-manifest.json --iteration 4 --description "swap id")
+node -e 'const d = JSON.parse(process.argv[1]); if (d.status !== "guard-fail" || d.reason !== "item-id-mismatch") process.exit(1);' "$P1_SWAP" \
+  && pass "Stage 1.5 rejects swapped/mismatched item ids" \
+  || fail "item-id-mismatch failed ($P1_SWAP)"
+
+# Keep updates incumbent_items.json + manifest.incumbent_items_sha, and true_win with >=10 clusters passes bootstrap
+cat > "$R_P1/src/mod.json" <<'EOF'
+{"score": 0.95, "mode": "true_win", "guard_ok": true}
+EOF
+P1_KEEP=$(cd "$R_P1" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-p1/rsi-manifest.json --iteration 5 --problem-name "Real clustered gain" --competing-hypothesis "alt noise" --abort-if "ci_low <= 0" --description "real clustered improvement")
+node -e 'const d = JSON.parse(process.argv[1]); const fs = require("fs"); const m = JSON.parse(fs.readFileSync(process.argv[2], "utf8")); if (d.status !== "keep" || !m.incumbent_items_sha) process.exit(1);' "$P1_KEEP" "$R_P1/autoresearch/rsi-p1/rsi-manifest.json" \
+  && pass "Clustered true_win passes Stage 1.5 + Confirm and updates incumbent_items_sha on keep" \
+  || fail "clustered true_win keep failed ($P1_KEEP)"
+
+# A2 verified-no-change on empty diff + critic-packet check for [Competing: ...] & [Abort-If: ...]
+P1_VNC=$(cd "$R_P1" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-p1/rsi-manifest.json --iteration 6 --outcome verified-no-change --competing-hypothesis "alt hyp" --abort-if "diff==0" --description "falsified hypothesis")
+node -e 'const d = JSON.parse(process.argv[1]); if (d.status !== "verified-no-change" || d.loop_control.consecutive_non_keep !== 1) process.exit(1);' "$P1_VNC" \
+  && pass "evaluate --outcome verified-no-change on empty diff records SIM without TDZ error and increments consecutive_non_keep" \
+  || fail "verified-no-change failed ($P1_VNC)"
+P1_PKT=$(cd "$R_P1" && node "$RSI_GATE" critic-packet --manifest autoresearch/rsi-p1/rsi-manifest.json)
+assert_contains '\[Competing: alt hyp\]' "$P1_PKT" "critic-packet renders Competing hypothesis from SIM"
+assert_contains '\[Abort-If: diff==0\]' "$P1_PKT" "critic-packet renders Abort-If from SIM"
+
+# A3 incumbent_items.json tamper triggers verifier-tampered in critic-packet, brief, finalize, and evaluate
+printf '[]\n' > "$R_P1/autoresearch/rsi-p1/incumbent_items.json"
+P1_TAMP_PKT=$(cd "$R_P1" && node "$RSI_GATE" critic-packet --manifest autoresearch/rsi-p1/rsi-manifest.json)
+node -e 'const d = JSON.parse(process.argv[1]); if (d.status !== "verifier-tampered" || d.verifier_integrity_ok !== false) process.exit(1);' "$P1_TAMP_PKT" \
+  && pass "incumbent_items.json tampering triggers verifier-tampered in critic-packet" \
+  || fail "critic-packet tamper check failed"
+(cd "$R_P1" && node "$RSI_GATE" brief --manifest autoresearch/rsi-p1/rsi-manifest.json >/dev/null)
+P1_TAMP_BR=$(cat "$R_P1/autoresearch/rsi-p1/promotion-brief.md")
+assert_contains 'Verifier SHA256 Integrity\*\*: FAIL.*incumbent_items\.json' "$P1_TAMP_BR" "incumbent_items.json tampering flagged in brief"
+FIN_TAMP_RC=0
+(cd "$R_P1" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-p1/rsi-manifest.json >/dev/null 2>&1) || FIN_TAMP_RC=$?
+[[ "$FIN_TAMP_RC" -ne 0 ]] && pass "incumbent_items.json tampering blocks finalize" || fail "finalize allowed tampered incumbent_items.json"
+EVAL_TAMP=$(cd "$R_P1" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-p1/rsi-manifest.json --iteration 7 --description "after tamper")
+assert_contains '"status":"verifier-tampered"' "$EVAL_TAMP" "incumbent_items.json tampering triggers verifier-tampered in evaluate"
+
+# Bootstrap pseudoreplication rejection (higher_is_better + lower_is_better)
+R_BOOT="$TMP_ROOT/repo_boot_pseudo"
+init_test_repo "$R_BOOT"
+cp "$R_P1/eval/item_verify.mjs" "$R_BOOT/eval/item_verify.mjs"
+cat > "$R_BOOT/src/mod.json" <<'EOF'
+{"score": 0.60, "mode": "baseline", "guard_ok": true}
+EOF
+git -C "$R_BOOT" add -A && git -C "$R_BOOT" commit -q -m "boot baseline"
+# Create 12 clusters (g1..g12) matched to pseudorep items? Test noisy balanced 12 clusters where ci_low <= 0
+cat > "$R_BOOT/eval/pseudo_verify.mjs" <<'EOF'
+import fs from "node:fs";
+const cfg = JSON.parse(fs.readFileSync("src/mod.json", "utf8"));
+const items = [];
+for (let g = 1; g <= 12; g++) {
+  const s = cfg.mode === "baseline"
+    ? 0.5
+    : (g <= 6 ? (cfg.lower ? 0.1 : 0.9) : (cfg.lower ? 0.8 : 0.2));
+  items.push({ id: `p_${g}`, cluster_id: `c${g}`, score: s, passed: true, high_cost_error: false });
+}
+console.log(JSON.stringify({ metric: cfg.score, guard_passed: true, diagnostics: { item_scores: items } }));
+EOF
+git -C "$R_BOOT" add -A && git -C "$R_BOOT" commit -q -m "pseudo verify"
+(cd "$R_BOOT" && node "$RSI_GATE" init --run-dir autoresearch/rsi-boot --goal "boot" --module bootm --tier L2_GATED --scope "src/**" --metric score --verify "node eval/pseudo_verify.mjs" --bootstrap-ci >/dev/null)
+(cd "$R_BOOT" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-boot/rsi-manifest.json --baseline >/dev/null)
+cat > "$R_BOOT/src/mod.json" <<'EOF'
+{"score": 0.90, "mode": "noisy", "guard_ok": true}
+EOF
+BOOT_FAIL_HI=$(cd "$R_BOOT" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-boot/rsi-manifest.json --iteration 1 --description "noisy gain")
+node -e 'const d = JSON.parse(process.argv[1]); if (d.status !== "discard-noise" || d.stage !== "cluster-bootstrap" || d.bootstrap.passed !== false) process.exit(1);' "$BOOT_FAIL_HI" \
+  && pass "Clustered bootstrap rejects noisy pseudoreplicated gain in higher_is_better" \
+  || fail "higher_is_better bootstrap failed ($BOOT_FAIL_HI)"
+
+R_BOOT_LO="$TMP_ROOT/repo_boot_lower"
+init_test_repo "$R_BOOT_LO"
+cp "$R_BOOT/eval/pseudo_verify.mjs" "$R_BOOT_LO/eval/pseudo_verify.mjs"
+cat > "$R_BOOT_LO/src/mod.json" <<'EOF'
+{"score": 0.50, "mode": "baseline", "lower": true}
+EOF
+git -C "$R_BOOT_LO" add -A && git -C "$R_BOOT_LO" commit -q -m "lower boot baseline"
+(cd "$R_BOOT_LO" && node "$RSI_GATE" init --run-dir autoresearch/rsi-bootlo --goal "boot lo" --module bootlo --tier L2_GATED --scope "src/**" --metric loss --direction lower_is_better --verify "node eval/pseudo_verify.mjs" --bootstrap-ci >/dev/null)
+(cd "$R_BOOT_LO" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-bootlo/rsi-manifest.json --baseline >/dev/null)
+cat > "$R_BOOT_LO/src/mod.json" <<'EOF'
+{"score": 0.20, "mode": "noisy", "lower": true}
+EOF
+BOOT_FAIL_LO=$(cd "$R_BOOT_LO" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-bootlo/rsi-manifest.json --iteration 1 --description "noisy lower gain")
+node -e 'const d = JSON.parse(process.argv[1]); if (d.status !== "discard-noise" || d.stage !== "cluster-bootstrap") process.exit(1);' "$BOOT_FAIL_LO" \
+  && pass "Clustered bootstrap rejects noisy gain in lower_is_better" \
+  || fail "lower_is_better bootstrap failed ($BOOT_FAIL_LO)"
+
+# A4 init --smoke-cmd: clean pass, non-zero abort, --allow-dirty mutation abort, untracked artifact abort (zero empty run_dir leak)
+printf '\n--- Phase 1: A4 init --smoke-cmd ---\n'
+R_SMK="$TMP_ROOT/repo_smoke"
+init_test_repo "$R_SMK"
+SMK_FAIL_RC=0
+(cd "$R_SMK" && node "$RSI_GATE" init --run-dir autoresearch/rsi-smk-fail --goal "smk" --module smk --scope "src/**" --metric score --verify "node eval/verify.mjs" --smoke-cmd "exit 1" >/dev/null 2>&1) || SMK_FAIL_RC=$?
+[[ "$SMK_FAIL_RC" -ne 0 && ! -d "$R_SMK/autoresearch/rsi-smk-fail" ]] \
+  && pass "init --smoke-cmd non-zero aborts cleanly with zero empty run_dir leak" \
+  || fail "smoke fail leaked run_dir or succeeded (rc=$SMK_FAIL_RC)"
+
+SMK_UNTRK_RC=0
+(cd "$R_SMK" && node "$RSI_GATE" init --run-dir autoresearch/rsi-smk-untrk --goal "smk" --module smk --scope "src/**" --metric score --verify "node eval/verify.mjs" --smoke-cmd "touch leaked_untracked.tmp" >/dev/null 2>&1) || SMK_UNTRK_RC=$?
+[[ "$SMK_UNTRK_RC" -ne 0 && ! -d "$R_SMK/autoresearch/rsi-smk-untrk" ]] \
+  && pass "init --smoke-cmd untracked-artifact creation aborts without leaking run_dir" \
+  || fail "smoke untracked leak check failed (rc=$SMK_UNTRK_RC)"
+
+# Dirty file with --allow-dirty mutated by --smoke-cmd -> aborts cleanly without leaking run_dir
+printf '// dirty pre-init\n' >> "$R_SMK/src/mod.json"
+SMK_MUT_RC=0
+(cd "$R_SMK" && node "$RSI_GATE" init --allow-dirty --run-dir autoresearch/rsi-smk-mut --goal "smk" --module smk --scope "src/**" --metric score --verify "node eval/verify.mjs" --smoke-cmd "printf '// mutated\n' >> src/mod.json" >/dev/null 2>&1) || SMK_MUT_RC=$?
+[[ "$SMK_MUT_RC" -ne 0 && ! -d "$R_SMK/autoresearch/rsi-smk-mut" ]] \
+  && pass "init --smoke-cmd detects mutation of already-dirty file under --allow-dirty" \
+  || fail "smoke dirty-mutation check failed (rc=$SMK_MUT_RC)"
+
+git -C "$R_SMK" checkout -q -- src/mod.json && rm -f "$R_SMK/leaked_untracked.tmp"
+(cd "$R_SMK" && node "$RSI_GATE" init --run-dir autoresearch/rsi-smk-ok --goal "smk" --module smk --scope "src/**" --metric score --verify "node eval/verify.mjs" --smoke-cmd "true" >/dev/null)
+node -e 'const fs = require("fs"); const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); if (!m.verifier_smoke || m.verifier_smoke.verified !== true || m.verifier_smoke.exit_code !== 0) process.exit(1);' "$R_SMK/autoresearch/rsi-smk-ok/rsi-manifest.json" \
+  && pass "init --smoke-cmd clean pass records manifest.verifier_smoke.verified=true" \
+  || fail "smoke-cmd verified persistence failed"
+
+# === Phase 2 Tests: A1 Eval Calibration Handoff, Dual-Rubric Rescore & Atomic State Machine ===
+printf '\n--- Phase 2: A1 amend request | apply | status + external-only & swarm/TSV/finalize ---\n'
+R_AMEND="$TMP_ROOT/repo_amend"
+init_test_repo "$R_AMEND"
+EXT_SCRIPT="$TMP_ROOT/ext_amend_score.mjs"
+cat > "$EXT_SCRIPT" <<'EOF'
+import fs from "node:fs";
+const cfg = JSON.parse(fs.readFileSync("src/mod.json", "utf8"));
+// Version 1 external scorer adds +0.00
+console.log(JSON.stringify({ metric: cfg.score, guard_passed: true }));
+EOF
+cat > "$R_AMEND/eval/amend_verify.mjs" <<'EOF'
+import fs from "node:fs";
+const cfg = JSON.parse(fs.readFileSync("src/mod.json", "utf8"));
+if (process.env.FORCE_AMEND_FAIL === "1" || cfg.force_verify_fail) {
+  console.error("broken verifier");
+  process.exit(1);
+}
+// Old verifier gives raw cfg.score
+const bonus = 0.0;
+console.log(JSON.stringify({
+  metric: Number((cfg.score + bonus).toFixed(4)),
+  guard_passed: cfg.guard_ok !== false,
+  diagnostics: {
+    item_scores: [
+      { id: "it1", cluster_id: "c1", score: cfg.score + bonus, passed: true, high_cost_error: false }
+    ]
+  }
+}));
+EOF
+cat > "$R_AMEND/eval/amend_holdout.mjs" <<'EOF'
+import fs from "node:fs";
+const cfg = JSON.parse(fs.readFileSync("src/mod.json", "utf8"));
+// Confirm/Holdout reads protected verifier bonus marker via file
+const verText = fs.readFileSync("eval/amend_verify.mjs", "utf8");
+const bonus = verText.includes("const bonus = 0.1;") ? 0.1 : 0.0;
+console.log(JSON.stringify({ metric: Number((cfg.score + bonus).toFixed(4)), guard_passed: true }));
+EOF
+cat > "$R_AMEND/src/mod.json" <<'EOF'
+{"score": 0.60, "guard_ok": true}
+EOF
+git -C "$R_AMEND" add -A && git -C "$R_AMEND" commit -q -m "amend initial repo"
+BASE_AMEND_SHA=$(git -C "$R_AMEND" rev-parse HEAD)
+
+(cd "$R_AMEND" && node "$RSI_GATE" init --run-dir autoresearch/rsi-a1 --goal "A1 amend" --module a1mod --tier L2_GATED --scope "src/**" --metric score --verify "node eval/amend_verify.mjs" --holdout-cmd "node eval/amend_holdout.mjs" >/dev/null)
+
+# 1. Pre-baseline amend apply refused cleanly
+REQ_PRE=$(cd "$R_AMEND" && node "$RSI_GATE" amend request --manifest autoresearch/rsi-a1/rsi-manifest.json --target eval/amend_verify.mjs --evidence "case it1" --impact "1 item" --proposed-fix "bonus 0.1")
+assert_contains '"id":"A-001"' "$REQ_PRE" "amend request appends A-001 PENDING without mutating git"
+PRE_APP_RC=0
+PRE_APP_OUT=$(cd "$R_AMEND" && node "$RSI_GATE" amend apply --manifest autoresearch/rsi-a1/rsi-manifest.json --id A-001 --reason "pre-baseline") || PRE_APP_RC=$?
+[[ "$PRE_APP_RC" -ne 0 ]] && assert_contains 'amend-pre-baseline-unsupported' "$PRE_APP_OUT" "amend apply refuses pre-baseline runs cleanly" || fail "pre-baseline amend apply should exit 1"
+
+# Baseline & keep iteration 1 (advances HEAD past baseline_sha)
+(cd "$R_AMEND" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-a1/rsi-manifest.json --baseline >/dev/null)
+cat > "$R_AMEND/src/mod.json" <<'EOF'
+{"score": 0.75, "guard_ok": true}
+EOF
+(cd "$R_AMEND" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-a1/rsi-manifest.json --iteration 1 --problem-name "System gain" --description "improve score 0.60 -> 0.75" >/dev/null)
+
+# Prep a swarm worktree + swarm-state.json queued candidate to test sync
+(cd "$R_AMEND" && node "$RSI_GATE" worktree-prep --manifest autoresearch/rsi-a1/rsi-manifest.json --name w1 >/dev/null)
+KEEP1_SHA=$(git -C "$R_AMEND" rev-parse HEAD)
+SWARM_CTL="$SKILL_DIR/scripts/swarm-ctl.mjs"
+node "$SWARM_CTL" init --run-dir "$R_AMEND/autoresearch/rsi-a1" --mode experiment --incumbent-sha "$KEEP1_SHA" --incumbent-metric 0.75 >/dev/null
+node "$SWARM_CTL" propose --state "$R_AMEND/autoresearch/rsi-a1/swarm-state.json" --worker w1 --channel wildcard --problem-id P-W1 --hypothesis "wt work" --write-scopes "src/mod.json" --base-sha "$KEEP1_SHA" >/dev/null
+node "$SWARM_CTL" submit --state "$R_AMEND/autoresearch/rsi-a1/swarm-state.json" --proposal P-001 --worker w1 --sha cand_wt --base-sha "$KEEP1_SHA" --fast-metric 0.78 --description "wt cand" >/dev/null
+
+# 2. Invalid ID and no-change refusals
+INV_ID_RC=0
+INV_ID_OUT=$(cd "$R_AMEND" && node "$RSI_GATE" amend apply --manifest autoresearch/rsi-a1/rsi-manifest.json --id A-999 --reason "bad") || INV_ID_RC=$?
+[[ "$INV_ID_RC" -ne 0 ]] && assert_contains 'amend-invalid-id' "$INV_ID_OUT" "amend apply rejects unknown --id" || fail "unknown --id should fail"
+
+NO_CHG_RC=0
+NO_CHG_OUT=$(cd "$R_AMEND" && node "$RSI_GATE" amend apply --manifest autoresearch/rsi-a1/rsi-manifest.json --id A-001 --reason "no edit yet") || NO_CHG_RC=$?
+[[ "$NO_CHG_RC" -ne 0 ]] && assert_contains 'amend-no-change' "$NO_CHG_OUT" "amend apply rejects unchanged verifier" || fail "unchanged verifier should fail"
+
+# 3. Failing rescore atomicity: broken edit to verifier aborts Step 1 with zero git/worktree/swarm/manifest/eval-amendments/TSV mutation
+sed -i.bak 's/const bonus = 0.0;/process.exit(1);/' "$R_AMEND/eval/amend_verify.mjs" && rm -f "$R_AMEND/eval/amend_verify.mjs.bak"
+TSV_BEFORE=$(wc -l < "$R_AMEND/autoresearch/rsi-a1/rsi-results.tsv")
+RESC_FAIL_RC=0
+RESC_FAIL_OUT=$(cd "$R_AMEND" && node "$RSI_GATE" amend apply --manifest autoresearch/rsi-a1/rsi-manifest.json --id A-001 --reason "broken") || RESC_FAIL_RC=$?
+TSV_AFTER=$(wc -l < "$R_AMEND/autoresearch/rsi-a1/rsi-results.tsv")
+[[ "$RESC_FAIL_RC" -ne 0 ]] && [[ "$TSV_BEFORE" -eq "$TSV_AFTER" ]] && [[ "$(git -C "$R_AMEND" rev-parse HEAD)" == "$KEEP1_SHA" ]] \
+  && pass "amend apply abort on rescore failure leaves HEAD and TSV completely untouched" \
+  || fail "rescore failure atomicity broken ($RESC_FAIL_OUT)"
+
+# Also check eval-amendments.json stayed PENDING and swarm-state.json kept C-001 QUEUED_FOR_GATE
+node -e '
+const fs = require("fs");
+const ea = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+const st = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+if (ea.entries[0].status !== "PENDING" || st.incumbent_sha !== process.argv[3] || st.candidates[0].state !== "QUEUED_FOR_GATE") process.exit(1);
+' "$R_AMEND/autoresearch/rsi-a1/eval-amendments.json" "$R_AMEND/autoresearch/rsi-a1/swarm-state.json" "$KEEP1_SHA" \
+  && pass "amend apply abort leaves eval-amendments.json PENDING and swarm-state intact" \
+  || fail "rescore failure mutated eval-amendments or swarm-state"
+
+# 4. Valid tracked fix (+0.10 rubric calibration bonus): apply cleanly, keep HEAD clean, sync worktree & swarm-state, update TSV & baseline rescore
+cat > "$R_AMEND/eval/amend_verify.mjs" <<'EOF'
+import fs from "node:fs";
+const cfg = JSON.parse(fs.readFileSync("src/mod.json", "utf8"));
+const bonus = 0.1;
+console.log(JSON.stringify({
+  metric: Number((cfg.score + bonus).toFixed(4)),
+  guard_passed: cfg.guard_ok !== false,
+  diagnostics: {
+    item_scores: [
+      { id: "it1", cluster_id: "c1", score: cfg.score + bonus, passed: true, high_cost_error: false }
+    ]
+  }
+}));
+EOF
+APP_OK=$(cd "$R_AMEND" && node "$RSI_GATE" amend apply --manifest autoresearch/rsi-a1/rsi-manifest.json --id A-001 --reason "recalibrate rubric +0.1")
+node -e '
+const fs = require("fs");
+const out = JSON.parse(process.argv[1]);
+const m = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const ea = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
+const sw = JSON.parse(fs.readFileSync(process.argv[4], "utf8"));
+if (!out.ok || out.status !== "amend") process.exit(1);
+const am = out.amendment;
+if (Math.abs(am.old_baseline - 0.6) > 1e-6 || Math.abs(am.new_baseline - 0.7) > 1e-6) process.exit(2);
+if (Math.abs(am.old_incumbent - 0.75) > 1e-6 || Math.abs(am.new_incumbent - 0.85) > 1e-6) process.exit(3);
+if (Math.abs(am.rubric_delta - 0.1) > 1e-6 || Math.abs(am.system_delta - 0.15) > 1e-6) process.exit(4);
+if (m.baseline_sha === am.amend_sha || m.incumbent.sha !== am.amend_sha) process.exit(5);
+if (m.swarm_worktrees.w1.base_sha !== am.amend_sha) process.exit(6);
+if (ea.entries[0].status !== "APPLIED") process.exit(7);
+if (sw.incumbent_sha !== am.amend_sha || sw.candidates[0].state !== "STALE_BASE") process.exit(8);
+' "$APP_OK" "$R_AMEND/autoresearch/rsi-a1/rsi-manifest.json" "$R_AMEND/autoresearch/rsi-a1/eval-amendments.json" "$R_AMEND/autoresearch/rsi-a1/swarm-state.json" \
+  && pass "tracked amend apply commits verifier, rescores baseline/incumbent, splits deltas, syncs worktree & swarm-state, marks APPLIED" \
+  || fail "tracked amend apply failed ($APP_OK)"
+
+# Verify eval-tsv.mjs skips 'amend' in streak, keep_rate, and negative summary, and critic-packet reports tsv_integrity_ok=true
+EV_AMEND=$(node "$SKILL_DIR/scripts/eval-tsv.mjs" analyze "$R_AMEND/autoresearch/rsi-a1/rsi-results.tsv" --format json)
+PKT_AMEND=$(cd "$R_AMEND" && node "$RSI_GATE" critic-packet --manifest autoresearch/rsi-a1/rsi-manifest.json)
+node -e '
+const ev = JSON.parse(process.argv[1]);
+const pkt = JSON.parse(process.argv[2]);
+if (ev.longest_keep_streak !== 1 || ev.keep_rate !== 100) process.exit(1);
+if (!pkt.verifier_integrity_ok || !pkt.tsv_integrity_ok || !pkt.manifest_summary?.head_matches_incumbent) process.exit(2);
+if (!pkt.manifest_summary.rubric_amendments || pkt.manifest_summary.rubric_amendments.length !== 1) process.exit(3);
+' "$EV_AMEND" "$PKT_AMEND" \
+  && pass "eval-tsv excludes amend from keep_rate/streak and critic-packet reports clean ledger/verifier integrity" \
+  || fail "eval-tsv or critic-packet after amend failed"
+
+# Verify evaluate (rollback) + keep + finalize preserve amended verifier (never reverted by rollback or cmdFinalize)
+cat > "$R_AMEND/src/mod.json" <<'EOF'
+{"score": 0.80, "guard_ok": true}
+EOF
+KEEP_AFTER=$(cd "$R_AMEND" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-a1/rsi-manifest.json --iteration 2 --problem-name "Post-amend gain" --description "better 0.80 -> 0.90")
+assert_contains '"status":"keep"' "$KEEP_AFTER" "post-amend keep promotes under calibrated rubric"
+
+EV_STREAK2=$(node "$SKILL_DIR/scripts/eval-tsv.mjs" analyze "$R_AMEND/autoresearch/rsi-a1/rsi-results.tsv" --format json)
+node -e 'const ev = JSON.parse(process.argv[1]); if (ev.longest_keep_streak !== 2) process.exit(1);' "$EV_STREAK2" \
+  && pass "amend row does not reset keep streak (longest_keep_streak=2 across keep -> amend -> keep)" \
+  || fail "amend row broke keep streak ($EV_STREAK2)"
+
+cat > "$R_AMEND/src/mod.json" <<'EOF'
+{"score": 0.40, "guard_ok": true}
+EOF
+DIS_AFTER=$(cd "$R_AMEND" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-a1/rsi-manifest.json --iteration 3 --problem-name "Regression check" --description "worse edit")
+assert_contains '"status":"discard"' "$DIS_AFTER" "post-amend discard works cleanly"
+
+FIN_AMEND=$(cd "$R_AMEND" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-a1/rsi-manifest.json)
+node -e '
+const fs = require("fs");
+const fin = JSON.parse(process.argv[1]);
+const verText = fs.readFileSync(process.argv[2], "utf8");
+const briefText = fs.readFileSync(process.argv[3], "utf8");
+if (!fin.ok || !fin.holdout_result.baseline || Math.abs(fin.holdout_result.baseline.metric - 0.7) > 1e-6) process.exit(1);
+if (Math.abs(fin.holdout_result.metric - 0.9) > 1e-6 || !verText.includes("const bonus = 0.1;")) process.exit(2);
+if (!briefText.includes("Dual-Rubric Reconciliation")) process.exit(3);
+' "$FIN_AMEND" "$R_AMEND/eval/amend_verify.mjs" "$R_AMEND/autoresearch/rsi-a1/promotion-brief.md" \
+  && pass "finalize evaluates baseline holdout under amended verifier without reverting it and renders Dual-Rubric Reconciliation" \
+  || fail "post-amend finalize failed ($FIN_AMEND)"
+
+# Closed manifest refuses amend apply
+CLS_APP_RC=0
+CLS_APP_OUT=$(cd "$R_AMEND" && node "$RSI_GATE" amend request --manifest autoresearch/rsi-a1/rsi-manifest.json --target eval/amend_verify.mjs --evidence c1 --impact 1) || CLS_APP_RC=$?
+[[ "$CLS_APP_RC" -ne 0 ]] && assert_contains 'amend-manifest-closed' "$CLS_APP_OUT" "closed manifest refuses amend" || fail "closed manifest should refuse amend"
+
+# 5. External-only amend apply (external_tool_hashes, no git commit, incumbent.sha preserved)
+R_EXT="$TMP_ROOT/repo_ext_amend"
+init_test_repo "$R_EXT"
+git -C "$R_EXT" add -A && git -C "$R_EXT" commit -q -m "ext init"
+(cd "$R_EXT" && node "$RSI_GATE" init --run-dir autoresearch/rsi-ext --goal "Ext amend" --module extmod --tier L1_AUTO --scope "src/**" --metric score --verify "node $EXT_SCRIPT" >/dev/null)
+(cd "$R_EXT" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-ext/rsi-manifest.json --baseline >/dev/null)
+EXT_HEAD=$(git -C "$R_EXT" rev-parse HEAD)
+(cd "$R_EXT" && node "$RSI_GATE" amend request --manifest autoresearch/rsi-ext/rsi-manifest.json --target "$EXT_SCRIPT" --evidence "ext bug" --impact "all" >/dev/null)
+cat > "$EXT_SCRIPT" <<'EOF'
+import fs from "node:fs";
+const cfg = JSON.parse(fs.readFileSync("src/mod.json", "utf8"));
+console.log(JSON.stringify({ metric: Number((cfg.score + 0.05).toFixed(4)), guard_passed: true }));
+EOF
+EXT_APP=$(cd "$R_EXT" && node "$RSI_GATE" amend apply --manifest autoresearch/rsi-ext/rsi-manifest.json --id A-001 --reason "fix external")
+EXT_PKT=$(cd "$R_EXT" && node "$RSI_GATE" critic-packet --manifest autoresearch/rsi-ext/rsi-manifest.json)
+node -e '
+const fs = require("fs");
+const app = JSON.parse(process.argv[1]);
+const pkt = JSON.parse(process.argv[2]);
+const tsv = fs.readFileSync(process.argv[3], "utf8");
+if (!app.ok || app.amendment.amend_sha !== null || app.manifest_incumbent_sha !== process.argv[4]) process.exit(1);
+if (!pkt.verifier_integrity_ok || !pkt.tsv_integrity_ok) process.exit(2);
+if (!tsv.includes("\t-\t") || !tsv.includes("\tamend\t")) process.exit(3);
+' "$EXT_APP" "$EXT_PKT" "$R_EXT/autoresearch/rsi-ext/rsi-results.tsv" "$EXT_HEAD" \
+  && pass "external-only amend apply re-pins hash without git commit and keeps TSV integrity clean" \
+  || fail "external-only amend apply failed"
+
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

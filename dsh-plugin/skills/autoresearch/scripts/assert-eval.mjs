@@ -13,22 +13,25 @@ function fail(reason, error, code = 2) {
 function parseCli(argv) {
   let configPath = null;
   let strictExit = false;
+  let expectFail = false;
   for (let i = 0; i < argv.length; i += 1) {
     const tok = argv[i];
     if (tok === '--help' || tok === '-h') {
-      process.stdout.write('Usage: assert-eval.mjs --config <path.json> [--strict-exit] < input.txt\n');
+      process.stdout.write('Usage: assert-eval.mjs --config <path.json> [--strict-exit | --expect-fail] < input.txt\n');
       process.exit(0);
     }
     if (tok === '--cmd' || tok.startsWith('--cmd=')) {
       fail('forbidden_flag', '--cmd is forbidden; pipe command output to stdin');
     }
     if (tok === '--strict-exit') strictExit = true;
+    else if (tok === '--expect-fail') expectFail = true;
     else if (tok === '--config') configPath = argv[++i] ?? fail('invalid_args', 'Missing --config value');
     else if (tok.startsWith('--config=')) configPath = tok.slice('--config='.length);
     else fail('invalid_args', `Unknown argument: ${tok}`);
   }
+  if (strictExit && expectFail) fail('invalid_args', '--strict-exit and --expect-fail are mutually exclusive');
   if (!configPath?.trim()) fail('invalid_args', 'Missing required --config <path.json>');
-  return { configPath: configPath.trim(), strictExit };
+  return { configPath: configPath.trim(), strictExit, expectFail };
 }
 
 function isUnsafeRegex(pattern) {
@@ -166,7 +169,7 @@ function checkBounds(rule, num) {
 }
 
 function main() {
-  const { configPath, strictExit } = parseCli(process.argv.slice(2));
+  const { configPath, strictExit, expectFail } = parseCli(process.argv.slice(2));
   const config = loadConfig(configPath);
   const stdinText = fs.readFileSync(0, 'utf8');
   const parsedJson = config.rules.some((r) => r.type === 'json_path') ? extractLastJson(stdinText) : null;
@@ -249,6 +252,9 @@ function main() {
     diagnostics: { top_error_buckets: topErrorBuckets, failed_rules: failedRules },
   }, null, 2) + '\n');
 
+  if (expectFail) {
+    process.exit(!guardPassed || failedRules.length > 0 ? 0 : 1);
+  }
   process.exit(strictExit && !guardPassed ? 1 : 0);
 }
 

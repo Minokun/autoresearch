@@ -48,6 +48,10 @@ node <skill_dir>/scripts/rsi-gate.mjs stage status --run-dir <run_dir> [--format
 
 ---
 
+### Stage G0 Pre-Flight & Replay Hygiene
+- Before `G1`/`G2` spend, verify 1-step fixed-point feasibility, max-input-length memory bounds, and single-vs-multi-worker numerical parity.
+- Forbid differential LLM replay caching when `Confirm:` is unset; when enabled, key strictly by `sha256(scope_hash, model_id, decoding_params, tool_schemas_hash, prompt_bytes)` with mandatory uncached live `Confirm`.
+
 ## 2. Standard 3-Stage Heavy Gate Flow
 
 | Stage | Purpose | Cheap Falsification & Guardrails | Next Action |
