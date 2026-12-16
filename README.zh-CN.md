@@ -2,7 +2,7 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
-# Autoresearch (`Minokun/autoresearch`)
+# Autoresearch (`Minokun/autoresearch-swarm`)
 
 **让 [Google Antigravity](antigravity-plugin/)、[Claude Code](https://docs.anthropic.com/en/docs/claude-code)、[DeepSeek Harness (DSH)](dsh-plugin/)、[Devin](devin-plugin/)、[OpenCode](https://opencode.ai)、[OpenAI Codex](https://developers.openai.com/codex)、[pi](https://github.com/earendil-works/pi-coding-agent) 或 Muse 成为永不松懈的自主迭代与自我进化（RSI）引擎。**
 
@@ -15,7 +15,7 @@
 [![OpenCode](https://img.shields.io/badge/OpenCode-Skill-purple)](https://opencode.ai)
 [![Codex](https://img.shields.io/badge/Codex-Skill-green?logo=openai&logoColor=white)](https://developers.openai.com/codex)
 [![pi](https://img.shields.io/badge/pi-Extension-teal)](https://github.com/earendil-works/pi-coding-agent)
-[![Version](https://img.shields.io/badge/version-2.3.11-blue.svg)](https://github.com/Minokun/autoresearch/releases)
+[![Version](https://img.shields.io/badge/version-2.3.11-blue.svg)](https://github.com/Minokun/autoresearch-swarm/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Based on](https://img.shields.io/badge/Based_on-Karpathy's_Autoresearch-orange)](https://github.com/karpathy/autoresearch)
 
@@ -270,12 +270,12 @@ export AR_NOTIFY_WEBHOOK=https://hooks.slack.com/services/...
 
 ### Google Antigravity
 
-克隆 `Minokun/autoresearch`（默认分支 `main`）并将 `antigravity-plugin` 软链到 `~/.gemini/config/plugins/autoresearch`：
+克隆 `Minokun/autoresearch-swarm`（默认分支 `main`）并将 `antigravity-plugin` 软链到 `~/.gemini/config/plugins/autoresearch`：
 
 ```bash
-git clone https://github.com/Minokun/autoresearch.git
+git clone https://github.com/Minokun/autoresearch-swarm.git
 mkdir -p ~/.gemini/config/plugins
-ln -sfn "$(pwd)/autoresearch/antigravity-plugin" ~/.gemini/config/plugins/autoresearch
+ln -sfn "$(pwd)/autoresearch-swarm/antigravity-plugin" ~/.gemini/config/plugins/autoresearch
 agy plugin list
 ```
 
@@ -284,8 +284,8 @@ agy plugin list
 ### DeepSeek Harness (DSH)
 
 ```bash
-git clone https://github.com/Minokun/autoresearch.git
-cd autoresearch
+git clone https://github.com/Minokun/autoresearch-swarm.git
+cd autoresearch-swarm
 ./scripts/install.sh --dsh --global
 ```
 
@@ -303,8 +303,8 @@ cd autoresearch
 ### Devin (CLI / Desktop)
 
 ```bash
-git clone https://github.com/Minokun/autoresearch.git
-cd autoresearch
+git clone https://github.com/Minokun/autoresearch-swarm.git
+cd autoresearch-swarm
 ./scripts/install.sh --devin --global   # 或 --local 安装到项目 .devin/
 ```
 
@@ -315,7 +315,7 @@ cd autoresearch
 **方式 A — npx 安装（推荐）：**
 
 ```bash
-npx skills add Minokun/autoresearch
+npx skills add Minokun/autoresearch-swarm
 ```
 
 重启 Claude Code 后 15 个命令全部可用。
@@ -323,7 +323,7 @@ npx skills add Minokun/autoresearch
 **方式 B — 插件市场安装：**
 
 ```
-/plugin marketplace add Minokun/autoresearch
+/plugin marketplace add Minokun/autoresearch-swarm
 /plugin install autoresearch@autoresearch
 ```
 
@@ -332,16 +332,16 @@ npx skills add Minokun/autoresearch
 **方式 C — 手动拷贝或引导脚本：**
 
 ```bash
-git clone https://github.com/Minokun/autoresearch.git
-cd autoresearch
+git clone https://github.com/Minokun/autoresearch-swarm.git
+cd autoresearch-swarm
 ./scripts/install.sh --claude --global
 ```
 
 ### OpenCode
 
 ```bash
-git clone https://github.com/Minokun/autoresearch.git
-cd autoresearch
+git clone https://github.com/Minokun/autoresearch-swarm.git
+cd autoresearch-swarm
 ./scripts/install.sh --opencode --global
 ```
 
@@ -350,17 +350,17 @@ cd autoresearch
 ### OpenAI Codex
 
 ```bash
-git clone https://github.com/Minokun/autoresearch.git
-cd autoresearch
+git clone https://github.com/Minokun/autoresearch-swarm.git
+cd autoresearch-swarm
 ./scripts/install.sh --codex --global
 ```
 
-或手动拷贝 `autoresearch/.agents/skills/autoresearch` 到 `~/.codex/skills/autoresearch`。通过 `$autoresearch` 触发（例如 `$autoresearch rsi`、`$autoresearch plan`）。
+或手动拷贝 `autoresearch-swarm/.agents/skills/autoresearch` 到 `~/.codex/skills/autoresearch`。通过 `$autoresearch` 触发（例如 `$autoresearch rsi`、`$autoresearch plan`）。
 
 ### pi (coding agent)
 
 ```bash
-pi install git:github.com/Minokun/autoresearch
+pi install git:github.com/Minokun/autoresearch-swarm
 # 或使用引导脚本：./scripts/install.sh --pi --global
 # 或免安装试用：pi -e ./pi-extension
 ```
@@ -368,8 +368,8 @@ pi install git:github.com/Minokun/autoresearch
 ### Muse
 
 ```bash
-git clone https://github.com/Minokun/autoresearch.git
-muse skills install autoresearch/.muse/skills/autoresearch --scope user
+git clone https://github.com/Minokun/autoresearch-swarm.git
+muse skills install autoresearch-swarm/.muse/skills/autoresearch --scope user
 # 或 ./scripts/install.sh --muse --global
 ```
 
@@ -510,7 +510,7 @@ autoresearch/
 ## 常见问题
 
 **Q：这个 Fork 和上游 `uditgoenka/autoresearch` 有什么区别？**
-A：`Minokun/autoresearch` 的 `main` 分支新增了默认开启的 **Tri-Mode Swarm 引擎**（`references/swarm-protocol.md`、`scripts/swarm-ctl.mjs`）、`/autoresearch:rsi`（4 门禁审计、SHA256 不可变锁、成对 sealed holdout 评测、SIM/CRSI 记忆、7 项反 Goodhart Critic 与 Promotion Brief）、原生 **Google Antigravity**（`antigravity-plugin/`）、**DeepSeek Harness**（`dsh-plugin/`）与 **Devin**（`devin-plugin/`）插件及四宿主完整对齐的运行时护栏、linked-worktree **Claude Code Agent Teams** 适配、确定性 Node CLI（`swarm-ctl.mjs` / `rsi-gate.mjs` / `assert-eval.mjs` / `eval-tsv.mjs` / `blind-judge.mjs` / `fork-select.mjs` / `learnings.mjs`）、`Confirm-Seeds:` 多种子防过拟合确认以及中文产品优化规范（`product-optimization-zh.md`）。原库对照分支保留在 `upstream-master`。
+A：`Minokun/autoresearch-swarm` 的 `main` 分支新增了默认开启的 **Tri-Mode Swarm 引擎**（`references/swarm-protocol.md`、`scripts/swarm-ctl.mjs`）、`/autoresearch:rsi`（4 门禁审计、SHA256 不可变锁、成对 sealed holdout 评测、SIM/CRSI 记忆、7 项反 Goodhart Critic 与 Promotion Brief）、原生 **Google Antigravity**（`antigravity-plugin/`）、**DeepSeek Harness**（`dsh-plugin/`）与 **Devin**（`devin-plugin/`）插件及四宿主完整对齐的运行时护栏、linked-worktree **Claude Code Agent Teams** 适配、确定性 Node CLI（`swarm-ctl.mjs` / `rsi-gate.mjs` / `assert-eval.mjs` / `eval-tsv.mjs` / `blind-judge.mjs` / `fork-select.mjs` / `learnings.mjs`）、`Confirm-Seeds:` 多种子防过拟合确认以及中文产品优化规范（`product-optimization-zh.md`）。原库对照分支保留在 `upstream-master`。
 
 **Q：如果克隆本仓库，怎么对比或同步上游原库更新？**
 A：默认分支 `main` 为本 Fork 的正式维护版本；`upstream-master` 镜像上游 `uditgoenka/autoresearch` 的 `master` 分支，可直接通过 `git diff upstream-master..main` 对比差异或按需 `cherry-pick`。
@@ -534,6 +534,6 @@ A：需要。修改源目录后请运行 `./scripts/transform.sh` 同步到 `ant
 
 <div align="center">
 
-*由 [`Minokun/autoresearch`](https://github.com/Minokun/autoresearch) (`main`) 持续维护 · 原库对照分支：`upstream-master`*
+*由 [`Minokun/autoresearch-swarm`](https://github.com/Minokun/autoresearch-swarm) (`main`) 持续维护 · 原库对照分支：`upstream-master`*
 
 </div>

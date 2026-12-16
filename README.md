@@ -2,7 +2,7 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
-# Autoresearch (`Minokun/autoresearch`)
+# Autoresearch (`Minokun/autoresearch-swarm`)
 
 **Turn [Google Antigravity](antigravity-plugin/), [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [DeepSeek Harness (DSH)](dsh-plugin/), [Devin](devin-plugin/), [OpenCode](https://opencode.ai), [OpenAI Codex](https://developers.openai.com/codex), [pi](https://github.com/earendil-works/pi-coding-agent), or Muse into a relentless autonomous improvement & RSI engine.**
 
@@ -15,7 +15,7 @@ Actively maintained fork of [uditgoenka/autoresearch](https://github.com/uditgoe
 [![OpenCode](https://img.shields.io/badge/OpenCode-Skill-purple)](https://opencode.ai)
 [![Codex](https://img.shields.io/badge/Codex-Skill-green?logo=openai&logoColor=white)](https://developers.openai.com/codex)
 [![pi](https://img.shields.io/badge/pi-Extension-teal)](https://github.com/earendil-works/pi-coding-agent)
-[![Version](https://img.shields.io/badge/version-2.3.11-blue.svg)](https://github.com/Minokun/autoresearch/releases)
+[![Version](https://img.shields.io/badge/version-2.3.11-blue.svg)](https://github.com/Minokun/autoresearch-swarm/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Based on](https://img.shields.io/badge/Based_on-Karpathy's_Autoresearch-orange)](https://github.com/karpathy/autoresearch)
 
@@ -76,7 +76,7 @@ Actively maintained fork of [uditgoenka/autoresearch](https://github.com/uditgoe
 
 ## What's New in This Fork (`v2.3.11`)
 
-This fork (`main` branch on `Minokun/autoresearch`; upstream reference tracked on `upstream-master`) ships `v2.3.11` **Lossless Lightweight Product-Decision Lane, Symmetric `reason` Wiring & Blind-Judge Materiality Fix**, building on `v2.3.10` (`v3.1`) Domain Anti-Goodhart & Morning Auditor, `v2.3.09` (`v3`) Research Charter & Empirical Discovery, `v2.3.08` Repo-Aware Deep Triage, `v2.3.07` Token Subtraction, `v2.3.06` deduplication/memory/guardrail hardening, the Default-ON Tri-Mode Swarm engine, and production RSI/CRSI control plane:
+This fork (`main` branch on `Minokun/autoresearch-swarm`; upstream reference tracked on `upstream-master`) ships `v2.3.11` **Lossless Lightweight Product-Decision Lane, Symmetric `reason` Wiring & Blind-Judge Materiality Fix**, building on `v2.3.10` (`v3.1`) Domain Anti-Goodhart & Morning Auditor, `v2.3.09` (`v3`) Research Charter & Empirical Discovery, `v2.3.08` Repo-Aware Deep Triage, `v2.3.07` Token Subtraction, `v2.3.06` deduplication/memory/guardrail hardening, the Default-ON Tri-Mode Swarm engine, and production RSI/CRSI control plane:
 
 1. **`v2.3.11` (`v3.1.1`) Lossless Lightweight Product-Decision Lane, Symmetric `reason` Wiring & Blind-Judge Fix**
    - **Focused Counter-Prior-First `improve --depth shallow` (`improve.md`)**: executes serially per Auto-Scale Guard (`[swarm] auto-serial`) with Iter 1 independent external `WebSearch` *before* Axis 1 (codebase UX/sleeping-assets/contracts) and Axis 2 (unit-economics/anti-leakage/guardrails) to block confirmation bias, enforces CJK-fair line/item caps (`<= 120` non-empty lines in one `research-findings.md`), skips redundant `Setup` prompts once `Goal`/`ICP` are grounded, exits cleanly via shallow saturation (`iter >= 4`), halts `--chain reason` with `status: "USER_INTERRUPT"` on conflict escalation, and passes downstream `reason` args at handoff instead of colliding with `improve`'s CLI.
@@ -288,12 +288,12 @@ See [guide/hooks.md](guide/hooks.md) for full reference. Release preparation and
 
 ### Google Antigravity
 
-Clone `Minokun/autoresearch` and symlink the native `antigravity-plugin` directory into `~/.gemini/config/plugins/autoresearch`:
+Clone `Minokun/autoresearch-swarm` and symlink the native `antigravity-plugin` directory into `~/.gemini/config/plugins/autoresearch`:
 
 ```bash
-git clone https://github.com/Minokun/autoresearch.git
+git clone https://github.com/Minokun/autoresearch-swarm.git
 mkdir -p ~/.gemini/config/plugins
-ln -sfn "$(pwd)/autoresearch/antigravity-plugin" ~/.gemini/config/plugins/autoresearch
+ln -sfn "$(pwd)/autoresearch-swarm/antigravity-plugin" ~/.gemini/config/plugins/autoresearch
 agy plugin list
 ```
 
@@ -303,8 +303,8 @@ You should see `autoresearch (enabled, 2.3.11-agy.1)` with 1 skill and 1 hook gr
 
 **Guided installer (recommended):**
 ```bash
-git clone https://github.com/Minokun/autoresearch.git
-cd autoresearch
+git clone https://github.com/Minokun/autoresearch-swarm.git
+cd autoresearch-swarm
 ./scripts/install.sh --dsh --global
 ```
 
@@ -322,8 +322,8 @@ Then enable the **0-LLM-tool** Cordis guard plugin in your DSH profile `cordis.p
 
 **Guided installer (CLI / Desktop, global or project-local):**
 ```bash
-git clone https://github.com/Minokun/autoresearch.git
-cd autoresearch
+git clone https://github.com/Minokun/autoresearch-swarm.git
+cd autoresearch-swarm
 ./scripts/install.sh --devin --global   # or --local for project .devin/
 ```
 
@@ -334,7 +334,7 @@ cd autoresearch
 **Option A — npx install (recommended):**
 
 ```bash
-npx skills add Minokun/autoresearch
+npx skills add Minokun/autoresearch-swarm
 ```
 
 All 15 commands are available after restarting Claude Code.
@@ -342,7 +342,7 @@ All 15 commands are available after restarting Claude Code.
 **Option B — Plugin install:**
 
 ```
-/plugin marketplace add Minokun/autoresearch
+/plugin marketplace add Minokun/autoresearch-swarm
 /plugin install autoresearch@autoresearch
 ```
 
@@ -357,25 +357,25 @@ Run `/reload-plugins` to activate. No need to uninstall or re-clone.
 
 **Option C — Manual copy:**
 ```bash
-git clone https://github.com/Minokun/autoresearch.git
+git clone https://github.com/Minokun/autoresearch-swarm.git
 
 # Copy skill + subcommands to your project
-cp -r autoresearch/.claude/skills/autoresearch .claude/skills/autoresearch
-cp -r autoresearch/.claude/commands/autoresearch .claude/commands/autoresearch
-cp autoresearch/.claude/commands/autoresearch.md .claude/commands/autoresearch.md
+cp -r autoresearch-swarm/.claude/skills/autoresearch .claude/skills/autoresearch
+cp -r autoresearch-swarm/.claude/commands/autoresearch .claude/commands/autoresearch
+cp autoresearch-swarm/.claude/commands/autoresearch.md .claude/commands/autoresearch.md
 ```
 
 Or install globally:
 ```bash
-cp -r autoresearch/.claude/skills/autoresearch ~/.claude/skills/autoresearch
-cp -r autoresearch/.claude/commands/autoresearch ~/.claude/commands/autoresearch
-cp autoresearch/.claude/commands/autoresearch.md ~/.claude/commands/autoresearch.md
+cp -r autoresearch-swarm/.claude/skills/autoresearch ~/.claude/skills/autoresearch
+cp -r autoresearch-swarm/.claude/commands/autoresearch ~/.claude/commands/autoresearch
+cp autoresearch-swarm/.claude/commands/autoresearch.md ~/.claude/commands/autoresearch.md
 ```
 
 **Option D — Guided installer:**
 ```bash
-git clone https://github.com/Minokun/autoresearch.git
-cd autoresearch
+git clone https://github.com/Minokun/autoresearch-swarm.git
+cd autoresearch-swarm
 ./scripts/install.sh --claude --global
 ```
 
@@ -383,23 +383,23 @@ cd autoresearch
 
 **Option A — Guided installer (recommended):**
 ```bash
-git clone https://github.com/Minokun/autoresearch.git
-cd autoresearch
+git clone https://github.com/Minokun/autoresearch-swarm.git
+cd autoresearch-swarm
 ./scripts/install.sh --opencode --global
 ```
 
 **Option B — Manual copy:**
 ```bash
-git clone https://github.com/Minokun/autoresearch.git
+git clone https://github.com/Minokun/autoresearch-swarm.git
 
-cp -r autoresearch/.opencode/skills/autoresearch .opencode/skills/autoresearch
-cp autoresearch/.opencode/commands/autoresearch*.md .opencode/commands/
+cp -r autoresearch-swarm/.opencode/skills/autoresearch .opencode/skills/autoresearch
+cp autoresearch-swarm/.opencode/commands/autoresearch*.md .opencode/commands/
 ```
 
 Or globally:
 ```bash
-cp -r autoresearch/.opencode/skills/autoresearch ~/.config/opencode/skills/autoresearch
-cp autoresearch/.opencode/commands/autoresearch*.md ~/.config/opencode/commands/
+cp -r autoresearch-swarm/.opencode/skills/autoresearch ~/.config/opencode/skills/autoresearch
+cp autoresearch-swarm/.opencode/commands/autoresearch*.md ~/.config/opencode/commands/
 ```
 
 > All 15 commands available as `/autoresearch_rsi`, `/autoresearch_debug`, `/autoresearch_fix`, `/autoresearch_improve`, etc.
@@ -408,15 +408,15 @@ cp autoresearch/.opencode/commands/autoresearch*.md ~/.config/opencode/commands/
 
 **Option A — Guided installer (recommended):**
 ```bash
-git clone https://github.com/Minokun/autoresearch.git
-cd autoresearch
+git clone https://github.com/Minokun/autoresearch-swarm.git
+cd autoresearch-swarm
 ./scripts/install.sh --codex --global
 ```
 
 **Option B — Manual copy:**
 ```bash
-git clone https://github.com/Minokun/autoresearch.git
-cp -r autoresearch/.agents/skills/autoresearch ~/.codex/skills/autoresearch
+git clone https://github.com/Minokun/autoresearch-swarm.git
+cp -r autoresearch-swarm/.agents/skills/autoresearch ~/.codex/skills/autoresearch
 ```
 
 > Invoke via `$autoresearch` mention syntax. Subcommands are keywords: `$autoresearch rsi`, `$autoresearch plan`, `$autoresearch debug`, `$autoresearch evals`, etc.
@@ -426,14 +426,14 @@ cp -r autoresearch/.agents/skills/autoresearch ~/.codex/skills/autoresearch
 
 **Option A — Guided installer (recommended):**
 ```bash
-git clone https://github.com/Minokun/autoresearch.git
-cd autoresearch
+git clone https://github.com/Minokun/autoresearch-swarm.git
+cd autoresearch-swarm
 ./scripts/install.sh --pi --global
 ```
 
 **Option B — pi package install:**
 ```bash
-pi install git:github.com/Minokun/autoresearch
+pi install git:github.com/Minokun/autoresearch-swarm
 ```
 
 **Option C — Try without installing:**
@@ -448,21 +448,21 @@ pi -e ./pi-extension
 
 **Option A — Guided installer (recommended):**
 ```bash
-git clone https://github.com/Minokun/autoresearch.git
-cd autoresearch
+git clone https://github.com/Minokun/autoresearch-swarm.git
+cd autoresearch-swarm
 ./scripts/install.sh --muse --global
 ```
 
 **Option B — Manual install with the Muse CLI:**
 ```bash
-git clone https://github.com/Minokun/autoresearch.git
-muse skills install autoresearch/.muse/skills/autoresearch --scope user
+git clone https://github.com/Minokun/autoresearch-swarm.git
+muse skills install autoresearch-swarm/.muse/skills/autoresearch --scope user
 ```
 
 Or project-local, so every Muse session in that project picks it up. Run it from your project folder:
 ```bash
 cd /path/to/your-project
-bash /path/to/autoresearch/scripts/install.sh --muse --local
+bash /path/to/autoresearch-swarm/scripts/install.sh --muse --local
 ```
 
 > Invoke by asking Muse to use the autoresearch skill with a subcommand keyword: `autoresearch rsi`, `autoresearch plan`, `autoresearch debug`, `autoresearch fix`, etc.
@@ -926,7 +926,7 @@ autoresearch/
 ## FAQ
 
 **Q: How does this fork differ from `uditgoenka/autoresearch`?**
-A: `main` on `Minokun/autoresearch` adds the Default-ON **Tri-Mode Swarm Engine** (`references/swarm-protocol.md`, `scripts/swarm-ctl.mjs`), `/autoresearch:rsi` (4-Gate readiness audit, SHA256 verifier/holdout lock, paired sealed holdout comparison, SIM/CRSI memory, 7-point Anti-Goodhart Critic, and Promotion Brief), native plugins and runtime guardrails for **Google Antigravity** (`antigravity-plugin/`), **DeepSeek Harness** (`dsh-plugin/`), and **Devin** (`devin-plugin/`) alongside linked-worktree **Claude Code Agent Teams** (full 4-host `eval-guard` parity), deterministic CLI helpers (`swarm-ctl.mjs`, `rsi-gate.mjs`, `assert-eval.mjs`, `eval-tsv.mjs`, `blind-judge.mjs`, `fork-select.mjs`, `learnings.mjs` with `[CORRECTION]` & BM25 metabolism), `Confirm-Seeds:` multi-seed confirmation, and Chinese product optimization (`product-optimization-zh.md`). The untouched upstream reference is mirrored on `upstream-master`.
+A: `main` on `Minokun/autoresearch-swarm` adds the Default-ON **Tri-Mode Swarm Engine** (`references/swarm-protocol.md`, `scripts/swarm-ctl.mjs`), `/autoresearch:rsi` (4-Gate readiness audit, SHA256 verifier/holdout lock, paired sealed holdout comparison, SIM/CRSI memory, 7-point Anti-Goodhart Critic, and Promotion Brief), native plugins and runtime guardrails for **Google Antigravity** (`antigravity-plugin/`), **DeepSeek Harness** (`dsh-plugin/`), and **Devin** (`devin-plugin/`) alongside linked-worktree **Claude Code Agent Teams** (full 4-host `eval-guard` parity), deterministic CLI helpers (`swarm-ctl.mjs`, `rsi-gate.mjs`, `assert-eval.mjs`, `eval-tsv.mjs`, `blind-judge.mjs`, `fork-select.mjs`, `learnings.mjs` with `[CORRECTION]` & BM25 metabolism), `Confirm-Seeds:` multi-seed confirmation, and Chinese product optimization (`product-optimization-zh.md`). The untouched upstream reference is mirrored on `upstream-master`.
 
 **Q: How do I sync updates from upstream if I clone this repo?**
 A: `main` is the maintained default branch. `upstream-master` mirrors `uditgoenka/autoresearch` `master` for easy diffing (`git diff upstream-master..main`) or cherry-picking upstream fixes.
@@ -947,7 +947,7 @@ A: Every looping command ships with a sensible default (e.g., `/autoresearch` de
 A: Point it at any `*-results.tsv` file from a previous run. It runs `scripts/eval-tsv.mjs` to report trends, plateau detection, cross-run diffs, and recommendations. Use `--evals-interval N` during a live run to get checkpoint reports without interrupting the loop.
 
 **Q: Does this work with DeepSeek Harness (DSH), Devin, OpenCode, Codex, pi, and Muse?**
-A: Yes. Run `./scripts/install.sh --dsh --global`, `--devin --global`, `--opencode --global`, `--codex --global`, `--pi --global`, or `--muse --global` (or install via `pi install git:github.com/Minokun/autoresearch`). All 15 commands are synced across every distribution.
+A: Yes. Run `./scripts/install.sh --dsh --global`, `--devin --global`, `--opencode --global`, `--codex --global`, `--pi --global`, or `--muse --global` (or install via `pi install git:github.com/Minokun/autoresearch-swarm`). All 15 commands are synced across every distribution.
 
 **Q: How do I stop the loop?**
 A: `Ctrl+C` or add `Iterations: N` to your inline config. Experiments commit before or on verified keep, and failures auto-revert cleanly.
@@ -959,7 +959,7 @@ A: A structured file emitted by `plan`, `probe`, `reason`, `improve`, `rsi`, and
 
 ## Contributing
 
-Contributions welcome! Please target the `main` branch when opening PRs on `Minokun/autoresearch`. See [CONTRIBUTING.md](CONTRIBUTING.md) for general guidelines.
+Contributions welcome! Please target the `main` branch when opening PRs on `Minokun/autoresearch-swarm`. See [CONTRIBUTING.md](CONTRIBUTING.md) for general guidelines.
 
 If you edit skills, commands, references, or scripts under `.claude/`, run `./scripts/transform.sh` and the test suite (`tests/test-orchestrator.sh`, `tests/test-rsi.sh`, `tests/test-antigravity.sh`) so all distributions stay in sync.
 
@@ -983,6 +983,6 @@ MIT — see [LICENSE](LICENSE).
 
 <div align="center">
 
-*Maintained on [`Minokun/autoresearch`](https://github.com/Minokun/autoresearch) (`main`) · Upstream reference tracked on `upstream-master`*
+*Maintained on [`Minokun/autoresearch-swarm`](https://github.com/Minokun/autoresearch-swarm) (`main`) · Upstream reference tracked on `upstream-master`*
 
 </div>
