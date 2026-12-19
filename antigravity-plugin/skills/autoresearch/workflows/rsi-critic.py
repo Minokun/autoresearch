@@ -168,17 +168,45 @@ else:
                 verifier_blocks.append(f"### `{rel_path}` (sha256: `{actual_sha}`)\n```text\n{content}\n```")
             except OSError:
                 pass
-    expected_items_sha = manifest.get("incumbent_items_sha")
     run_dir_rel = manifest.get("run_dir")
-    if expected_items_sha and run_dir_rel:
-        items_rel = f"{str(run_dir_rel).rstrip('/')}/incumbent_items.json"
-        items_abs = os.path.join(repo_root, items_rel)
-        actual_items_sha = None
-        if os.path.isfile(items_abs):
-            with open(items_abs, "rb") as ivf:
-                actual_items_sha = hashlib.sha256(ivf.read()).hexdigest()
-        if actual_items_sha != expected_items_sha:
-            tampered_files.append({"path": items_rel, "expected": expected_items_sha, "actual": actual_items_sha})
+    if run_dir_rel:
+        for sha_key, fname in (
+            ("incumbent_items_sha", "incumbent_items.json"),
+            ("prev_incumbent_items_sha", "prev_incumbent_items.json"),
+            ("last_rejected_items_sha", "last_rejected_items.json"),
+            ("regret_streaks_sha", "regret-streaks.json"),
+        ):
+            expected_items_sha = manifest.get(sha_key)
+            if not expected_items_sha:
+                continue
+            items_rel = f"{str(run_dir_rel).rstrip('/')}/{fname}"
+            items_abs = os.path.join(repo_root, items_rel)
+            actual_items_sha = None
+            if os.path.isfile(items_abs):
+                with open(items_abs, "rb") as ivf:
+                    actual_items_sha = hashlib.sha256(ivf.read()).hexdigest()
+            if actual_items_sha != expected_items_sha:
+                tampered_files.append({"path": items_rel, "expected": expected_items_sha, "actual": actual_items_sha})
+        if manifest.get("pending_items_tx") is not None:
+            tampered_files.append({
+                "path": f"{str(run_dir_rel).rstrip('/')}/rsi-manifest.json",
+                "expected": None,
+                "actual": "pending-tx-unrecovered",
+            })
+    regret_excerpt = "_No regret-digest.json recorded._"
+    if run_dir_rel:
+        regret_abs = os.path.join(repo_root, str(run_dir_rel).rstrip("/"), "regret-digest.json")
+        if os.path.isfile(regret_abs):
+            try:
+                with open(regret_abs, "r", encoding="utf-8") as rf:
+                    regret_doc = json.load(rf)
+                if int(regret_doc.get("rubric_epoch", 1)) == int(manifest.get("rubric_epoch", 1)):
+                    compact_regret = json.dumps(regret_doc, separators=(",", ":"), ensure_ascii=False)
+                    if len(compact_regret) > 800:
+                        compact_regret = compact_regret[:797] + "..."
+                    regret_excerpt = compact_regret
+            except (OSError, ValueError, TypeError):
+                pass
     verifier_integrity_ok = len(tampered_files) == 0
     verifier_section = "\n\n".join(verifier_blocks) if verifier_blocks else "_No locked evaluator files recorded._"
 
@@ -331,6 +359,11 @@ Return your audit strictly matching the JSON schema via finish.
 - SIM Truncated: {sim_truncated}
 ```json
 {sim_excerpt}
+```
+
+## Directional Regret Digest (<= 200 tok)
+```json
+{regret_excerpt}
 ```
 
 ## Experiment Ledger (rsi-results.tsv tail)

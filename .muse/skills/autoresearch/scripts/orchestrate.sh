@@ -710,6 +710,8 @@ walk(repoRoot, 0);
 
 // Git metadata (read-only, safe in non-git dirs)
 let isGitRepo = false;
+let currentBranch = null;
+let onResearchBranch = false;
 let dirtyCount = 0;
 let recentCommits = [];
 try {
@@ -721,6 +723,18 @@ try {
   }).trim();
   if (inside === 'true') {
     isGitRepo = true;
+    try {
+      currentBranch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+        cwd: repoRoot,
+        timeout: 2000,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim() || null;
+      onResearchBranch = Boolean(currentBranch && /^(?:research|rsi)\//.test(currentBranch));
+    } catch {
+      currentBranch = null;
+      onResearchBranch = false;
+    }
     try {
       const st = execFileSync('git', ['status', '--porcelain'], {
         cwd: repoRoot,
@@ -754,6 +768,7 @@ const evalRe = /(eval|bench|backtest|metric|score|verify|strategy|factor|alpha|q
 const holdoutRe = /(holdout|oos|out[-_]?of[-]?sample|walk[-_]?forward|validation|val[-_]?split|confirm[-_]?split)/i;
 const testFileRe = /(^|\/)(test|spec)s?(\/|$)|(\.|_)(test|spec)\.[a-z0-9]+$|^test_.*\.[a-z0-9]+$/i;
 const quantDomainRe = /(quant|backtest|strategy|factor|alpha|sharpe|calmar|drawdown|portfolio|model|train|ranking|retrieval|benchmark|eval|prompt|量化|回测|策略|因子|夏普|卡玛|回撤|模型|算法|检索|排序)/i;
+const productGoalRe = /(转化率|用户转化|付费转化|留存|复购|拉新|裂变|召回|定价|套餐|会员|付费墙|落地页|新手引导|引导流程|注册转化|结账|支付流程|增长|漏斗|产品方案|prd|icp|conversion|onboarding|pricing|checkout|funnel|retention|activation|signup|paywall|landing\s*page|growth|\bux\b)/i;
 
 const hasReadme = scannedPaths.some(p => /^readme(\.[^/]+)?$/i.test(p));
 const milestoneDocs = scannedPaths.filter(p => milestoneRe.test(p)).slice(0, 5);
@@ -817,6 +832,10 @@ if (fs.existsSync(arDir)) {
   }
 }
 
+const goalHasQuantMl = quantDomainRe.test(g);
+const goalIsProductGrowth = productGoalRe.test(g) && !goalHasQuantMl;
+const repoHasQuantMl = scannedPaths.some(p => !IGNORE_EXT_RE.test(p) && !LOCK_FILE_RE.test(p) && quantDomainRe.test(p));
+
 const goalSignals = {
   explicit_rsi: /(^|[^a-z0-9_])rsi([^a-z0-9_]|$)|(自我进化|递归改进|递归自改进|模块自迭代|模块提升闭环)/i.test(g),
   open_ended_elevation: classifyHint === 'evolve-system',
@@ -827,18 +846,19 @@ const goalSignals = {
   fix: classifyHint === 'fix-broken' || /(fix|bug|error|crash|broken|fail|debug|修复|报错|异常|崩溃|故障)/i.test(g),
   security: classifyHint === 'harden' || /(security|vuln|audit|owasp|cve|harden|安全|漏洞|审计|鉴权)/i.test(g),
   ship: classifyHint === 'ship-ready' || /(ship|release|deploy|publish|发布|上线|部署)/i.test(g),
-  quant_or_ml_domain: quantDomainRe.test(g) || scannedPaths.some(p => !IGNORE_EXT_RE.test(p) && !LOCK_FILE_RE.test(p) && quantDomainRe.test(p)),
+  product_growth_goal: goalIsProductGrowth,
+  quant_or_ml_domain: goalHasQuantMl || (!goalIsProductGrowth && repoHasQuantMl),
 };
 
 const rsiReasons = [];
 if (goalSignals.explicit_rsi) rsiReasons.push('explicit_rsi_goal');
 if (classifyHint === 'discover-system' && goalSignals.quant_or_ml_domain) rsiReasons.push('empirical_discovery_quant_ml');
 if (goalSignals.quant_or_ml_domain) rsiReasons.push('high_overfit_quant_ml_domain');
-if (evalOrBacktestFiles.length > 0 && ['evolve-system', 'optimize-metric', 'rsi-improve', 'explore', 'what-to-build'].includes(classifyHint)) {
+if (!goalIsProductGrowth && evalOrBacktestFiles.length > 0 && ['evolve-system', 'optimize-metric', 'rsi-improve', 'explore', 'what-to-build'].includes(classifyHint)) {
   rsiReasons.push('existing_eval_or_backtest_harness');
 }
-if (simModules.length > 0) rsiReasons.push('existing_sim_lineage');
-if (classifyHint === 'evolve-system' && (milestoneDocs.length > 0 || testFilesCount > 0)) {
+if (!goalIsProductGrowth && simModules.length > 0) rsiReasons.push('existing_sim_lineage');
+if (!goalIsProductGrowth && classifyHint === 'evolve-system' && (milestoneDocs.length > 0 || testFilesCount > 0)) {
   rsiReasons.push('multi_stage_system_evolution');
 }
 
@@ -853,10 +873,10 @@ switch (classifyHint) {
     suggestedPipeline = rsiRecommended ? ['discover', 'reason', 'plan', 'rsi'] : ['discover', 'plan', 'classic'];
     break;
   case 'evolve-system':
-    suggestedPipeline = rsiRecommended ? ['discover', 'reason', 'plan', 'rsi'] : ['improve', 'reason', 'plan', 'classic'];
+    suggestedPipeline = rsiRecommended ? ['discover', 'reason', 'plan', 'rsi'] : (goalIsProductGrowth ? ['improve', 'reason'] : ['improve', 'reason', 'plan', 'classic']);
     break;
   case 'optimize-metric':
-    suggestedPipeline = rsiRecommended ? ['plan', 'rsi'] : ['plan', 'classic', 'evals'];
+    suggestedPipeline = rsiRecommended ? ['plan', 'rsi'] : (goalIsProductGrowth ? ['improve', 'reason'] : ['plan', 'classic', 'evals']);
     break;
   case 'fix-broken':
     suggestedPipeline = ['debug', 'fix', 'regression'];
@@ -871,7 +891,7 @@ switch (classifyHint) {
     suggestedPipeline = ['plan', 'debug', 'fix', 'regression'];
     break;
   case 'what-to-build':
-    suggestedPipeline = rsiRecommended ? ['discover', 'plan', 'rsi'] : ['improve'];
+    suggestedPipeline = rsiRecommended ? ['discover', 'plan', 'rsi'] : (goalIsProductGrowth ? ['improve', 'reason'] : ['improve']);
     break;
   case 'decide-design':
     suggestedPipeline = ['reason'];
@@ -880,7 +900,7 @@ switch (classifyHint) {
     suggestedPipeline = ['learn'];
     break;
   default:
-    suggestedPipeline = ['probe', 'scenario', 'plan'];
+    suggestedPipeline = goalIsProductGrowth ? ['improve', 'reason'] : ['probe', 'scenario', 'plan'];
     break;
 }
 
@@ -889,6 +909,8 @@ const out = {
   goal_signals: goalSignals,
   repo_signals: {
     is_git_repo: isGitRepo,
+    current_branch: currentBranch,
+    on_research_branch: onResearchBranch,
     dirty_count: dirtyCount,
     recent_commits: recentCommits,
     has_readme: hasReadme,
@@ -904,7 +926,7 @@ const out = {
       latest_handoff: latestHandoff,
     },
   },
-  discovery_mode: (classifyHint === 'discover-system' || (rsiRecommended && evalOrBacktestFiles.length > 0)) ? 'discover' : 'improve',
+  discovery_mode: (!goalIsProductGrowth && (classifyHint === 'discover-system' || (rsiRecommended && evalOrBacktestFiles.length > 0))) ? 'discover' : 'improve',
   rsi_elevation: {
     recommended: rsiRecommended,
     reasons: rsiReasons,
@@ -917,9 +939,162 @@ console.log(pretty ? JSON.stringify(out, null, 2) : JSON.stringify(out));
 NODE
 }
 
+# ---------------------------------------------------------------------------
+# closeout-check: read-only branch, dirty-worktree, holdout & LEARNINGS hygiene check.
+# Usage: orchestrate.sh closeout-check [repo_root] [--run-dir <dir>] [--pretty]
+# ---------------------------------------------------------------------------
+closeout-check() {
+  local repo_root="."
+  local run_dir=""
+  local pretty="0"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --run-dir)
+        run_dir="${2:-}"
+        shift 2
+        ;;
+      --run-dir=*)
+        run_dir="${1#--run-dir=}"
+        shift
+        ;;
+      --pretty)
+        pretty="1"
+        shift
+        ;;
+      *)
+        if [[ "$repo_root" == "." ]]; then
+          repo_root="$1"
+        fi
+        shift
+        ;;
+    esac
+  done
+  if [[ "${AR_PRETTY_JSON:-0}" == "1" ]]; then
+    pretty="1"
+  fi
+  if [[ ! -d "$repo_root" ]]; then
+    echo "ERROR: repo_root does not exist: $repo_root" >&2
+    return 2
+  fi
+
+  node - "$repo_root" "$run_dir" "$pretty" <<'NODE'
+const fs = require('fs');
+const path = require('path');
+const { execFileSync } = require('child_process');
+
+const [repoRootRaw, runDirRaw, prettyFlag] = process.argv.slice(2);
+const repoRoot = path.resolve(repoRootRaw);
+const pretty = prettyFlag === '1';
+
+let isGitRepo = false;
+let currentBranch = null;
+let onResearchBranch = false;
+let dirtyTrackedCount = 0;
+let dirtyNonAutoresearchCount = 0;
+
+try {
+  const inside = execFileSync('git', ['rev-parse', '--is-inside-work-tree'], {
+    cwd: repoRoot,
+    timeout: 2000,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+  }).trim();
+  if (inside === 'true') {
+    isGitRepo = true;
+    try {
+      currentBranch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+        cwd: repoRoot,
+        timeout: 2000,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim() || null;
+      onResearchBranch = Boolean(currentBranch && /^(?:research|rsi)\//.test(currentBranch));
+    } catch {}
+    try {
+      const st = execFileSync('git', ['status', '--porcelain'], {
+        cwd: repoRoot,
+        timeout: 2000,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      for (const line of st.split('\n')) {
+        if (!line) continue;
+        const code = line.slice(0, 2);
+        const filePart = line.slice(3).trim();
+        const norm = filePart.includes(' -> ') ? filePart.split(' -> ').pop().trim() : filePart;
+        if (code !== '??') dirtyTrackedCount += 1;
+        if (norm !== 'autoresearch' && !norm.startsWith('autoresearch/')) {
+          dirtyNonAutoresearchCount += 1;
+        }
+      }
+    } catch {}
+  }
+} catch {}
+
+const learningsPath = path.join(repoRoot, 'autoresearch', 'LEARNINGS.md');
+const hasLearnings = fs.existsSync(learningsPath);
+const runDirSlug = runDirRaw ? path.basename(runDirRaw.replace(/\/+$/, '')) : null;
+let learningsReferencedRun = null;
+if (runDirSlug) {
+  if (hasLearnings) {
+    try {
+      const text = fs.readFileSync(learningsPath, 'utf8');
+      learningsReferencedRun = text.includes(runDirSlug);
+    } catch {
+      learningsReferencedRun = false;
+    }
+  } else {
+    learningsReferencedRun = false;
+  }
+}
+
+const degradedHoldouts = [];
+const holdoutPath = path.join(repoRoot, 'autoresearch', 'holdout-ledger.json');
+if (fs.existsSync(holdoutPath)) {
+  try {
+    const hl = JSON.parse(fs.readFileSync(holdoutPath, 'utf8'));
+    for (const [hid, entry] of Object.entries((hl && hl.holdouts) || {})) {
+      if (entry && (entry.degraded === true || Number(entry.opens_count || 0) >= 2)) {
+        degradedHoldouts.push({ holdout_id: hid, opens_count: Number(entry.opens_count || 0) });
+      }
+    }
+  } catch {}
+}
+
+const warnings = [];
+if (onResearchBranch && dirtyNonAutoresearchCount > 0) {
+  warnings.push(`on_research_branch_with_dirty_worktree: branch '${currentBranch}' has ${dirtyNonAutoresearchCount} uncommitted non-autoresearch file(s); return to main or commit/cherry-pick before continuing product work`);
+} else if (onResearchBranch) {
+  warnings.push(`on_research_branch: still checked out on '${currentBranch}'; switch back to main before starting a new phase or product work`);
+}
+if (degradedHoldouts.length > 0) {
+  warnings.push(`degraded_holdouts_present: ${degradedHoldouts.map(h => `${h.holdout_id}(opens=${h.opens_count})`).join(', ')} — do NOT label these as single-shot sealed holdouts`);
+}
+if (runDirSlug && learningsReferencedRun === false) {
+  warnings.push(`learnings_not_updated_for_run: '${runDirSlug}' not yet recorded in autoresearch/LEARNINGS.md`);
+}
+
+const out = {
+  ok: warnings.length === 0,
+  is_git_repo: isGitRepo,
+  current_branch: currentBranch,
+  on_research_branch: onResearchBranch,
+  dirty_tracked_count: dirtyTrackedCount,
+  dirty_non_autoresearch_count: dirtyNonAutoresearchCount,
+  has_learnings: hasLearnings,
+  ...(runDirSlug ? { run_dir_slug: runDirSlug, learnings_referenced_run: learningsReferencedRun } : {}),
+  degraded_holdouts: degradedHoldouts,
+  warnings,
+};
+
+console.log(pretty ? JSON.stringify(out, null, 2) : JSON.stringify(out));
+NODE
+}
+
 case "${1:-}" in
   classify)               shift; classify               "$@" ;;
   triage)                 shift; triage                 "$@" ;;
+  closeout-check)         shift; closeout-check         "$@" ;;
   next-hop)               shift; next-hop               "$@" ;;
   units)                  shift; units                  "$@" ;;
   plateau)                shift; plateau                "$@" ;;
@@ -927,5 +1102,5 @@ case "${1:-}" in
   verdict)                shift; verdict                "$@" ;;
   validate-state)         shift; validate-state         "$@" ;;
   screen-state-predicate) shift; screen-state-predicate "$@" ;;
-  *) echo "usage: $0 {classify|triage|next-hop|units|plateau|screen-cmd|verdict|validate-state|screen-state-predicate}" >&2; exit 64 ;;
+  *) echo "usage: $0 {classify|triage|closeout-check|next-hop|units|plateau|screen-cmd|verdict|validate-state|screen-state-predicate}" >&2; exit 64 ;;
 esac

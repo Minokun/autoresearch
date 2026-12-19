@@ -31,7 +31,7 @@ for f in SKILL.md autoresearch.md rsi.md plan.md debug.md fix.md security.md shi
   scenario.md predict.md learn.md reason.md probe.md improve.md evals.md regression.md \
   references/algorithm-experiment-protocol.md references/product-optimization-zh.md \
   references/knowledge-loop.md references/rsi-critic-protocol.md references/swarm-protocol.md \
-  workflows/fork-and-flush.py workflows/multi-seed-confirm.py workflows/rsi-critic.py \
+  workflows/fork-and-flush.py workflows/multi-seed-confirm.py workflows/rsi-critic.py workflows/reason-round.py \
   scripts/orchestrate.sh scripts/score-regression.sh scripts/eval-tsv.mjs scripts/blind-judge.mjs \
   scripts/fork-select.mjs scripts/learnings.mjs scripts/rsi-gate.mjs scripts/swarm-ctl.mjs scripts/assert-eval.mjs; do
   [[ -f "$SKILL_DIR/$f" ]] && pass "skill file exists: $f" || fail "missing skill file: $f"
@@ -633,6 +633,10 @@ assert_eq '{"decision":"allow"}' "$OUT" "agy eval-guard run_command: allows cano
 # Phase 2 A1: eval-amendments.json & privileged subcommands / inline bypasses
 AGY_EA_W=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$AGY_BASH_WS\",\"toolCall\":{\"name\":\"write_file\",\"args\":{\"Path\":\"$AGY_BASH_WS/autoresearch/rsi-ab/eval-amendments.json\",\"Content\":\"{}\"}}}")
 assert_contains '"decision":"deny"' "$AGY_EA_W" "agy eval-guard write_file: denies hand-editing eval-amendments.json"
+for cp_file in prev_incumbent_items.json last_rejected_items.json regret-digest.json regret-streaks.json; do
+  AGY_CP_W=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$AGY_BASH_WS\",\"toolCall\":{\"name\":\"write_file\",\"args\":{\"Path\":\"$AGY_BASH_WS/autoresearch/rsi-ab/$cp_file\",\"Content\":\"{}\"}}}")
+  assert_contains '"decision":"deny"' "$AGY_CP_W" "agy eval-guard write_file: denies hand-editing $cp_file"
+done
 OUT=$(run_agy_cmd "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" amend --manifest m apply --id A-001 --reason ok")
 assert_contains '"decision":"ask"' "$OUT" "agy eval-guard run_command: asks on amend --manifest m apply"
 OUT=$(run_agy_cmd "./scripts/rsi-gate.mjs amend apply --manifest m --id A-001 --reason ok")
@@ -655,6 +659,106 @@ AGY_SIB3=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$AGY_BASH_WS\",\"toolCall\":{\"
 assert_contains '"decision":"deny"' "$AGY_SIB3" "agy eval-guard write_file: denies sibling rsi-other/rsi-manifest.json"
 AGY_SIB4=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$AGY_BASH_WS\",\"toolCall\":{\"name\":\"write_file\",\"args\":{\"Path\":\"$AGY_BASH_WS/autoresearch/rsi-other/stage-ledger.json\",\"Content\":\"{}\"}}}")
 assert_contains '"decision":"deny"' "$AGY_SIB4" "agy eval-guard write_file: denies sibling rsi-other/stage-ledger.json"
+
+# Batch 2: repairs/ write-deny, repairs/**/*.patch read-deny, git alias/config/patch Layer 2
+mkdir -p "$AGY_BASH_WS/autoresearch/rsi-ab/repairs" "$AGY_BASH_WS/src/repairs"
+printf 'diff --git a/src/a.js b/src/a.js\n' > "$AGY_BASH_WS/autoresearch/rsi-ab/repairs/tok.patch"
+printf '{"token":"tok"}\n' > "$AGY_BASH_WS/autoresearch/rsi-ab/repairs/tok.json"
+for rep_w in "autoresearch/rsi-ab/repairs/tok.json" "autoresearch/rsi-ab/repairs/tok.patch" "autoresearch/rsi-other/repairs/tok.json"; do
+  AGY_RW=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$AGY_BASH_WS\",\"toolCall\":{\"name\":\"write_file\",\"args\":{\"Path\":\"$AGY_BASH_WS/$rep_w\",\"Content\":\"x\"}}}")
+  assert_contains '"decision":"deny"' "$AGY_RW" "agy eval-guard write_file: denies $rep_w"
+done
+AGY_RR=$(run_hook "eval-guard.cjs" "{\"cwd\":\"$AGY_BASH_WS\",\"toolCall\":{\"name\":\"read_file\",\"args\":{\"Path\":\"$AGY_BASH_WS/autoresearch/rsi-ab/repairs/tok.patch\"}}}")
+assert_contains '"decision":"deny"' "$AGY_RR" "agy eval-guard read_file: denies repairs/tok.patch"
+assert_contains '"decision":"deny"' "$(run_agy_cmd "cat < autoresearch/rsi-ab/repairs/tok.patch")" "agy run_command: denies redirect read of repairs/tok.patch"
+assert_contains '"decision":"deny"' "$(run_agy_cmd "node -e \"console.log('repairs/tok.patch')\"")" "agy run_command: denies inline node referencing repairs/tok.patch"
+assert_contains '"decision":"deny"' "$(run_agy_cmd "python3 -c \"p='repairs/tok.patch'; print(p)\"")" "agy run_command: denies inline python3 referencing repairs/tok.patch"
+assert_contains '"decision":"deny"' "$(run_agy_cmd "patch -p1 -i autoresearch/rsi-ab/repairs/tok.patch")" "agy run_command: denies patch -i repairs/tok.patch"
+assert_contains '"decision":"deny"' "$(run_agy_cmd "gpatch -p1 -i autoresearch/rsi-ab/repairs/tok.patch")" "agy run_command: denies gpatch -i repairs/tok.patch"
+assert_contains '"decision":"deny"' "$(run_agy_cmd "git apply autoresearch/rsi-ab/repairs/tok.patch")" "agy run_command: denies git apply repairs/tok.patch"
+assert_contains '"decision":"deny"' "$(run_agy_cmd "git -c alias.ap=apply ap autoresearch/rsi-ab/repairs/tok.patch")" "agy run_command: denies git -c alias.ap=apply"
+assert_contains '"decision":"deny"' "$(run_agy_cmd "git -calias.ap=apply ap autoresearch/rsi-ab/repairs/tok.patch")" "agy run_command: denies bundled git -calias.ap=apply"
+assert_contains '"decision":"deny"' "$(run_agy_cmd "git --config-env=alias.ap=X ap autoresearch/rsi-ab/repairs/tok.patch")" "agy run_command: denies git --config-env=alias.ap=X"
+assert_contains '"decision":"deny"' "$(run_agy_cmd "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.ap GIT_CONFIG_VALUE_0=apply git ap autoresearch/rsi-ab/repairs/tok.patch")" "agy run_command: denies GIT_CONFIG_COUNT with git"
+assert_contains '"decision":"deny"' "$(run_agy_cmd "git config alias.ap apply")" "agy run_command: denies git config alias.ap write"
+assert_contains '"decision":"deny"' "$(run_agy_cmd "git -c alias.ap='!cat' ap autoresearch/rsi-ab/repairs/tok.patch")" "agy run_command: denies git shell alias !cat on repairs/tok.patch"
+assert_contains '"decision":"deny"' "$(run_agy_cmd "git foo autoresearch/rsi-ab/repairs/tok.patch")" "agy run_command: denies unknown git subcommand reading repairs/tok.patch"
+assert_eq '{"decision":"allow"}' "$(run_agy_cmd "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" repair-checkout --manifest autoresearch/rsi-ab/rsi-manifest.json --token tok")" "agy run_command: allows canonical rsi-gate.mjs repair-checkout"
+assert_eq '{"decision":"allow"}' "$(run_hook "eval-guard.cjs" "{\"cwd\":\"$AGY_BASH_WS\",\"toolCall\":{\"name\":\"write_file\",\"args\":{\"Path\":\"$AGY_BASH_WS/src/repairs/foo.js\",\"Content\":\"ok\"}}}")" "agy eval-guard write_file: allows src/repairs/foo.js"
+
+# P0-2: read-only inline Node allowlist, POSIX §2.2.3 escapes, quote parity, fallback writes, scope/lexer denies
+assert_eq '{"decision":"allow"}' "$(run_agy_cmd "node -e 'fs.readFileSync(\"scripts/rsi-gate.mjs\",\"utf8\").split(\"\\n\").filter((l,i)=>i>0&&l.includes(\"distillation_hint\")).map(l=>l.replace(\"a\",\"b\")).slice(0,5)'")" "agy P0-2 allow (sq): pure readFileSync chain"
+assert_eq '{"decision":"allow"}' "$(run_agy_cmd "node -e \"fs.readFileSync('scripts/rsi-gate.mjs','utf8').split('\n').filter((l,i)=>i>0&&l.includes('distillation_hint')).map(l=>l.replace('a','b')).slice(0,5)\"")" "agy P0-2 allow (dq): pure readFileSync chain"
+assert_eq '{"decision":"allow"}' "$(run_agy_cmd "node -e \"const fs=require('fs'); fs.readFileSync('scripts/rsi-gate.mjs','utf8').split('\n').filter((l,i)=>i>0&&l.includes('distillation_hint')).map(l=>l.replace('a','b')).slice(0,5)\"")" "agy P0-2 allow (dq w/ require): pure readFileSync chain"
+assert_eq '{"decision":"allow"}' "$(run_agy_cmd "node -e \"path.join('scripts','rsi-gate.mjs')\"")" "agy P0-2 allow (dq): path.join"
+assert_eq '{"decision":"allow"}' "$(run_agy_cmd "node -e 'path.join(\"scripts\",\"rsi-gate.mjs\")'")" "agy P0-2 allow (sq): path.join"
+assert_eq '{"decision":"allow"}' "$(run_agy_cmd "node -e \"path.posix.join('scripts','rsi-gate.mjs')\"")" "agy P0-2 allow (dq): path.posix.join"
+assert_eq '{"decision":"allow"}' "$(run_agy_cmd "node -e 'path.posix.join(\"scripts\",\"rsi-gate.mjs\")'")" "agy P0-2 allow (sq): path.posix.join"
+assert_eq '{"decision":"allow"}' "$(run_agy_cmd "node -e \"fs.readFileSync('eval/verify.mjs',{encoding:'utf8'})\"")" "agy P0-2 allow (dq): readFileSync {encoding:'utf8'}"
+assert_eq '{"decision":"allow"}' "$(run_agy_cmd "node -e 'fs.readFileSync(\"eval/verify.mjs\",{encoding:\"utf8\"})'")" "agy P0-2 allow (sq): readFileSync {encoding:'utf8'}"
+assert_eq '{"decision":"allow"}' "$(run_agy_cmd "python3 -c 'open(\"eval/verify.mjs\",\"r\")'")" "agy P0-2 allow: python3 read-only open"
+
+assert_contains '"decision":"deny"' "$(run_agy_cmd "node -e \"console.log('\x72epairs/tok.patch')\"")" "agy P0-2 escape deny (dq): \\x72epairs/tok.patch"
+assert_contains '"decision":"deny"' "$(run_agy_cmd "node -e \"console.log('\u0068oldout/a.json')\"")" "agy P0-2 escape deny (dq): \\u0068oldout/a.json"
+assert_contains '"decision":"deny"' "$(run_agy_cmd "node -e \"console.log(\\\"\u{72}epairs/tok.patch\\\")\"")" "agy P0-2 escape deny (dq): \\u{72}epairs/tok.patch"
+assert_contains '"decision":"deny"' "$(run_agy_cmd "node -e \"console.log(\\\"\162epairs/tok.patch\\\")\"")" "agy P0-2 escape deny (dq): \\162epairs/tok.patch"
+assert_contains '"decision":"deny"' "$(run_agy_cmd "node -e 'console.log(\"\" + \"repairs/tok.patch\")'")" "agy P0-2 quote-parity deny: empty concat"
+assert_contains '"decision":"deny"' "$(run_agy_cmd "node -e 'console.log(\"a\".replace(\"a\",\"\") + \"repairs/tok.patch\")'")" "agy P0-2 quote-parity deny: replace empty concat"
+assert_contains '"decision":"deny"' "$(run_agy_cmd "node -e 'console.log(\"h\\oldout/a.json\")'")" "agy P0-2 escape deny: identity h\\oldout"
+assert_contains '"decision":"deny"' "$(run_agy_cmd "node -e 'console.log(\"r\\epairs/tok.patch\")'")" "agy P0-2 escape deny: identity r\\epairs"
+assert_contains '"decision":"deny"' "$(run_agy_cmd $'node -e \'console.log("rep\\\nairs/tok.patch")\'')" "agy P0-2 escape deny: line-continuation LF"
+assert_contains '"decision":"deny"' "$(run_agy_cmd $'node -e \'console.log("rep\\\r\nairs/tok.patch")\'')" "agy P0-2 escape deny: line-continuation CRLF"
+assert_contains '"decision":"deny"' "$(run_agy_cmd "node -e 'console.log(\"\\0\")'")" "agy P0-2 escape deny: null byte \\0"
+assert_contains '"decision":"deny"' "$(run_agy_cmd "node -e 'console.log(\"\\u{110000}\")'")" "agy P0-2 escape deny: out-of-range \\u{110000}"
+assert_contains '"decision":"deny"' "$(run_agy_cmd "node -e \"path.join('repairs','tok.patch')\"")" "agy P0-2 path deny: path.join('repairs','tok.patch')"
+assert_contains '"decision":"deny"' "$(run_agy_cmd "python3 -c 'r\"repairs\\tok.patch\"'")" "agy P0-2 rawNorm deny: python raw repairs\\tok.patch"
+assert_contains '"decision":"deny"' "$(run_agy_cmd "node -e \"import { link } from 'fs'; link('x','repairs/a')\"")" "agy P0-2 fallback write deny: ESM import link repairs/a"
+
+for p02_bad in \
+  "node -e \"const fs=require('fs'); fs.readFileSync('scripts/rsi-gate.mjs',{flag:'w'})\"" \
+  "node -e \"const fs=require('fs'); fs.readFileSync('scripts/rsi-gate.mjs',{encoding:'invalid'})\"" \
+  "node -e \"const fs=require('fs'); const _ = (Buffer) => 1; Buffer.from('scripts/rsi-gate.mjs')\"" \
+  "node -e \"const fs=require('fs'); const Buffer = Buffer; fs.readFileSync('scripts/rsi-gate.mjs','utf8')\"" \
+  "node -e \"const fs=require('fs'); const x = fs.readFileSync('scripts/rsi-gate.mjs','utf8'); x . constructor\"" \
+  "node -e \"const fs=require('fs'); ''['constructor']; fs.readFileSync('scripts/rsi-gate.mjs','utf8')\"" \
+  "node -e \"const fs=require('fs'); { const x = 1; } console.log(x); fs.readFileSync('scripts/rsi-gate.mjs','utf8')\"" \
+  "node -e \"const fs=require('fs'); /['\\\"]/.test('scripts/rsi-gate.mjs')\"" \
+  "node -e \"const fs=require('fs'); fetch('scripts/rsi-gate.mjs')\"" \
+  "node -e \"const fs=require('fs'); WebSocket('scripts/rsi-gate.mjs')\"" \
+  "node --import 'data:text/javascript,import(\"./scripts/rsi-gate.mjs\")'" \
+  "python3 -c 'open(\"rsi-manifest.json\",\"w\")'"; do
+  assert_contains '"decision":"deny"' "$(run_agy_cmd "$p02_bad")" "agy P0-2 scope/lexer deny: $p02_bad"
+done
+AGY_HINT_OUT=$(run_agy_cmd "node -e \"const fs=require('fs'); fetch('scripts/rsi-gate.mjs')\"")
+assert_contains '\.includes\(\)/\.slice\(\)' "$AGY_HINT_OUT" "agy P0-2 deny hint: .includes()/.slice()"
+assert_contains '\.at\(i\)' "$AGY_HINT_OUT" "agy P0-2 deny hint: .at(i)"
+assert_contains "sed -n 'a,bp'" "$AGY_HINT_OUT" "agy P0-2 deny hint: sed -n 'a,bp'"
+assert_contains 'read_file' "$AGY_HINT_OUT" "agy P0-2 deny hint: read_file"
+
+AGY_NOMAN_WS=$(mktemp -d /tmp/agy-noman-XXXXXX)
+mkdir -p "$AGY_NOMAN_WS/autoresearch/plan-p02" "$AGY_NOMAN_WS/data"
+touch "$AGY_NOMAN_WS/autoresearch/plan-p02/.ar-active"
+for p02_fb in \
+  "node -e \"import { link } from 'fs'; link('x','data/test_labels.json')\"" \
+  "node -e \"f.mkdir('data/test_labels.json')\"" \
+  "node -e \"f.mkdtemp('data/test_labels.json')\"" \
+  "node -e \"f.open('data/test_labels.json',1)\"" \
+  "node -e \"f.write('data/test_labels.json','x')\"" \
+  "node -e \"f.writev('data/test_labels.json',[])\"" \
+  "node -e \"f.promises.open('data/test_labels.json','w')\"" \
+  "node -e 'f[\"write\"+\"FileSync\"](\"data/test_labels.json\",\"x\")'" \
+  "node -e \"const k='wri'+'teFileSync'; const fn=f[k]; fn('data/test_labels.json','x')\"" \
+  "node -e \"fs.removeSync('data/test_labels.json')\"" \
+  "node -e \"fs.createWriteStream('data/test_labels.json')\"" \
+  "node -e \"fs.cp('a','data/test_labels.json')\"" \
+  "node -e 'child_process.execSync(\"echo x > data/test_labels.json\")'" \
+  "node -e \"process.getBuiltinModule('child_'+'process')['exec'+'Sync']('echo x > data/test_labels.json')\"" \
+  "python3 -c 'import os; os.open(\"data/test_labels.json\", 0)'" \
+  "python3 -c 'open(\"data/test_labels.json\", mode=\"w\")'"; do
+  AGY_FB_PAYLOAD=$(node -e 'console.log(JSON.stringify({cwd:process.argv[1],toolCall:{name:"run_command",args:{CommandLine:process.argv[2]}}}))' "$AGY_NOMAN_WS" "$p02_fb")
+  assert_contains '"decision":"ask"' "$(run_hook "eval-guard.cjs" "$AGY_FB_PAYLOAD")" "agy P0-2 fallback write ask: $p02_fb"
+done
+rm -rf "$AGY_NOMAN_WS"
 
 # Boundary-breaking & anti-conservatism synced protocol markers
 (grep -q "Axis Ω" "$PLUGIN_DIR/commands/autoresearch/discover.md" 2>/dev/null || grep -q "Axis Ω" "$SKILL_DIR/discover.md") \
@@ -711,6 +815,34 @@ if (!txt.includes("Confirm: 1/6 passed") || !txt.includes("[PROXY_DRIFT]")) proc
   || fail "eval-tsv.mjs Confirm drift metrics failed"
 
 rm -rf "$AGY_BASH_WS"
+
+# reason-round.py workflow syntax, provenance wiring, lightweight mode & host-fence stripping
+python3 -c '
+import ast, sys
+p = sys.argv[1]
+with open(p, "r", encoding="utf-8") as fh:
+    compile(fh.read(), p, "exec", ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+' "$SKILL_DIR/workflows/reason-round.py" \
+  && grep -q -- '--require-provenance' "$SKILL_DIR/workflows/reason-round.py" \
+  && grep -q -- '--votes-dir' "$SKILL_DIR/workflows/reason-round.py" \
+  && grep -q -- 'lightweight' "$SKILL_DIR/workflows/reason-round.py" \
+  && grep -q -- 'judges_only' "$SKILL_DIR/workflows/reason-round.py" \
+  && pass "antigravity reason-round.py compiles cleanly and wires provenance, lightweight, and judges_only modes" \
+  || fail "antigravity reason-round.py syntax or wiring check failed"
+
+grep -q 'workflows/reason-round.py' "$SKILL_DIR/reason.md" \
+  && grep -q -- '--lightweight' "$SKILL_DIR/reason.md" \
+  && ! grep -q 'workflows/reason-round.py' "$REPO_ROOT/claude-plugin/commands/autoresearch/reason.md" \
+  && pass "reason.md includes workflows/reason-round.py on antigravity and strips host fence on claude-plugin" \
+  || fail "reason.md host-fence or --lightweight check failed"
+
+grep -q 'full denominator' "$SKILL_DIR/discover.md" \
+  && grep -q 'holdout record' "$SKILL_DIR/discover.md" \
+  && grep -q 'closeout-check' "$SKILL_DIR/discover.md" \
+  && grep -q 'closeout-check' "$SKILL_DIR/references/staged-research-protocol.md" \
+  && grep -q 'closeout-check' "$SKILL_DIR/rsi.md" \
+  && pass "discover/staged-research/rsi wire full-denominator check, holdout record, and closeout-check" \
+  || fail "discover/staged-research/rsi missing denominator/holdout/closeout checks"
 
 rm -rf "$TMP_SCRIPTS"
 

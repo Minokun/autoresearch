@@ -36,6 +36,37 @@ function relativePath(cwd, absPath) {
   }
 }
 
+function readRegretInfo(runDir) {
+  try {
+    const dp = path.join(runDir, 'regret-digest.json');
+    if (!fs.existsSync(dp)) return null;
+    const d = JSON.parse(fs.readFileSync(dp, 'utf8'));
+    const c = d && typeof d.counts === 'object' ? d.counts : null;
+    if (!c) return null;
+    const r = Number(c.regressed) || 0;
+    const g = (Number(c.bounded_count) > 0 || Number(c.unsolved_gap) > 0 || Number(c.mastered) > 0)
+      ? String(Number(c.unsolved_gap) || 0)
+      : 'na';
+    const m = Number(c.mastered) || 0;
+    const pin = Number(c.pinned) || 0;
+    const src = String(d.source || 'none');
+    return { r, tag: `regret=R:${r}(${src})/G:${g}/M:${m}(pin:${pin})` };
+  } catch {
+    return null;
+  }
+}
+
+function isRunActiveForAlert(runDir) {
+  try {
+    const mp = path.join(runDir, 'rsi-manifest.json');
+    if (!fs.existsSync(mp)) return false;
+    const m = JSON.parse(fs.readFileSync(mp, 'utf8'));
+    return m?.status !== 'closed' && !m?.closed_at;
+  } catch {
+    return false;
+  }
+}
+
 try {
   if (!isEnabled(HOOK_NAME)) process.exit(0);
 
@@ -47,8 +78,18 @@ try {
   const state = loadSessionState(stdin);
   const iterationCount = incrementCounter(stdin, 'iterationCount');
 
-  // Throttle: only inject every 5th prompt
-  if (iterationCount % 5 !== 0) {
+  const cwd = process.cwd();
+  const earlyTsvPath = findRecentTsv(cwd, 30);
+  const earlyRegret = earlyTsvPath ? readRegretInfo(path.dirname(earlyTsvPath)) : null;
+  const bypassThrottle = Boolean(
+    earlyTsvPath &&
+    earlyRegret &&
+    earlyRegret.r > 0 &&
+    isRunActiveForAlert(path.dirname(earlyTsvPath))
+  );
+
+  // Throttle: only inject every 5th prompt (unless active run has R > 0 regressions)
+  if (!bypassThrottle && iterationCount % 5 !== 0) {
     log('iteration-context', { action: 'skip', iterationCount });
     process.exit(0);
   }
@@ -58,8 +99,7 @@ try {
   freshState.lastContextInjection = Date.now();
   saveSessionState(stdin, freshState);
 
-  const cwd = process.cwd();
-  const tsvPath = findRecentTsv(cwd, 30);
+  const tsvPath = earlyTsvPath;
 
   if (!tsvPath) {
     log('iteration-context', { action: 'skip', iterationCount, reason: 'no-tsv' });
@@ -107,6 +147,10 @@ try {
       const stones = Array.isArray(st?.stones) ? st.stones : [];
       if (stones.length > 0) text += `\nstepping_stones=${stones.length}`;
     } catch { /* ignore */ }
+  }
+  if (earlyRegret) {
+    text += `\n${earlyRegret.tag}`;
+    if (earlyRegret.r > 0) text += ' | ACTION=FIX_REGRESSIONS';
   }
 
   log('iteration-context', { action: 'inject', iterationCount, tsvRows: tsv.total });

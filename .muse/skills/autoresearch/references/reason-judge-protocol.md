@@ -12,12 +12,15 @@ Round N:
   6. Winner becomes incumbent for round N+1
 ```
 
-## Agent Isolation Rules
+## Agent Isolation & Provenance Rules
 
-- Each agent (Author-A, Critic, Author-B, Synthesizer, Judges) runs COLD START — never simulate all 5 roles in one shared conversation when subagent delegation is available (`invoke_subagent` in Antigravity / `Agent` in Claude Code)
+- Each agent (Author-A, Critic, Author-B, Synthesizer, Judges) runs COLD START — never simulate all 5 roles in one shared conversation when subagent or workflow delegation is available (`run_workflow` `workflows/reason-round.py` in Antigravity / `Agent` in Claude Code)
+- **Zero-Polling & Zero-Fabrication Invariant**: When dispatching async subagents, yield the turn with zero further tool calls until all replies arrive. NEVER self-write an unreturned subagent's candidate/critique or pre-fill judge votes before arrival.
 - No shared session state between agents — prevents sycophancy
 - Agents receive ONLY: task description + relevant candidate(s) + critique
-- Use `node scripts/blind-judge.mjs prepare --cand Candidate-A=... --out-mapping <mapping.json> --out-packet <packet.md>` (or `<candidates.json>`) to generate randomized labels (`Label-X`, `Label-Y`, `Label-Z`) and packet Markdown in one command, and `node scripts/blind-judge.mjs tally <mapping.json> <votes.json> [--append-tsv <reason-results.tsv> --round N --convergence-count K]` to de-anonymize, count votes, and append TSV deterministically
+- Use `node scripts/blind-judge.mjs prepare --cand Candidate-A=... --out-mapping <mapping.json> --out-packet <packet.md>` to generate randomized labels (`Label-X`, `Label-Y`, `Label-Z`), `prepared_at`, and `packet_sha256` in one command; collect per-judge vote files (`r{N}-judge-{j}.json`) and tally with `node scripts/blind-judge.mjs tally <mapping.json> --votes-dir <run_dir> --round N --expected-judges K --require-provenance [--append-tsv <reason-results.tsv> --convergence-count C]` so missing judges, backdated/future timestamps, or packet mismatches fail closed
+- **Provenance Tiers & Fallback Logging**: workflow-executed rounds stamp `"provenance_tier": "workflow_verified"` and `"judge_source": "antigravity-run-workflow"` with nullable runtime `"conversation_id"` (`null` when runtime does not expose one) plus `"conversation_id_source": "runtime" | "unavailable"` — never synthesize placeholder IDs like `workflow-judge-N`. On explicit `run_workflow` fallback, log `[reason] fallback: <err>`, record `"provenance_tier": "degraded_manual"` in `r{N}-provenance.json`, and require `"judge_source": "manual-subagent-fallback"` plus a real non-empty `"conversation_id"` per judge vote (`--require-provenance` rejects empty/missing `conversation_id` on `manual-subagent-fallback` and rejects any `/^workflow-judge-\d+$/i`).
+- **Lightweight Track (`--lightweight`, default for non-measurable `improve` PRDs)**: Run 1 cold-start pass (`Author-A → Code-Verifying Adversarial Critic → Targeted Revision addressing [BLOCKING] issues`) without multi-round 3-judge voting or Mode B Swarm unless explicitly overridden.
 - Judges MUST compare and rank — "all are good" is not a valid verdict
 
 ## Scope Anchor & Side-Findings Isolation
@@ -29,8 +32,8 @@ Round N:
 ## Critic Protocol
 
 The critic MUST:
-1. Tag every weakness `[BLOCKING]` (architectural flaw, security bypass, false claim, broken test contract within `Scope Anchor`, OR **Defensive Value Erosion** under `Domain: product` / `core_differentiators[]` where a verified core differentiator is buried/omitted merely to dodge overclaim risk instead of using honest dual-track framing) or `[MINOR]` (editorial phrasing, line-number nit, or minor formatting)
-2. Identify at least 3 concrete weaknesses in Round 1; in Round ≥2, report `0 [BLOCKING]` honestly when only `[MINOR]` polish remains
+1. Tag every weakness `[BLOCKING]` or `[MINOR]`. Genuine blocker classes remain eligible every round: correctness/concurrency/data-loss/auth/security flaws, broken test/API contracts, factual `file:line` contradictions, anti-leakage/Goodhart/split-integrity flaws, `Scope Anchor` omissions, and **Defensive Value Erosion** (under `Domain: product` / `core_differentiators[]`, where a verified core differentiator is buried/omitted merely to dodge overclaim risk instead of using honest dual-track framing). `[MINOR]` covers editorial phrasing, naming/doc nits, line-number nits, minor formatting, or speculative micro-optimizations.
+2. Identify at least 3 concrete weaknesses in Round 1; in Round ≥2, report `0 [BLOCKING]` honestly when only `[MINOR]` polish remains. For Round ≥3, **forbid** promoting pure polish/naming/doc nits or speculative micro-optimizations to `[BLOCKING]`, and require concrete falsifiable failure evidence (`file:line` + failure/repro trace for `software`/`security`; metric/math/split counterexample for `research`; constraint/capability/data citation for `product`/`business`/`content`) — else demote to `minor_issues` (`[MINOR]`). Keep `min_score_delta = 3` and `--require-provenance` untouched.
 3. Provide concrete evidence for each weakness and suggest what a superior candidate would do differently for `[BLOCKING]` items
 4. Tag any unbacktested executable/quantitative/algorithmic rule addition or modification introduced during debate as `[UNVERIFIED_RULE_DELTA]` requiring mandatory post-debate parity verification
 5. Rate candidate on domain-specific criteria (1-10 scale)

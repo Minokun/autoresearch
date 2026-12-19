@@ -1,7 +1,7 @@
 ---
 name: autoresearch_plan
 description: "Convert a goal into validated Scope, Metric, Direction, Verify config"
-argument-hint: "[Goal: <text>] [--chain <targets>]"
+argument-hint: "[Goal: <text>] [--chain <targets>] [--skip-contract-probe]"
 disable-model-invocation: true
 ---
 
@@ -12,6 +12,7 @@ EXECUTE IMMEDIATELY.
 Extract from $ARGUMENTS:
 - `Goal:` — text after keyword, or full $ARGUMENTS if no keyword
 - `--chain <targets>` — comma-separated downstream commands
+- `--skip-contract-probe` — explicit user override to allow `--chain` auto-advance past `CONTRACT_PROBE_BLOCKED` (records `contract_probe.overridden: true`)
 - `--<subcommand>` — chain shorthand
 
 Remaining text = goal description.
@@ -21,7 +22,7 @@ Remaining text = goal description.
 If invoked with an upstream `handoff.json` (from `improve`, `reason`, `probe`, or Orchestrator, or via `--from-improve`):
 1. Read `findings[]`, `selected_direction` (from `reason`), and any `experiment_seed` entries (if multiple candidates exist, ask user which seed/direction to plan via `ctx.ui`).
 2. If `experiment_seed.measurable == false` → do NOT fabricate a proxy metric; advise routing via `experiment_seed.recommended_route` (e.g. `reason`, `probe`, or `build-feature` TDD ladder) and exit cleanly unless user overrides.
-3. If `experiment_seed.measurable == true` or `selected_direction` is concrete → pre-fill `Goal`, `Scope`, `Metric`, `Direction`, `Guard`, `Confirm`, and `Holdout` hints from upstream, skip redundant `Setup` questions, and jump directly to `Verify` derivation + `screen-cmd` + dry-run.
+3. If `experiment_seed.measurable == true` or `selected_direction` is concrete → pre-fill `Goal`, `Scope`, `Metric`, `Direction`, `Guard`, `Confirm`, and `Holdout` hints from upstream and skip redundant `Setup` questions. Do **not** bypass Phase 0.5 on external boundaries unless upstream `handoff.json` already records `contract_probe.status === "VERIFIED"` (or `oracle_audit.live_parity_status === "LIVE_PARITY_VERIFIED"` from `discover`) for the same target surface/version/schema; only when upstream verification matches (or Phase 0.5 is `NOT_APPLICABLE`) jump directly to `Verify` derivation + `screen-cmd` + dry-run.
 
 ## Setup (if Goal missing)
 
@@ -35,6 +36,19 @@ If Goal provided → skip.
 Before executing any auto-discovered repository test, lint, or benchmark command:
 1. **Safety Screen First**: run `bash <skill_dir>/scripts/orchestrate.sh screen-cmd "<cmd>"` BEFORE probing or running any discovered command; refuse immediately on `refuse`.
 2. **Headroom Check (Pass-Rate Only)**: verify `baseline < 100%` headroom ONLY when optimizing a pass-rate or coverage metric. Never reject a 100%-passing test suite on latency, throughput, memory, or other behavior-preserving optimization goals (where 100% pass rate serves as the `Guard`).
+
+## Phase 0.5: Read-Only External Contract Probe
+
+- **Trigger**: Run whenever the goal touches an external CLI, live/prod DB, cloud auth/API, or physical hardware. For pure local deterministic tasks, mark `contract_probe.status = "NOT_APPLICABLE"`.
+- **Run Directory**: Create `autoresearch/plan-{YYMMDD}-{HHMM}/` whenever Phase 0.5 runs or `--chain` is set (matching `discover`, `reason`, and `rsi`).
+- **Two-Layer Read-Only Contract (`scripts/orchestrate.sh` unchanged)**:
+  - *Known limit*: `screen-cmd` blocks backticks (`` ` ``), `$...`, brace expansions, and non-allowlisted remote `postgres://` URLs — not HTTP or SQL verbs.
+  - **Layer 1 (Protocol rules before execution)**:
+    1. **CLI/API**: `--help`, version, list, or `GET` only (forbid `POST`/`PUT`/`PATCH`/`DELETE`, login/token-reset, and write flags); probe pending auth states (`PAT_BATCH_AUTH_PENDING`), browser-launch flags, async delay/pagination, and single-session token exclusivity.
+    2. **Data/DB**: enforce read-only role/mode (`default_transaction_read_only=on` for Postgres; `readonly=1` / `SETTINGS readonly = 1` for ClickHouse), and run `LIMIT 5` / `DESCRIBE` (`DESCRIBE TABLE` in ClickHouse) / `max(date)` comparing offline cache vs live source for column semantics (e.g., early-redemption date overwrite) and freshness lag.
+    3. **Hardware/Cloud**: read device ID, NVS, cloud registration, and reset/boot path before provisioning or OTA edits.
+  - **Layer 2 (`screen-cmd`)**: screen every shell probe via `bash <skill_dir>/scripts/orchestrate.sh screen-cmd "<cmd>"` before running it. Never bypass refusals; on `rc=1`, prefer secret-free MCP/CLI wrappers, else print the exact command for one-shot human run or record `CONTRACT_PROBE_BLOCKED: screen_cmd_refused_needs_human_run`. Never fabricate contracts from docs or training weights.
+- **Record**: Track `contract_probe: { status: "VERIFIED"|"CONTRACT_PROBE_BLOCKED"|"NOT_APPLICABLE", checks: [], unresolved: [], overridden: false }` (setting `overridden: true` only when `--skip-contract-probe` is explicitly passed) and persist it in `<run_dir>/handoff.json`.
 
 ## Phase 1: Analyze Goal
 
@@ -119,6 +133,11 @@ Ask user: "Run this config now, or adjust?"
 
 ## Chain Handoff
 
-If `--chain` set:
-- Write `handoff.json`: `version: "2.1.0"`, `source: "plan"`, `timestamp`, `status: "COMPLETE"`, `recommended_executor` (`"rsi"` | `"classic"`), `rsi_signals` (`[string]`), `config` (`Goal`, `Scope`, `Metric`, `Direction`, `Verify`, optional `Confirm`, `Guard`, `Guard-Metric`, `Holdout`, `Iterations`).
-- Invoke next target via the `autoresearch` skill's Subcommand routing, with the derived config.
+Whenever `--chain` is set **or** Phase 0.5 (`contract_probe`) ran (creating `autoresearch/plan-{YYMMDD}-{HHMM}/` if not already created):
+- Write `<run_dir>/handoff.json`: `version: "2.1.0"`, `source: "plan"`, `timestamp`, `status` (`"COMPLETE"` or `"CONTRACT_PROBE_BLOCKED"`), `contract_probe` (`{ status: "VERIFIED"|"CONTRACT_PROBE_BLOCKED"|"NOT_APPLICABLE", checks: [], unresolved: [], overridden: false }`), `recommended_executor` (`"rsi"` | `"classic"`), `rsi_signals` (`[string]`), `config` (`Goal`, `Scope`, `Metric`, `Direction`, `Verify`, optional `Confirm`, `Guard`, `Guard-Metric`, `Holdout`, `Iterations`).
+- **Hard `--chain` Halt Gate**: On `CONTRACT_PROBE_BLOCKED` (unless `--skip-contract-probe` is explicitly passed, setting `contract_probe.overridden: true`), write `handoff.json.status = "CONTRACT_PROBE_BLOCKED"` (not `"COMPLETE"`), populate `contract_probe.unresolved[]`, and **halt `--chain` auto-advance** until resolved, manually verified, or explicitly overridden via `--skip-contract-probe`.
+- Otherwise, if `--chain` is set, invoke next target via the `autoresearch` skill's Subcommand routing, with the derived config.
+
+## Closeout
+
+Follow `references/knowledge-loop.md`: when `<run_dir>` exists, propose at most `<= 2` concise `autoresearch/LEARNINGS.md` entries (confirm via `ctx.ui` unless `--persist-memory` was passed) and persist approved entries via `node <skill_dir>/scripts/learnings.mjs append autoresearch/LEARNINGS.md --type <VALIDATED|DEAD_END|DECISION|CORRECTION> --source <run_dir> --summary "<text>" [--scope "<glob>"] --resolve-origin`. Inside a git repo when `<run_dir>` exists, run `bash <skill_dir>/scripts/orchestrate.sh closeout-check . --run-dir <run_dir>` and surface any non-empty `warnings[]` before concluding.

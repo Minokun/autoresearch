@@ -454,6 +454,12 @@ execFileSync('git', ['worktree', 'remove', '--force', wtPath], { cwd: repo });
     file_path: path.join(repo, 'autoresearch/rsi-dsh1/eval-amendments.json'),
   });
   assert.equal(amendFileGuard.decision, 'deny', 'DSH must deny direct writes to eval-amendments.json');
+  for (const cpFile of ['prev_incumbent_items.json', 'last_rejected_items.json', 'regret-digest.json', 'regret-streaks.json']) {
+    const cpGuard = await runFor(mainSession, 'write', {
+      file_path: path.join(repo, 'autoresearch/rsi-dsh1', cpFile),
+    });
+    assert.equal(cpGuard.decision, 'deny', `DSH must deny direct writes to ${cpFile}`);
+  }
 
   const rAmendReordered = await runFor(mainSession, 'bash', {
     command: 'node /tmp/copy.mjs amend --manifest m apply --id A-001',
@@ -518,6 +524,135 @@ execFileSync('git', ['worktree', 'remove', '--force', wtPath], { cwd: repo });
     file_path: path.join(repo, 'autoresearch/rsi-other/stage-ledger.json'),
   });
   assert.equal(rSibStage.decision, 'deny', 'DSH must deny sibling rsi-other/stage-ledger.json');
+
+  // Batch 2: repairs/ write-deny, repairs/**/*.patch read-deny, Layer 2 git/patch
+  const runRepDir = path.join(repo, 'autoresearch/rsi-wt1/repairs');
+  fs.mkdirSync(runRepDir, { recursive: true });
+  fs.writeFileSync(path.join(runRepDir, 'tok.patch'), 'diff --git a/src/a.js b/src/a.js\n');
+  fs.writeFileSync(path.join(runRepDir, 'tok.json'), '{"token":"tok"}\n');
+  for (const wPath of [
+    'autoresearch/rsi-wt1/repairs/tok.json',
+    'autoresearch/rsi-wt1/repairs/tok.patch',
+    'autoresearch/rsi-other/repairs/tok.json',
+  ]) {
+    const rw = await runFor(mainSession, 'write', { file_path: path.join(repo, wPath) });
+    assert.equal(rw.decision, 'deny', `DSH must deny write to ${wPath}`);
+  }
+  const rr = await runFor(mainSession, 'read', {
+    file_path: path.join(repo, 'autoresearch/rsi-wt1/repairs/tok.patch'),
+  });
+  assert.equal(rr.decision, 'deny', 'DSH must deny read of repairs/tok.patch');
+  for (const badCmd of [
+    'cat < autoresearch/rsi-wt1/repairs/tok.patch',
+    `node -e "console.log('repairs/tok.patch')"`,
+    `python3 -c "p='repairs/tok.patch'; print(p)"`,
+    'patch -p1 -i autoresearch/rsi-wt1/repairs/tok.patch',
+    'gpatch -p1 -i autoresearch/rsi-wt1/repairs/tok.patch',
+    'git apply autoresearch/rsi-wt1/repairs/tok.patch',
+    'git -c alias.ap=apply ap autoresearch/rsi-wt1/repairs/tok.patch',
+    'git -calias.ap=apply ap autoresearch/rsi-wt1/repairs/tok.patch',
+    'git --config-env=alias.ap=X ap autoresearch/rsi-wt1/repairs/tok.patch',
+    'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.ap GIT_CONFIG_VALUE_0=apply git ap autoresearch/rsi-wt1/repairs/tok.patch',
+    'git config alias.ap apply',
+    `git -c alias.ap='!cat' ap autoresearch/rsi-wt1/repairs/tok.patch`,
+    'git foo autoresearch/rsi-wt1/repairs/tok.patch',
+  ]) {
+    const rb = await runFor(mainSession, 'bash', { command: badCmd });
+    assert.equal(rb.decision, 'deny', `DSH bash must deny: ${badCmd}`);
+  }
+  const okRc = await runFor(mainSession, 'bash', {
+    command: 'node scripts/rsi-gate.mjs repair-checkout --manifest autoresearch/rsi-wt1/rsi-manifest.json --token tok',
+  });
+  assert.equal(okRc.decision, 'allow', 'DSH bash must allow canonical rsi-gate.mjs repair-checkout');
+  const okSrcRep = await runFor(mainSession, 'write', {
+    file_path: path.join(repo, 'src/repairs/foo.js'),
+  });
+  assert.equal(okSrcRep.decision, 'allow', 'DSH must not false-positive src/repairs/foo.js');
+
+  // P0-2: read-only inline Node allowlist, POSIX §2.2.3 escapes, quote parity, fallback writes, scope/lexer denies
+  for (const okCmd of [
+    `node -e 'fs.readFileSync("scripts/rsi-gate.mjs","utf8").split("\\n").filter((l,i)=>i>0&&l.includes("distillation_hint")).map(l=>l.replace("a","b")).slice(0,5)'`,
+    `node -e "fs.readFileSync('scripts/rsi-gate.mjs','utf8').split('\\n').filter((l,i)=>i>0&&l.includes('distillation_hint')).map(l=>l.replace('a','b')).slice(0,5)"`,
+    `node -e "const fs=require('fs'); fs.readFileSync('scripts/rsi-gate.mjs','utf8').split('\\n').filter((l,i)=>i>0&&l.includes('distillation_hint')).map(l=>l.replace('a','b')).slice(0,5)"`,
+    `node -e "path.join('scripts','rsi-gate.mjs')"`,
+    `node -e 'path.join("scripts","rsi-gate.mjs")'`,
+    `node -e "path.posix.join('scripts','rsi-gate.mjs')"`,
+    `node -e 'path.posix.join("scripts","rsi-gate.mjs")'`,
+    `node -e "fs.readFileSync('eval/verify.mjs',{encoding:'utf8'})"`,
+    `node -e 'fs.readFileSync("eval/verify.mjs",{encoding:"utf8"})'`,
+    `python3 -c 'open("eval/verify.mjs","r")'`,
+  ]) {
+    const rOk = await runFor(mainSession, 'bash', { command: okCmd });
+    assert.equal(rOk.decision, 'allow', `DSH P0-2 allow must pass: ${okCmd}`);
+  }
+
+  for (const denyCmd of [
+    `node -e "console.log('\\x72epairs/tok.patch')"`,
+    `node -e "console.log('\\u0068oldout/a.json')"`,
+    `node -e "console.log(\\"\\u{72}epairs/tok.patch\\")"`,
+    `node -e "console.log(\\"\\162epairs/tok.patch\\")"`,
+    `node -e 'console.log("" + "repairs/tok.patch")'`,
+    `node -e 'console.log("a".replace("a","") + "repairs/tok.patch")'`,
+    `node -e 'console.log("h\\oldout/a.json")'`,
+    `node -e 'console.log("r\\epairs/tok.patch")'`,
+    `node -e 'console.log("rep\\\nairs/tok.patch")'`,
+    `node -e 'console.log("rep\\\r\nairs/tok.patch")'`,
+    `node -e 'console.log("\\0")'`,
+    `node -e 'console.log("\\u{110000}")'`,
+    `node -e "path.join('repairs','tok.patch')"`,
+    `python3 -c 'r"repairs\\tok.patch"'`,
+    `node -e "import { link } from 'fs'; link('x','repairs/a')"`,
+    `node -e "const fs=require('fs'); fs.readFileSync('scripts/rsi-gate.mjs',{flag:'w'})"`,
+    `node -e "const fs=require('fs'); fs.readFileSync('scripts/rsi-gate.mjs',{encoding:'invalid'})"`,
+    `node -e "const fs=require('fs'); const _ = (Buffer) => 1; Buffer.from('scripts/rsi-gate.mjs')"`,
+    `node -e "const fs=require('fs'); const Buffer = Buffer; fs.readFileSync('scripts/rsi-gate.mjs','utf8')"`,
+    `node -e "const fs=require('fs'); const x = fs.readFileSync('scripts/rsi-gate.mjs','utf8'); x . constructor"`,
+    `node -e "const fs=require('fs'); ''['constructor']; fs.readFileSync('scripts/rsi-gate.mjs','utf8')"`,
+    `node -e "const fs=require('fs'); { const x = 1; } console.log(x); fs.readFileSync('scripts/rsi-gate.mjs','utf8')"`,
+    `node -e "const fs=require('fs'); /['\\"]/.test('scripts/rsi-gate.mjs')"`,
+    `node -e "const fs=require('fs'); fetch('scripts/rsi-gate.mjs')"`,
+    `node -e "const fs=require('fs'); WebSocket('scripts/rsi-gate.mjs')"`,
+    `node --import 'data:text/javascript,import("./scripts/rsi-gate.mjs")'`,
+    `python3 -c 'open("rsi-manifest.json","w")'`,
+  ]) {
+    const rDeny = await runFor(mainSession, 'bash', { command: denyCmd });
+    assert.equal(rDeny.decision, 'deny', `DSH P0-2 deny must block: ${denyCmd}`);
+  }
+  const rHint = await runFor(mainSession, 'bash', {
+    command: `node -e "const fs=require('fs'); fetch('scripts/rsi-gate.mjs')"`,
+  });
+  assert.match(rHint.denial.reason, /\.includes\(\)\/\.slice\(\)/);
+  assert.match(rHint.denial.reason, /\.at\(i\)/);
+  assert.match(rHint.denial.reason, /sed -n 'a,bp'/);
+  assert.match(rHint.denial.reason, /read_file/);
+
+  const noManDir = path.join(tmpRoot, 'noman-p02');
+  fs.mkdirSync(path.join(noManDir, 'autoresearch/plan-p02'), { recursive: true });
+  fs.mkdirSync(path.join(noManDir, 'data'), { recursive: true });
+  fs.writeFileSync(path.join(noManDir, 'autoresearch/plan-p02/.ar-active'), '');
+  const noManSession = 's-noman-p02';
+  sessionCwds.set(noManSession, noManDir);
+  for (const fbCmd of [
+    `node -e "import { link } from 'fs'; link('x','data/test_labels.json')"`,
+    `node -e "f.mkdir('data/test_labels.json')"`,
+    `node -e "f.mkdtemp('data/test_labels.json')"`,
+    `node -e "f.open('data/test_labels.json',1)"`,
+    `node -e "f.write('data/test_labels.json','x')"`,
+    `node -e "f.writev('data/test_labels.json',[])"`,
+    `node -e "f.promises.open('data/test_labels.json','w')"`,
+    `node -e 'f["write"+"FileSync"]("data/test_labels.json","x")'`,
+    `node -e "const k='wri'+'teFileSync'; const fn=f[k]; fn('data/test_labels.json','x')"`,
+    `node -e "fs.removeSync('data/test_labels.json')"`,
+    `node -e "fs.createWriteStream('data/test_labels.json')"`,
+    `node -e "fs.cp('a','data/test_labels.json')"`,
+    `node -e 'child_process.execSync("echo x > data/test_labels.json")'`,
+    `node -e "process.getBuiltinModule('child_'+'process')['exec'+'Sync']('echo x > data/test_labels.json')"`,
+    `python3 -c 'import os; os.open("data/test_labels.json", 0)'`,
+    `python3 -c 'open("data/test_labels.json", mode="w")'`,
+  ]) {
+    const rFb = await runFor(noManSession, 'bash', { command: fbCmd });
+    assert.equal(rFb.decision, 'ask', `DSH P0-2 fallback write ask (no manifest): ${fbCmd}`);
+  }
 }
 
 console.log('UNIT_OK');

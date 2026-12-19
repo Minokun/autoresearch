@@ -43,6 +43,10 @@ const CONTROL_PLANE_FILES = new Set([
   'research-charter.md',
   'holdout-ledger.json',
   'incumbent_items.json',
+  'prev_incumbent_items.json',
+  'last_rejected_items.json',
+  'regret-digest.json',
+  'regret-streaks.json',
   'eval-amendments.json'
 ]);
 const DEFAULT_PROTECTED_RE = /(^|[\/_-])(holdout|heldout|ground[-_]?truth|golden|eval[-_]?set|test[-_]?labels)([\/._-]|$)/i;
@@ -58,6 +62,10 @@ const SIBLING_CLI_CONTROL_FILES = new Set([
   'stage-ledger.json',
   'holdout-ledger.json',
   'incumbent_items.json',
+  'prev_incumbent_items.json',
+  'last_rejected_items.json',
+  'regret-digest.json',
+  'regret-streaks.json',
   'eval-amendments.json'
 ]);
 
@@ -181,6 +189,16 @@ function normalizeRunDirRel(manifest, manifestRepoRoot) {
   return rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel : toPosix(raw);
 }
 
+function isRepairDirRel(rel) {
+  const norm = toPosix(rel);
+  return norm === 'repairs' || norm.startsWith('repairs/');
+}
+
+function isRepairPatchRel(rel) {
+  const norm = toPosix(rel);
+  return /^repairs\/.*\.patch$/i.test(norm);
+}
+
 function checkRsiManifestGuard(activeDir, cwd, modeOrToolName, targetPath) {
   const manifest = readOpenManifest(activeDir);
   if (!manifest) return null;
@@ -197,13 +215,21 @@ function checkRsiManifestGuard(activeDir, cwd, modeOrToolName, targetPath) {
     ? realpathSafe(targetPath)
     : realpathSafe(path.resolve(cwd, targetPath));
 
-  if (isWrite && isInsideDir(absTarget, absActiveDir)) {
+  if (isInsideDir(absTarget, absActiveDir)) {
     const base = path.basename(absTarget);
-    if (CONTROL_PLANE_FILES.has(base)) {
+    const relInActive = toPosix(path.relative(absActiveDir, absTarget));
+    if (isWrite && (CONTROL_PLANE_FILES.has(base) || isRepairDirRel(relInActive))) {
       return {
         decision: 'deny',
         category: 'control-plane-guard',
-        reason: `Autoresearch RSI control-plane guard: '${base}' is managed exclusively by rsi-gate.mjs / swarm-ctl.mjs and cannot be hand-edited.`
+        reason: `Autoresearch RSI control-plane guard: '${relInActive || base}' is managed exclusively by rsi-gate.mjs / swarm-ctl.mjs and cannot be hand-edited.`
+      };
+    }
+    if (isRead && isRepairPatchRel(relInActive)) {
+      return {
+        decision: 'deny',
+        category: 'repair-patch-read-guard',
+        reason: `Autoresearch RSI repair-patch-read-guard: reading repair patch '${relInActive}' directly is forbidden during an active RSI run; use 'rsi-gate.mjs repair-checkout'.`
       };
     }
   }
@@ -245,6 +271,21 @@ function checkRsiManifestGuard(activeDir, cwd, modeOrToolName, targetPath) {
     if (isRunSim || isPersistentSim || isHoldoutLedger) {
       return { decision: 'allow' };
     }
+    if (runDirRel && relTarget.startsWith(runDirRel + '/') && isRepairPatchRel(relTarget.slice(runDirRel.length + 1))) {
+      return {
+        decision: 'deny',
+        category: 'repair-patch-read-guard',
+        reason: `Autoresearch RSI repair-patch-read-guard: reading repair patch '${relTarget}' directly is forbidden during an active RSI run; use 'rsi-gate.mjs repair-checkout'.`
+      };
+    }
+    const sibReadMatch = relTarget.match(SIBLING_RUN_DIR_RE);
+    if (sibReadMatch && isRepairPatchRel(relTarget.slice(sibReadMatch[0].length))) {
+      return {
+        decision: 'deny',
+        category: 'repair-patch-read-guard',
+        reason: `Autoresearch RSI repair-patch-read-guard: reading repair patch '${relTarget}' directly is forbidden during an active RSI run.`
+      };
+    }
     if (matchesHoldout(relTarget, manifest.holdout_patterns) || (!isPinnedVerifier && isProtectedEvalPath(relTarget))) {
       return {
         decision: 'deny',
@@ -257,7 +298,8 @@ function checkRsiManifestGuard(activeDir, cwd, modeOrToolName, targetPath) {
 
   if (runDirRel && (relTarget === runDirRel || relTarget.startsWith(runDirRel + '/'))) {
     const base = path.posix.basename(relTarget);
-    if (CONTROL_PLANE_FILES.has(base)) {
+    const relInRun = relTarget === runDirRel ? '' : relTarget.slice(runDirRel.length + 1);
+    if (CONTROL_PLANE_FILES.has(base) || isRepairDirRel(relInRun)) {
       return {
         decision: 'deny',
         category: 'control-plane-guard',
@@ -310,9 +352,11 @@ function checkRsiManifestGuard(activeDir, cwd, modeOrToolName, targetPath) {
     };
   }
 
-  if (SIBLING_RUN_DIR_RE.test(relTarget)) {
+  const sibWriteMatch = relTarget.match(SIBLING_RUN_DIR_RE);
+  if (sibWriteMatch) {
     const base = path.posix.basename(relTarget);
-    if (SIBLING_CLI_CONTROL_FILES.has(base)) {
+    const sibRel = relTarget.slice(sibWriteMatch[0].length);
+    if (SIBLING_CLI_CONTROL_FILES.has(base) || isRepairDirRel(sibRel)) {
       return {
         decision: 'deny',
         category: 'control-plane-guard',

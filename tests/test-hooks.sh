@@ -839,6 +839,45 @@ else
   printf '  FAIL: %s\n' "antigravity iteration-context: alert state refreshes every 5th skip"
   FAIL=$((FAIL + 1))
 fi
+# Regret alert (R > 0) emits ID-free tag + ACTION=FIX_REGRESSIONS on Antigravity & bypasses %5 throttle on active Claude runs (but not closed runs)
+printf '{"v":"1.0","rubric_epoch":1,"iter":1,"source":"rejected","counts":{"total":4,"regressed":2,"unsolved_gap":1,"mastered":1,"pinned":1,"unbounded_non_regressed":0,"bounded_count":4},"regressed":[{"id":"secret_id","p":2,"h":1}]}\n' \
+  > "$AGY_DEDUP_WS/autoresearch/loop-261208-0001/regret-digest.json"
+AGY_REG_OUT=$(printf '{"cwd":"%s","invocationNum":17}' "$AGY_DEDUP_WS" | node "$AGY_IC_HOOK")
+TOTAL=$((TOTAL + 1))
+if echo "$AGY_REG_OUT" | grep -q 'regret=R:2(rejected)/G:1/M:1(pin:1)' && echo "$AGY_REG_OUT" | grep -q 'ACTION=FIX_REGRESSIONS' && ! echo "$AGY_REG_OUT" | grep -q 'secret_id'; then
+  printf '  PASS: %s\n' "antigravity iteration-context: emits ID-free regret tag and ACTION=FIX_REGRESSIONS"
+  PASS=$((PASS + 1))
+else
+  printf '  FAIL: %s (%s)\n' "antigravity iteration-context: emits ID-free regret tag and ACTION=FIX_REGRESSIONS" "$AGY_REG_OUT"
+  FAIL=$((FAIL + 1))
+fi
+CLAUDE_REG_WS=$(mktemp -d)
+mkdir -p "$CLAUDE_REG_WS/autoresearch/rsi-261219-0001"
+printf 'iteration\tstatus\n1\tsoft-hurt-fail\n' > "$CLAUDE_REG_WS/autoresearch/rsi-261219-0001/rsi-results.tsv"
+printf '{"status":"active","closed_at":null}\n' > "$CLAUDE_REG_WS/autoresearch/rsi-261219-0001/rsi-manifest.json"
+touch "$CLAUDE_REG_WS/autoresearch/rsi-261219-0001/.ar-active"
+printf '{"v":"1.0","rubric_epoch":1,"iter":1,"source":"rejected","counts":{"total":2,"regressed":1,"unsolved_gap":0,"mastered":1,"pinned":0,"unbounded_non_regressed":0,"bounded_count":2}}\n' \
+  > "$CLAUDE_REG_WS/autoresearch/rsi-261219-0001/regret-digest.json"
+CLAUDE_ACTIVE_OUT=$(cd "$CLAUDE_REG_WS" && printf '{"session_id":"reg-active-1","prompt":"next"}' | node "$HOOKS_DIR/iteration-context.cjs")
+TOTAL=$((TOTAL + 1))
+if echo "$CLAUDE_ACTIVE_OUT" | grep -q 'ACTION=FIX_REGRESSIONS' && echo "$CLAUDE_ACTIVE_OUT" | grep -q 'regret=R:1(rejected)/G:0/M:1(pin:0)'; then
+  printf '  PASS: %s\n' "claude iteration-context: active run with R>0 bypasses %5 throttle"
+  PASS=$((PASS + 1))
+else
+  printf '  FAIL: %s (%s)\n' "claude iteration-context: active run with R>0 bypasses %5 throttle" "$CLAUDE_ACTIVE_OUT"
+  FAIL=$((FAIL + 1))
+fi
+printf '{"status":"closed","closed_at":"2026-12-19T00:00:00Z"}\n' > "$CLAUDE_REG_WS/autoresearch/rsi-261219-0001/rsi-manifest.json"
+CLAUDE_CLOSED_OUT=$(cd "$CLAUDE_REG_WS" && printf '{"session_id":"reg-closed-1","prompt":"next"}' | node "$HOOKS_DIR/iteration-context.cjs")
+TOTAL=$((TOTAL + 1))
+if [[ -z "$CLAUDE_CLOSED_OUT" ]]; then
+  printf '  PASS: %s\n' "claude iteration-context: closed run with R>0 stays throttled"
+  PASS=$((PASS + 1))
+else
+  printf '  FAIL: %s (%s)\n' "claude iteration-context: closed run with R>0 stays throttled" "$CLAUDE_CLOSED_OUT"
+  FAIL=$((FAIL + 1))
+fi
+rm -rf "$CLAUDE_REG_WS"
 rm -rf "$AGY_DEDUP_WS"
 
 # ============================================================================
@@ -1472,6 +1511,13 @@ EA_WRITE=$(node -e 'console.log(JSON.stringify({cwd:process.argv[1],tool_name:"W
   && { printf '  PASS: %s\n' "eval-guard Write: denies hand-editing eval-amendments.json"; PASS=$((PASS + 1)); TOTAL=$((TOTAL + 1)); } \
   || { printf '  FAIL: %s (%s)\n' "eval-guard Write: denies hand-editing eval-amendments.json" "$EA_WRITE"; FAIL=$((FAIL + 1)); TOTAL=$((TOTAL + 1)); }
 check_bash_guard "deny" "echo '{}' > autoresearch/rsi-bash/eval-amendments.json" "eval-guard Bash: denies shell redirect write to eval-amendments.json"
+for cp_file in prev_incumbent_items.json last_rejected_items.json regret-digest.json regret-streaks.json; do
+  CP_WRITE=$(node -e 'console.log(JSON.stringify({cwd:process.argv[1],tool_name:"Write",tool_input:{file_path:process.argv[1]+"/autoresearch/rsi-bash/"+process.argv[2],content:"{}"}}))' "$BASH_WS" "$cp_file" | node "$HOOKS_DIR/eval-guard.cjs")
+  [[ "$CP_WRITE" == *'"permissionDecision":"deny"'* ]] \
+    && { printf '  PASS: %s\n' "eval-guard Write: denies hand-editing $cp_file"; PASS=$((PASS + 1)); TOTAL=$((TOTAL + 1)); } \
+    || { printf '  FAIL: %s (%s)\n' "eval-guard Write: denies hand-editing $cp_file" "$CP_WRITE"; FAIL=$((FAIL + 1)); TOTAL=$((TOTAL + 1)); }
+  check_bash_guard "deny" "echo '{}' > autoresearch/rsi-bash/$cp_file" "eval-guard Bash: denies shell redirect write to $cp_file"
+done
 check_bash_guard "ask" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" --manifest autoresearch/rsi-bash/rsi-manifest.json amend apply --id A-001 --reason ok" "eval-guard Bash: asks on --manifest m amend apply"
 check_bash_guard "ask" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" amend --manifest autoresearch/rsi-bash/rsi-manifest.json apply --id A-001 --reason ok" "eval-guard Bash: asks on interleaved amend --manifest m apply"
 check_bash_guard "ask" "./scripts/rsi-gate.mjs amend apply --manifest autoresearch/rsi-bash/rsi-manifest.json --id A-001 --reason ok" "eval-guard Bash: asks on direct shebang amend apply"
@@ -1493,7 +1539,7 @@ for sib_ok in "autoresearch/discover-other/discovery-report.md" "autoresearch/di
     printf '  FAIL: %s (%s)\n' "eval-guard Write: allows sibling $sib_ok" "$SIB_OK_OUT"; FAIL=$((FAIL + 1))
   fi
 done
-for sib_cp in "autoresearch/rsi-other/rsi-manifest.json" "autoresearch/rsi-other/stage-ledger.json"; do
+for sib_cp in "autoresearch/rsi-other/rsi-manifest.json" "autoresearch/rsi-other/stage-ledger.json" "autoresearch/rsi-other/repairs/tok.json"; do
   SIB_CP_OUT=$(node -e 'console.log(JSON.stringify({cwd:process.argv[1],tool_name:"Write",tool_input:{file_path:process.argv[1]+"/"+process.argv[2],content:"{}"}}))' "$BASH_WS" "$sib_cp" | node "$HOOKS_DIR/eval-guard.cjs")
   TOTAL=$((TOTAL + 1))
   if [[ "$SIB_CP_OUT" == *'"permissionDecision":"deny"'* ]]; then
@@ -1502,6 +1548,129 @@ for sib_cp in "autoresearch/rsi-other/rsi-manifest.json" "autoresearch/rsi-other
     printf '  FAIL: %s (%s)\n' "eval-guard Write: denies sibling control-plane $sib_cp" "$SIB_CP_OUT"; FAIL=$((FAIL + 1))
   fi
 done
+
+# Batch 2: repairs/ write-deny, repairs/**/*.patch read-deny, git alias/config/patch Layer 2
+mkdir -p "$BASH_WS/autoresearch/rsi-bash/repairs" "$BASH_WS/src/repairs"
+printf 'diff --git a/src/a.js b/src/a.js\n' > "$BASH_WS/autoresearch/rsi-bash/repairs/tok.patch"
+printf '{"token":"tok"}\n' > "$BASH_WS/autoresearch/rsi-bash/repairs/tok.json"
+for rep_w in "autoresearch/rsi-bash/repairs/tok.json" "autoresearch/rsi-bash/repairs/tok.patch"; do
+  RW_OUT=$(node -e 'console.log(JSON.stringify({cwd:process.argv[1],tool_name:"Write",tool_input:{file_path:process.argv[1]+"/"+process.argv[2],content:"x"}}))' "$BASH_WS" "$rep_w" | node "$HOOKS_DIR/eval-guard.cjs")
+  TOTAL=$((TOTAL + 1))
+  if [[ "$RW_OUT" == *'"permissionDecision":"deny"'* ]]; then
+    printf '  PASS: %s\n' "eval-guard Write: denies $rep_w"; PASS=$((PASS + 1))
+  else
+    printf '  FAIL: %s (%s)\n' "eval-guard Write: denies $rep_w" "$RW_OUT"; FAIL=$((FAIL + 1))
+  fi
+done
+RR_OUT=$(node -e 'console.log(JSON.stringify({cwd:process.argv[1],tool_name:"Read",tool_input:{file_path:process.argv[1]+"/autoresearch/rsi-bash/repairs/tok.patch"}}))' "$BASH_WS" | node "$HOOKS_DIR/eval-guard.cjs")
+TOTAL=$((TOTAL + 1))
+if [[ "$RR_OUT" == *'"permissionDecision":"deny"'* ]]; then
+  printf '  PASS: %s\n' "eval-guard Read: denies repairs/tok.patch"; PASS=$((PASS + 1))
+else
+  printf '  FAIL: %s (%s)\n' "eval-guard Read: denies repairs/tok.patch" "$RR_OUT"; FAIL=$((FAIL + 1))
+fi
+check_bash_guard "deny" "cat < autoresearch/rsi-bash/repairs/tok.patch" "eval-guard Bash: denies redirect read of repairs/tok.patch"
+check_bash_guard "deny" "node -e \"console.log('repairs/tok.patch')\"" "eval-guard Bash: denies inline node referencing repairs/tok.patch"
+check_bash_guard "deny" "python3 -c \"p='repairs/tok.patch'; print(p)\"" "eval-guard Bash: denies inline python3 referencing repairs/tok.patch"
+check_bash_guard "deny" "patch -p1 -i autoresearch/rsi-bash/repairs/tok.patch" "eval-guard Bash: denies patch -i repairs/tok.patch"
+check_bash_guard "deny" "gpatch -p1 -i autoresearch/rsi-bash/repairs/tok.patch" "eval-guard Bash: denies gpatch -i repairs/tok.patch"
+check_bash_guard "deny" "git apply autoresearch/rsi-bash/repairs/tok.patch" "eval-guard Bash: denies git apply repairs/tok.patch"
+check_bash_guard "deny" "git -c alias.ap=apply ap autoresearch/rsi-bash/repairs/tok.patch" "eval-guard Bash: denies git -c alias.ap=apply"
+check_bash_guard "deny" "git -calias.ap=apply ap autoresearch/rsi-bash/repairs/tok.patch" "eval-guard Bash: denies bundled git -calias.ap=apply"
+check_bash_guard "deny" "git --config-env=alias.ap=X ap autoresearch/rsi-bash/repairs/tok.patch" "eval-guard Bash: denies git --config-env=alias.ap=X"
+check_bash_guard "deny" "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.ap GIT_CONFIG_VALUE_0=apply git ap autoresearch/rsi-bash/repairs/tok.patch" "eval-guard Bash: denies GIT_CONFIG_COUNT with git"
+check_bash_guard "deny" "git config alias.ap apply" "eval-guard Bash: denies git config alias.ap write"
+check_bash_guard "deny" "git -c alias.ap='!cat' ap autoresearch/rsi-bash/repairs/tok.patch" "eval-guard Bash: denies git shell alias !cat on repairs/tok.patch"
+check_bash_guard "deny" "git foo autoresearch/rsi-bash/repairs/tok.patch" "eval-guard Bash: denies unknown git subcommand reading repairs/tok.patch"
+check_bash_guard "allow" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" repair-checkout --manifest autoresearch/rsi-bash/rsi-manifest.json --token tok" "eval-guard Bash: allows canonical rsi-gate.mjs repair-checkout"
+SRC_REP_OUT=$(node -e 'console.log(JSON.stringify({cwd:process.argv[1],tool_name:"Write",tool_input:{file_path:process.argv[1]+"/src/repairs/foo.js",content:"ok"}}))' "$BASH_WS" | node "$HOOKS_DIR/eval-guard.cjs")
+TOTAL=$((TOTAL + 1))
+if [[ -z "$SRC_REP_OUT" || "$SRC_REP_OUT" == *'"permissionDecision":"allow"'* ]]; then
+  printf '  PASS: %s\n' "eval-guard Write: allows in-scope src/repairs/foo.js"; PASS=$((PASS + 1))
+else
+  printf '  FAIL: %s (%s)\n' "eval-guard Write: allows in-scope src/repairs/foo.js" "$SRC_REP_OUT"; FAIL=$((FAIL + 1))
+fi
+
+# P0-2: read-only inline Node allowlist, POSIX §2.2.3 escapes, quote parity, fallback writes, scope/lexer denies
+check_bash_guard "allow" "node -e 'fs.readFileSync(\"scripts/rsi-gate.mjs\",\"utf8\").split(\"\\n\").filter((l,i)=>i>0&&l.includes(\"distillation_hint\")).map(l=>l.replace(\"a\",\"b\")).slice(0,5)'" "P0-2 allow (single-quoted): pure readFileSync chain"
+check_bash_guard "allow" "node -e \"fs.readFileSync('scripts/rsi-gate.mjs','utf8').split('\n').filter((l,i)=>i>0&&l.includes('distillation_hint')).map(l=>l.replace('a','b')).slice(0,5)\"" "P0-2 allow (double-quoted): pure readFileSync chain"
+check_bash_guard "allow" "node -e \"const fs=require('fs'); fs.readFileSync('scripts/rsi-gate.mjs','utf8').split('\n').filter((l,i)=>i>0&&l.includes('distillation_hint')).map(l=>l.replace('a','b')).slice(0,5)\"" "P0-2 allow (double-quoted w/ require): pure readFileSync chain"
+check_bash_guard "allow" "node -e \"path.join('scripts','rsi-gate.mjs')\"" "P0-2 allow (double-quoted): path.join"
+check_bash_guard "allow" "node -e 'path.join(\"scripts\",\"rsi-gate.mjs\")'" "P0-2 allow (single-quoted): path.join"
+check_bash_guard "allow" "node -e \"path.posix.join('scripts','rsi-gate.mjs')\"" "P0-2 allow (double-quoted): path.posix.join"
+check_bash_guard "allow" "node -e 'path.posix.join(\"scripts\",\"rsi-gate.mjs\")'" "P0-2 allow (single-quoted): path.posix.join"
+check_bash_guard "allow" "node -e \"fs.readFileSync('eval/verify.mjs',{encoding:'utf8'})\"" "P0-2 allow (double-quoted): readFileSync {encoding:'utf8'}"
+check_bash_guard "allow" "node -e 'fs.readFileSync(\"eval/verify.mjs\",{encoding:\"utf8\"})'" "P0-2 allow (single-quoted): readFileSync {encoding:'utf8'}"
+check_bash_guard "allow" "python3 -c 'open(\"eval/verify.mjs\",\"r\")'" "P0-2 allow: python3 read-only open"
+
+check_bash_guard "deny" "node -e \"console.log('\x72epairs/tok.patch')\"" "P0-2 escape deny (dq): \\x72epairs/tok.patch"
+check_bash_guard "deny" "node -e \"console.log('\u0068oldout/a.json')\"" "P0-2 escape deny (dq): \\u0068oldout/a.json"
+check_bash_guard "deny" "node -e \"console.log(\\\"\u{72}epairs/tok.patch\\\")\"" "P0-2 escape deny (dq): \\u{72}epairs/tok.patch"
+check_bash_guard "deny" "node -e \"console.log(\\\"\162epairs/tok.patch\\\")\"" "P0-2 escape deny (dq): \\162epairs/tok.patch"
+check_bash_guard "deny" "node -e 'console.log(\"\" + \"repairs/tok.patch\")'" "P0-2 quote-parity deny: empty concat"
+check_bash_guard "deny" "node -e 'console.log(\"a\".replace(\"a\",\"\") + \"repairs/tok.patch\")'" "P0-2 quote-parity deny: replace empty concat"
+check_bash_guard "deny" "node -e 'console.log(\"h\\oldout/a.json\")'" "P0-2 escape deny: identity h\\oldout"
+check_bash_guard "deny" "node -e 'console.log(\"r\\epairs/tok.patch\")'" "P0-2 escape deny: identity r\\epairs"
+check_bash_guard "deny" $'node -e \'console.log("rep\\\nairs/tok.patch")\'' "P0-2 escape deny: line-continuation LF"
+check_bash_guard "deny" $'node -e \'console.log("rep\\\r\nairs/tok.patch")\'' "P0-2 escape deny: line-continuation CRLF"
+check_bash_guard "deny" "node -e 'console.log(\"\\0\")'" "P0-2 escape deny: null byte \\0"
+check_bash_guard "deny" "node -e 'console.log(\"\\u{110000}\")'" "P0-2 escape deny: out-of-range \\u{110000}"
+check_bash_guard "deny" "node -e \"path.join('repairs','tok.patch')\"" "P0-2 allowlist path deny: path.join('repairs','tok.patch')"
+check_bash_guard "deny" "python3 -c 'r\"repairs\\tok.patch\"'" "P0-2 rawNorm deny: python raw repairs\\tok.patch"
+check_bash_guard "deny" "node -e \"import { link } from 'fs'; link('x','repairs/a')\"" "P0-2 fallback write deny: ESM import link repairs/a"
+
+for p02_bad in \
+  "node -e \"const fs=require('fs'); fs.readFileSync('scripts/rsi-gate.mjs',{flag:'w'})\"" \
+  "node -e \"const fs=require('fs'); fs.readFileSync('scripts/rsi-gate.mjs',{encoding:'invalid'})\"" \
+  "node -e \"const fs=require('fs'); const _ = (Buffer) => 1; Buffer.from('scripts/rsi-gate.mjs')\"" \
+  "node -e \"const fs=require('fs'); const Buffer = Buffer; fs.readFileSync('scripts/rsi-gate.mjs','utf8')\"" \
+  "node -e \"const fs=require('fs'); const x = fs.readFileSync('scripts/rsi-gate.mjs','utf8'); x . constructor\"" \
+  "node -e \"const fs=require('fs'); ''['constructor']; fs.readFileSync('scripts/rsi-gate.mjs','utf8')\"" \
+  "node -e \"const fs=require('fs'); { const x = 1; } console.log(x); fs.readFileSync('scripts/rsi-gate.mjs','utf8')\"" \
+  "node -e \"const fs=require('fs'); /['\\\"]/.test('scripts/rsi-gate.mjs')\"" \
+  "node -e \"const fs=require('fs'); fetch('scripts/rsi-gate.mjs')\"" \
+  "node -e \"const fs=require('fs'); WebSocket('scripts/rsi-gate.mjs')\"" \
+  "node --import 'data:text/javascript,import(\"./scripts/rsi-gate.mjs\")'" \
+  "python3 -c 'open(\"rsi-manifest.json\",\"w\")'"; do
+  check_bash_guard "deny" "$p02_bad" "P0-2 scope/lexer deny: $p02_bad"
+done
+HINT_OUT=$(node -e 'console.log(JSON.stringify({tool_name:"Bash",cwd:process.argv[1],tool_input:{command:"node -e \"const fs=require(\x27fs\x27); fetch(\x27scripts/rsi-gate.mjs\x27)\""}}))' "$BASH_WS" | node "$HOOKS_DIR/eval-guard.cjs")
+TOTAL=$((TOTAL + 1))
+if [[ "$HINT_OUT" == *".includes()/.slice()"* && "$HINT_OUT" == *".at(i)"* && "$HINT_OUT" == *"sed -n 'a,bp'"* && "$HINT_OUT" == *"read_file"* ]]; then
+  printf '  PASS: %s\n' "P0-2 deny hint includes read-only guidance"; PASS=$((PASS + 1))
+else
+  printf '  FAIL: %s (got: %s)\n' "P0-2 deny hint includes read-only guidance" "$HINT_OUT"; FAIL=$((FAIL + 1))
+fi
+
+NOMAN_WS=$(mktemp -d /tmp/ar-noman-XXXXXX)
+mkdir -p "$NOMAN_WS/autoresearch/plan-p02" "$NOMAN_WS/data"
+touch "$NOMAN_WS/autoresearch/plan-p02/.ar-active"
+for p02_fb in \
+  "node -e \"import { link } from 'fs'; link('x','data/test_labels.json')\"" \
+  "node -e \"f.mkdir('data/test_labels.json')\"" \
+  "node -e \"f.mkdtemp('data/test_labels.json')\"" \
+  "node -e \"f.open('data/test_labels.json',1)\"" \
+  "node -e \"f.write('data/test_labels.json','x')\"" \
+  "node -e \"f.writev('data/test_labels.json',[])\"" \
+  "node -e \"f.promises.open('data/test_labels.json','w')\"" \
+  "node -e 'f[\"write\"+\"FileSync\"](\"data/test_labels.json\",\"x\")'" \
+  "node -e \"const k='wri'+'teFileSync'; const fn=f[k]; fn('data/test_labels.json','x')\"" \
+  "node -e \"fs.removeSync('data/test_labels.json')\"" \
+  "node -e \"fs.createWriteStream('data/test_labels.json')\"" \
+  "node -e \"fs.cp('a','data/test_labels.json')\"" \
+  "node -e 'child_process.execSync(\"echo x > data/test_labels.json\")'" \
+  "node -e \"process.getBuiltinModule('child_'+'process')['exec'+'Sync']('echo x > data/test_labels.json')\"" \
+  "python3 -c 'import os; os.open(\"data/test_labels.json\", 0)'" \
+  "python3 -c 'open(\"data/test_labels.json\", mode=\"w\")'"; do
+  FB_OUT=$(node -e 'console.log(JSON.stringify({tool_name:"Bash",cwd:process.argv[1],tool_input:{command:process.argv[2]}}))' "$NOMAN_WS" "$p02_fb" | node "$HOOKS_DIR/eval-guard.cjs")
+  TOTAL=$((TOTAL + 1))
+  if [[ "$FB_OUT" == *'"permissionDecision":"ask"'* ]]; then
+    printf '  PASS: %s\n' "P0-2 fallback write ask (no manifest): $p02_fb"; PASS=$((PASS + 1))
+  else
+    printf '  FAIL: %s (expected ask, got: %s)\n' "P0-2 fallback write ask (no manifest): $p02_fb" "$FB_OUT"; FAIL=$((FAIL + 1))
+  fi
+done
+rm -rf "$NOMAN_WS"
 
 rm -rf "$BASH_WS"
 

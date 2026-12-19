@@ -1,7 +1,7 @@
 ---
 name: autoresearch:reason
 description: "Adversarial debate with blind judges until convergence"
-argument-hint: "[Task: <question>] [Domain: <type>] [--mode convergent|creative|debate] [--judges N] [Iterations: N] [--evals] [--no-swarm] [--swarm]"
+argument-hint: "[Task: <question>] [Domain: <type>] [--mode convergent|creative|debate] [--lightweight] [--judges N] [Iterations: N] [--evals] [--no-swarm] [--swarm]"
 disable-model-invocation: true
 ---
 
@@ -13,6 +13,7 @@ Extract from $ARGUMENTS:
 - `Task:` — question, proposal, design, argument, or claim to refine
 - `Domain:` or `--domain` — software, product, business, security, research, content
 - `Mode:` or `--mode` — convergent (default), creative, debate
+- `--lightweight` — single-pass high-ROI review (`Author-A → Code-Verifying Adversarial Critic → Targeted Revision`, skipping Mode B Swarm and multi-round blind-judge voting). **Auto-enabled** when chained from `improve` with `experiment_seed.measurable == false` (non-measurable product/UX/PRD directions) unless `--judges` or `Iterations:` is explicitly passed.
 - `--judges N` or `Judges:` — blind judge count (3 default, 5 thorough, 7 deep)
 - `--convergence N` or `Convergence:` — stop when incumbent holds `N` consecutive rounds (default `2` for evaluation/research/decision tasks unless overridden; `3` for open-ended design refinement)
 - `Iterations:` or `--iterations` — default `4` for evaluation/research/decision tasks unless overridden; `8` for open-ended design refinement; `"unlimited"` for unbounded.
@@ -58,10 +59,11 @@ If all provided → skip. When calling `ask_user`, keep 2–4 concise option lab
 - **Candidate Density Discipline**: keep every candidate decision-dense and concise (exact `file:line`, invariants, risk trade-offs, guardrails; avoid repeating background prose already in `task-brief.md` or upstream files; target `<= 250` lines per candidate so blind-judge packets stay sharp without losing rigor)
 
 ### Phase 2: Critic
-- Critic receives ONLY shared `Task:` context (`grounded_constraints[]` & `charter_path` guardrails) + `task-brief.md` (`Scope Anchor` + `Out-of-Scope`) + candidate-A (cold-start, no shared session; never inject speculative `pre_mortem_axes` asymmetrically into Critic; on platforms supporting subagents such as Antigravity `invoke_subagent` or Claude `Agent`, launch a fresh subagent passing ONLY shared `Task:` + Scope Anchor + candidate-A)
-- Tag every weakness explicitly as `[BLOCKING]` (architectural flaw, security bypass, false claim, failed test contract within `Scope Anchor`, OR **Defensive Value Erosion** under `Domain: product` / `core_differentiators[]` where a verified real capability is buried/omitted instead of stated via honest dual-track framing) or `[MINOR]` (editorial polish, line-number nit, formatting, or phrasing)
+- Critic receives ONLY shared `Task:` context (`grounded_constraints[]` & `charter_path` guardrails) + `task-brief.md` (`Scope Anchor` + `Out-of-Scope`) + candidate-A (cold-start, no shared session; never inject speculative `pre_mortem_axes` asymmetrically into Critic)
+  - On platforms supporting isolated subagents (e.g., `Agent`), launch a fresh cold-start subagent passing ONLY shared `Task:` + Scope Anchor + candidate-A.
+- Tag every weakness explicitly as `[BLOCKING]` or `[MINOR]`. Genuine blocker classes remain eligible every round: correctness/concurrency/data-loss/auth/security flaws, broken test/API contracts, factual `file:line` contradictions, anti-leakage/Goodhart/split-integrity flaws, `Scope Anchor` omissions, and **Defensive Value Erosion** (under `Domain: product` / `core_differentiators[]`, where a verified real capability is buried/omitted instead of stated via honest dual-track framing). `[MINOR]` covers editorial polish, naming/doc nits, formatting, phrasing, or speculative micro-optimizations.
 - Out-of-scope issues MUST be routed to the frozen `Side Findings` note — never count them as `[BLOCKING]`
-- Round 1 MUST find at least 3 concrete weaknesses; Round ≥2 MUST report `0 [BLOCKING]` honestly if only `[MINOR]` polish nits remain (and suggest what a superior candidate would do differently when `[BLOCKING]` items exist)
+- Round 1 MUST find at least 3 concrete weaknesses; Round ≥2 MUST report `0 [BLOCKING]` honestly if only `[MINOR]` polish nits remain (and suggest what a superior candidate would do differently when `[BLOCKING]` items exist). For Round ≥3, **forbid** promoting pure polish/naming/doc nits or speculative micro-optimizations to `[BLOCKING]`, and require concrete falsifiable failure evidence (`file:line` + failure/repro trace for `software`/`security`; metric/math/split counterexample for `research`; constraint/capability/data citation for `product`/`business`/`content`) — otherwise demote to `[MINOR]` (`minor_issues`). Keep `min_score_delta = 3` and `--require-provenance` unchanged.
 - **Pre-Judge Short-Circuit (Round ≥2)**: if Critic finds `0 [BLOCKING]` weaknesses, skip Phases 3–5 (do not run Author-B, Synthesizer, or Blind Judges), keep the current incumbent (`Candidate-A`), increment `convergence_count++`, log `winner (no-blocking)`, and if `convergence_count >= target`, stop with `CONVERGED_NO_BLOCKING`
 - Role is purely adversarial — never compliment
 
@@ -73,13 +75,14 @@ If all provided → skip. When calling `ask_user`, keep 2–4 concise option lab
 - Synthesizer receives: shared `Task:` context + `Scope Anchor` + A + B (cold-start)
 - Produces hybrid candidate-AB merging best of both within `Scope Anchor` (`<= 250` lines)
 
-### Phase 5: Blind Judge Panel
-- Run `node scripts/blind-judge.mjs prepare <candidates.json> [--out-mapping <mapping.json> --out-packet <packet.md>]` (or pass `--cand Candidate-A=<path>` flags directly without writing intermediate Python glue) to randomize labels (`Label-X`, `Label-Y`, `Label-Z`) and emit the blind packet
-- Dispatch each judge in an isolated cold-start context (e.g., parallel subagent calls passing ONLY shared `Task:` context + `Scope Anchor` + domain criteria + anonymized `Label-X/Y/Z` texts — never share prior rounds, candidate origins, or which label is incumbent)
-- Each judge evaluates independently and produces `{"judge": N, "winner": "Label-?", "ranking": [...], "scores": {"Label-?": <0-100>, ...}, "margin_class": "decisive" | "marginal"}` + one-paragraph justification
-- Run `node scripts/blind-judge.mjs tally <mapping.json> <votes.json> [--append-tsv <run_dir>/reason-results.tsv --round <N> --convergence-count <K>]` (and in Round ≥2 MUST pass `--incumbent Candidate-A --min-score-delta 3`) to de-anonymize votes, enforce tie-breaking / materiality gating, append TSV cleanly, and emit `winner`, `material_upgrade`, `effective_incumbent`, and `agreement_rate`
+### Phase 5: Blind Judge Panel (Provenance-Enforced)
+- Run `node scripts/blind-judge.mjs prepare <candidates.json> [--out-mapping <mapping.json> --out-packet <packet.md>]` (or `--cand Candidate-A=<path>` flags directly) to randomize labels (`Label-X`, `Label-Y`, `Label-Z`) and stamp `prepared_at` + `packet_sha256` into `mapping.json`
+- Dispatch each judge in an isolated zero-history cold-start context passing ONLY shared `Task:` context + `Scope Anchor` + domain criteria + anonymized `Label-X/Y/Z` texts (never share prior rounds, candidate origins, or which label is incumbent).
+- Each judge evaluates independently and writes its own verdict `r{N}-judge-{j}.json` with `{"judge": N, "winner": "Label-?", "ranking": [...], "scores": {"Label-?": <0-100>, ...}, "margin_class": "decisive" | "marginal", "recorded_at": "<ISO-UTC>", "packet_sha256": "<from mapping>", "conversation_id": "<agent id>"}` + one-paragraph justification
+- Run `node scripts/blind-judge.mjs tally <mapping.json> --votes-dir <run_dir> --round <N> --expected-judges <K> --require-provenance [--append-tsv <run_dir>/reason-results.tsv --convergence-count <C>]` (and in Round ≥2 MUST pass `--incumbent Candidate-A --min-score-delta 3`) to verify judge provenance/count, de-anonymize votes, enforce materiality gating, and append TSV cleanly.
 
-> **Swarm Mode (Mode B Default-ON; `references/swarm-protocol.md`):** Unless `--no-swarm`/`--serial`/`--dry-run` or unavailable, initialize `swarm-ctl.mjs init --mode debate` (read-only `workspace:"inherit"`): run Author-A/Critic/Author-B/Synthesizer across `#control`/`#debate` (max 2 rounds). Never silently bypass Mode B Swarm with serial `invoke_subagent` loops — if falling back due to Auto-Scale Guard or host unavailability, print `[swarm] auto-serial: <reason>` explicitly (or honor `--no-swarm`/`--serial`).
+> **Hard Anti-Fabrication & Async Wait Rule (All Hosts):** Whenever spawning async subagents (`invoke_subagent` / `Agent`), **emit ZERO follow-up tool calls (not even status updates) in that turn** — end the turn and wait for reactive wakeup until EVERY dispatched subagent returns. NEVER self-author a subagent's assigned candidate/critique file, NEVER pre-fill `votes.json` before a judge replies, and NEVER alter a judge's scores or `margin_class`.
+> **Swarm Mode (Mode B; `references/swarm-protocol.md`):** Skip Mode B Swarm automatically (print `[swarm] auto-serial: <reason>` — NEVER initialize an empty `swarm-board.jsonl` shell) whenever `--lightweight`, `experiment_seed.measurable == false` product/PRD refinement, or a synchronous host workflow handles the round. Otherwise, unless `--no-swarm`/`--serial`/`--dry-run` or unavailable, initialize `swarm-ctl.mjs init --mode debate` (read-only `workspace:"inherit"`, max 2 `#debate` rounds).
 > **Hard Non-Swarm `#blind` Rule:** Blind Judges (`scripts/blind-judge.mjs`) MUST NEVER be spawned as Swarm or Team members (`swarm.add` / `Agent(team_name=...)` / team `subagent` FORBIDDEN) — dispatch judges strictly in isolated zero-history `#blind` (`run_workflow` / standalone non-team `Agent` / `workflow`).
 
 ### Phase 6: Convergence Check
@@ -116,7 +119,7 @@ Whenever the winning candidate introduces, modifies, or tightens executable, qua
 ## Summary
 
 Print: total rounds, convergence status, final winner summary, judge agreement rate. If `--evals`, write `evals-summary.md`.
-Follow `references/knowledge-loop.md` to check prior `[DECISION]`/`[DEAD_END]` records before Round 1 and optionally persist up to 3 distilled architecture/product decisions on convergence.
+Follow `references/knowledge-loop.md` to check prior `[DECISION]`/`[DEAD_END]` records before Round 1 and propose at most `<= 2` distilled architecture/product decisions for `autoresearch/LEARNINGS.md` on convergence (confirm via `ask_user` unless `--persist-memory` was passed; persist approved entries with `node <skill_dir>/scripts/learnings.mjs append autoresearch/LEARNINGS.md --type <VALIDATED|DEAD_END|DECISION|CORRECTION> --source <run_dir> --summary "<text>" [--scope "<glob>"] --resolve-origin`). Inside a git repo when `<run_dir>` exists, run `bash <skill_dir>/scripts/orchestrate.sh closeout-check . --run-dir <run_dir>` and surface any non-empty `warnings[]` before concluding.
 
 ## Chain Handoff
 

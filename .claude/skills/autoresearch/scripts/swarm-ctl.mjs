@@ -6,6 +6,7 @@
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 const STALE_LOCK_MS = 30_000;
@@ -22,6 +23,7 @@ const VALID_OUTCOMES = new Set([
   'discarded_noise',
   'rejected_cheat',
   'stale_base',
+  'repair_requested',
 ]);
 const VALID_CHANGE_KINDS = new Set(['structural_new', 'bugfix_on_prior', 'param_tweak']);
 const VALID_CLOSE_REASONS = new Set([
@@ -46,6 +48,7 @@ const IN_FLIGHT_PROPOSAL_STATES = new Set([
   'REVISED',
   'IMPLEMENTING',
 ]);
+const REPAIR_PROPOSAL_STATES = new Set(['REPAIR_REQUESTED']);
 const TERMINAL_PROPOSAL_STATES = new Set([
   'PROMOTED',
   'DISCARDED',
@@ -64,7 +67,10 @@ const TERMINAL_CANDIDATE_STATES = new Set([
   'STALE_BASE',
 ]);
 
-const BOOLEAN_FLAGS = new Set(['shared-resource', 'require-pre-reg', 'force', 'slim', 'summary', 'pretty', 'help']);
+const BOOLEAN_FLAGS = new Set([
+  'shared-resource', 'require-pre-reg', 'force', 'slim', 'summary', 'pretty', 'help',
+  'invalidate-repairs', 'skip-repair-cleanup',
+]);
 let PRETTY_JSON = process.env.AR_PRETTY_JSON === '1';
 
 const HASH_SKIP_DIRS = new Set([
@@ -80,6 +86,7 @@ const HASH_SKIP_DIRS = new Set([
 const DEDUP_CANDIDATE_STATES = new Set([
   'QUEUED_FOR_GATE',
   'GATE_VERIFY',
+  'REPAIR_REQUESTED',
   'PROMOTED',
   'DISCARDED_NOISE',
   'REJECTED_CHEAT',
@@ -91,6 +98,7 @@ const DEDUP_OUTCOMES = new Set([
   'discarded_noise',
   'rejected_cheat',
   'discarded',
+  'repair_requested',
 ]);
 
 class CliError extends Error {
@@ -177,13 +185,16 @@ const SWARM_HELP = {
     'Usage: swarm-ctl.mjs revise --state <path> --proposal <P-001> --worker <name> --action <implement|drop> [--notes <text>]',
   ],
   resolve: [
-    'Usage: swarm-ctl.mjs resolve --state <path> --candidate <C-001> --outcome <promoted|discarded|discarded_noise|rejected_cheat|stale_base> [--new-incumbent-sha <sha> | --new-sha <sha>] [--new-metric <num>] [--notes <text>] [--slim]',
+    'Usage: swarm-ctl.mjs resolve --state <path> --candidate <C-001> --outcome <promoted|discarded|discarded_noise|rejected_cheat|stale_base|repair_requested> [--new-incumbent-sha <sha> | --new-sha <sha>] [--new-metric <num>] [--repair-token <tok>] [--repair-expires-at <iso>] [--notes <text>] [--slim]',
+  ],
+  'repair-abandon': [
+    'Usage: swarm-ctl.mjs repair-abandon --state <path> --candidate <C-001> --worker <name> [--reason <text>]',
   ],
   close: [
     'Usage: swarm-ctl.mjs close --state <path> --reason <converged|budget_exhausted|plateau|user_stop|found_repro|pivot_scope|scope_exhausted>',
   ],
   'sync-incumbent': [
-    'Usage: swarm-ctl.mjs sync-incumbent --run-dir <dir> --incumbent-sha <sha> [--incumbent-metric <num>] [--reason <text>]',
+    'Usage: swarm-ctl.mjs sync-incumbent --state <path> --incumbent-sha <sha> [--incumbent-metric <num>] [--reason <text>] [--invalidate-repairs] [--skip-repair-cleanup]',
   ],
 };
 
@@ -445,6 +456,102 @@ function formatId(prefix, index) {
   return `${prefix}-${String(index).padStart(3, '0')}`;
 }
 
+function isIsoExpired(iso, nowMs = Date.now()) {
+  if (typeof iso !== 'string' || iso.trim() === '') return false;
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return false;
+  return ms <= nowMs;
+}
+
+function writeFileAtomicSync(fp, data) {
+  const tmpPath = `${fp}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    fs.writeFileSync(tmpPath, data, 'utf8');
+    fs.renameSync(tmpPath, fp);
+  } catch (err) {
+    try { fs.rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+    throw err;
+  }
+}
+
+// Acquire <run_dir>/.repair.lock strictly OUTSIDE .swarm.lock (zero lock nesting).
+function cleanupRepairTokensOutsideSwarmLock(runDir, tokens, reasonText = 'swarm_cleanup') {
+  const uniqueTokens = Array.from(new Set((tokens || []).filter((t) => typeof t === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(t))));
+  if (uniqueTokens.length === 0) return [];
+  const repairsDir = path.join(runDir, 'repairs');
+  if (!fs.existsSync(repairsDir)) return [];
+  const lockPath = path.join(runDir, '.repair.lock');
+  const lockToken = crypto.randomUUID();
+  const hostname = os.hostname();
+  const deadline = Date.now() + 10_000;
+  let acquired = false;
+
+  while (!acquired) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx');
+      try {
+        fs.writeFileSync(fd, JSON.stringify({
+          pid: process.pid,
+          host: hostname,
+          token: lockToken,
+          acquired_at: new Date().toISOString(),
+          lease_sec: 60,
+        }) + '\n', 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      acquired = true;
+      break;
+    } catch (err) {
+      if (!err || err.code !== 'EEXIST') return [];
+      let reclaim = false;
+      try {
+        const holder = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+        const ageSec = (Date.now() - Date.parse(String(holder?.acquired_at || ''))) / 1000;
+        if (holder?.host === hostname && Number.isInteger(Number(holder?.pid))) {
+          try { process.kill(Number(holder.pid), 0); } catch (ke) { if (ke && ke.code === 'ESRCH') reclaim = true; }
+        } else if (Number.isFinite(ageSec) && ageSec >= 300) {
+          reclaim = true;
+        }
+      } catch {
+        try { if ((Date.now() - fs.statSync(lockPath).mtimeMs) / 1000 >= 300) reclaim = true; } catch { continue; }
+      }
+      if (reclaim) {
+        try { fs.rmSync(lockPath, { force: true }); } catch { /* retry */ }
+        continue;
+      }
+      if (Date.now() >= deadline) return [];
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+  }
+
+  const cleaned = [];
+  try {
+    const nowIso = new Date().toISOString();
+    for (const tok of uniqueTokens) {
+      const fp = path.join(repairsDir, `${tok}.json`);
+      if (!fs.existsSync(fp)) continue;
+      try {
+        const doc = JSON.parse(fs.readFileSync(fp, 'utf8'));
+        if (doc && (doc.status === 'pending' || doc.status === 'checked_out')) {
+          doc.status = 'exhausted';
+          doc.attempts_left = 0;
+          doc.settle_reason = reasonText;
+          doc.settled_at = nowIso;
+          writeFileAtomicSync(fp, JSON.stringify(doc, null, 2) + '\n');
+          cleaned.push(tok);
+        }
+      } catch { /* ignore unreadable token */ }
+    }
+  } finally {
+    try {
+      const cur = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      if (cur?.token === lockToken) fs.rmSync(lockPath, { force: true });
+    } catch { /* ignore */ }
+  }
+  return cleaned;
+}
+
 function outcomeToState(outcome) {
   switch (outcome) {
     case 'promoted':
@@ -457,6 +564,8 @@ function outcomeToState(outcome) {
       return 'REJECTED_CHEAT';
     case 'stale_base':
       return 'STALE_BASE';
+    case 'repair_requested':
+      return 'REPAIR_REQUESTED';
     default:
       throw new CliError(`Unsupported outcome: ${outcome}`);
   }
@@ -645,7 +754,7 @@ async function cmdPropose(flags) {
     if (!force) {
       const conflicts = [];
       for (const existing of state.proposals) {
-        if (!IN_FLIGHT_PROPOSAL_STATES.has(existing.state)) continue;
+        if (!IN_FLIGHT_PROPOSAL_STATES.has(existing.state) && !REPAIR_PROPOSAL_STATES.has(existing.state)) continue;
         const sameProblem = existing.problem_id === problemId;
         const overlappingScopes = [];
         for (const s1 of writeScopes) {
@@ -760,7 +869,7 @@ async function cmdCritique(flags) {
         extra: { proposal_id: proposalId },
       });
     }
-    if (TERMINAL_PROPOSAL_STATES.has(proposal.state)) {
+    if (TERMINAL_PROPOSAL_STATES.has(proposal.state) || REPAIR_PROPOSAL_STATES.has(proposal.state)) {
       reject3({
         ok: false,
         reason: 'invalid_proposal_state',
@@ -1024,20 +1133,14 @@ async function cmdSubmit(flags) {
   const rawScopeHash = optionalString(flags, 'scope-hash', undefined);
   const scopeHash =
     rawScopeHash !== undefined && rawScopeHash.trim() !== '' ? rawScopeHash.trim() : undefined;
+  const rawRepairOf = optionalString(flags, 'repair-of', undefined);
+  const repairOf = rawRepairOf !== undefined && rawRepairOf.trim() !== '' ? rawRepairOf.trim() : undefined;
   const force = Boolean(flags.force);
 
-  await withLock(runDir, () => {
+  const postLockResult = await withLock(runDir, () => {
     const state = readState(statePath);
     if (state.status !== 'active') {
       reject3({ ok: false, reason: 'not_active', status: state.status });
-    }
-    if (state.evaluations_used >= state.budget) {
-      reject3({
-        ok: false,
-        reason: 'budget_exhausted',
-        evaluations_used: state.evaluations_used,
-        budget: state.budget,
-      });
     }
     const proposal = state.proposals.find((p) => p.id === proposalId);
     if (!proposal) {
@@ -1047,13 +1150,98 @@ async function cmdSubmit(flags) {
         extra: { proposal_id: proposalId },
       });
     }
-    if (TERMINAL_PROPOSAL_STATES.has(proposal.state)) {
-      reject3({
-        ok: false,
-        reason: 'invalid_proposal_state',
-        proposal_id: proposalId,
-        state: proposal.state,
-      });
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    let parentCand = null;
+
+    if (repairOf) {
+      parentCand = state.candidates.find((c) => c.repair_token === repairOf && c.proposal_id === proposalId) || null;
+      if (!parentCand || parentCand.worker !== worker || parentCand.state !== 'REPAIR_REQUESTED' || proposal.state !== 'REPAIR_REQUESTED') {
+        reject3({
+          ok: false,
+          reason: 'invalid_repair_parent',
+          proposal_id: proposalId,
+          repair_token: repairOf,
+          parent_state: parentCand?.state || null,
+          proposal_state: proposal.state,
+        });
+      }
+      if (baseSha !== state.incumbent_sha || parentCand.base_sha !== state.incumbent_sha) {
+        parentCand.state = 'STALE_BASE';
+        parentCand.outcome = 'stale_base';
+        parentCand.current_incumbent_sha = state.incumbent_sha;
+        parentCand.updated_at = nowIso;
+        proposal.state = 'STALE_BASE';
+        proposal.updated_at = nowIso;
+        appendBoardEvent(boardPath, state, 'control', 'repair_rejected_stale', {
+          candidate_id: parentCand.id,
+          proposal_id: proposal.id,
+          repair_token: repairOf,
+          incumbent_sha: state.incumbent_sha,
+        });
+        writeStateAtomic(statePath, state);
+        return {
+          rejectPayload: { ok: false, reason: 'stale_base', candidate_id: parentCand.id, proposal_id: proposal.id, repair_token: repairOf, incumbent_sha: state.incumbent_sha },
+          tokensToInvalidate: [repairOf],
+          cleanupReason: 'swarm_repair_stale_base',
+        };
+      }
+      if (isIsoExpired(parentCand.repair_expires_at, nowMs)) {
+        parentCand.state = 'DISCARDED';
+        parentCand.outcome = 'discarded';
+        parentCand.notes = 'repair_ttl_expired';
+        parentCand.updated_at = nowIso;
+        proposal.state = 'DISCARDED';
+        proposal.updated_at = nowIso;
+        appendBoardEvent(boardPath, state, 'control', 'repair_ttl_expired', {
+          candidate_id: parentCand.id,
+          proposal_id: proposal.id,
+          repair_token: repairOf,
+        });
+        writeStateAtomic(statePath, state);
+        return {
+          rejectPayload: { ok: false, reason: 'repair_ttl_expired', candidate_id: parentCand.id, proposal_id: proposal.id, repair_token: repairOf },
+          tokensToInvalidate: [repairOf],
+          cleanupReason: 'repair_ttl_expired',
+        };
+      }
+      if (state.evaluations_used >= state.budget) {
+        parentCand.state = 'DISCARDED';
+        parentCand.outcome = 'discarded';
+        parentCand.notes = 'repair_budget_exhausted';
+        parentCand.updated_at = nowIso;
+        proposal.state = 'DISCARDED';
+        proposal.updated_at = nowIso;
+        appendBoardEvent(boardPath, state, 'control', 'repair_budget_exhausted', {
+          candidate_id: parentCand.id,
+          proposal_id: proposal.id,
+          repair_token: repairOf,
+        });
+        writeStateAtomic(statePath, state);
+        return {
+          rejectPayload: { ok: false, reason: 'budget_exhausted', candidate_id: parentCand.id, proposal_id: proposal.id, repair_token: repairOf, evaluations_used: state.evaluations_used, budget: state.budget },
+          tokensToInvalidate: [repairOf],
+          cleanupReason: 'repair_budget_exhausted',
+        };
+      }
+    } else {
+      if (state.evaluations_used >= state.budget) {
+        reject3({
+          ok: false,
+          reason: 'budget_exhausted',
+          evaluations_used: state.evaluations_used,
+          budget: state.budget,
+        });
+      }
+      if (TERMINAL_PROPOSAL_STATES.has(proposal.state) || REPAIR_PROPOSAL_STATES.has(proposal.state)) {
+        reject3({
+          ok: false,
+          reason: 'invalid_proposal_state',
+          proposal_id: proposalId,
+          state: proposal.state,
+        });
+      }
     }
 
     if (scopeHash && !force) {
@@ -1074,7 +1262,6 @@ async function cmdSubmit(flags) {
       }
     }
 
-    const nowIso = new Date().toISOString();
     const id = formatId('C', state.candidates.length + 1);
     state.evaluations_used += 1;
 
@@ -1087,6 +1274,7 @@ async function cmdSubmit(flags) {
       sha,
       base_sha: baseSha,
       ...(scopeHash ? { scope_hash: scopeHash } : {}),
+      ...(repairOf && parentCand ? { repair_of_token: repairOf, repair_parent_id: parentCand.id } : {}),
       fast_metric: fastMetric,
       predict_buckets: predictBuckets,
       description,
@@ -1095,6 +1283,15 @@ async function cmdSubmit(flags) {
       created_at: nowIso,
       updated_at: nowIso,
     };
+
+    if (parentCand) {
+      parentCand.state = 'DISCARDED';
+      parentCand.outcome = 'discarded';
+      parentCand.superseded_by = id;
+      parentCand.repair_candidate_id = id;
+      parentCand.updated_at = nowIso;
+      proposal.state = 'IMPLEMENTING';
+    }
 
     state.candidates.push(candidate);
     proposal.updated_at = nowIso;
@@ -1106,6 +1303,7 @@ async function cmdSubmit(flags) {
       sha,
       base_sha: baseSha,
       ...(scopeHash ? { scope_hash: scopeHash } : {}),
+      ...(repairOf ? { repair_of_token: repairOf } : {}),
       fast_metric: fastMetric,
       predict_buckets: predictBuckets,
       description,
@@ -1115,41 +1313,71 @@ async function cmdSubmit(flags) {
     writeStateAtomic(statePath, state);
 
     if (flags.slim) {
-      emit({
-        ok: true,
-        id: candidate.id,
-        proposal_id: candidate.proposal_id,
-        state: candidate.state,
-        base_sha: candidate.base_sha,
-        incumbent_sha: state.incumbent_sha,
-        evaluations_used: state.evaluations_used,
-        budget: state.budget,
-        stop_recommended: state.evaluations_used >= state.budget,
-        seq: event.seq,
-      });
-      return;
+      return {
+        emitPayload: {
+          ok: true,
+          id: candidate.id,
+          proposal_id: candidate.proposal_id,
+          state: candidate.state,
+          base_sha: candidate.base_sha,
+          incumbent_sha: state.incumbent_sha,
+          evaluations_used: state.evaluations_used,
+          budget: state.budget,
+          stop_recommended: state.evaluations_used >= state.budget,
+          seq: event.seq,
+        },
+      };
     }
 
-    emit({
-      ok: true,
-      candidate,
-      evaluations_used: state.evaluations_used,
-      budget: state.budget,
-      seq: event.seq,
-    });
+    return {
+      emitPayload: {
+        ok: true,
+        candidate,
+        evaluations_used: state.evaluations_used,
+        budget: state.budget,
+        seq: event.seq,
+      },
+    };
   });
+
+  if (postLockResult?.tokensToInvalidate?.length) {
+    cleanupRepairTokensOutsideSwarmLock(runDir, postLockResult.tokensToInvalidate, postLockResult.cleanupReason);
+  }
+  if (postLockResult?.rejectPayload) {
+    reject3(postLockResult.rejectPayload);
+  }
+  emit(postLockResult.emitPayload);
 }
 
 async function cmdNextEval(flags) {
   const { statePath, runDir, boardPath } = resolvePaths(flags);
 
-  await withLock(runDir, () => {
+  const nextEvalRes = await withLock(runDir, () => {
     const state = readState(statePath);
-    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
     const staleCandidates = [];
+    const expiredRepairs = [];
+    const tokensToInvalidate = [];
     const eligible = [];
 
     state.candidates.forEach((cand, idx) => {
+      if (cand.state === 'REPAIR_REQUESTED') {
+        if (isIsoExpired(cand.repair_expires_at, nowMs)) {
+          cand.state = 'DISCARDED';
+          cand.outcome = 'discarded';
+          cand.notes = 'repair_ttl_expired';
+          cand.updated_at = nowIso;
+          const prop = state.proposals.find((p) => p.id === cand.proposal_id);
+          if (prop && prop.state === 'REPAIR_REQUESTED') {
+            prop.state = 'DISCARDED';
+            prop.updated_at = nowIso;
+          }
+          expiredRepairs.push(cand);
+          if (cand.repair_token) tokensToInvalidate.push(cand.repair_token);
+        }
+        return;
+      }
       if (cand.state !== 'QUEUED_FOR_GATE') return;
       if (cand.base_sha !== state.incumbent_sha) {
         cand.state = 'STALE_BASE';
@@ -1182,11 +1410,17 @@ async function cmdNextEval(flags) {
       selected.updated_at = nowIso;
     }
 
-    if (staleCandidates.length > 0 || selected !== null) {
+    if (staleCandidates.length > 0 || expiredRepairs.length > 0 || selected !== null) {
       if (staleCandidates.length > 0) {
         appendBoardEvent(boardPath, state, 'control', 'candidates_marked_stale', {
           candidate_ids: staleCandidates.map((c) => c.id),
           incumbent_sha: state.incumbent_sha,
+        });
+      }
+      if (expiredRepairs.length > 0) {
+        appendBoardEvent(boardPath, state, 'control', 'repairs_expired', {
+          candidate_ids: expiredRepairs.map((c) => c.id),
+          repair_tokens: tokensToInvalidate,
         });
       }
       if (selected !== null) {
@@ -1201,27 +1435,39 @@ async function cmdNextEval(flags) {
 
     if (flags.slim) {
       const staleIds = staleCandidates.map((c) => c.id);
-      emit({
-        ok: true,
-        id: selected ? selected.id : null,
-        proposal_id: selected ? selected.proposal_id : null,
-        state: selected ? selected.state : null,
-        ...(selected ? { sha: selected.sha, base_sha: selected.base_sha, fast_metric: selected.fast_metric } : {}),
-        incumbent_sha: state.incumbent_sha,
-        evaluations_used: state.evaluations_used,
-        budget: state.budget,
-        stop_recommended: state.evaluations_used >= state.budget,
-        ...(staleIds.length > 0 ? { stale_ids: staleIds } : {}),
-      });
-      return;
+      const expiredIds = expiredRepairs.map((c) => c.id);
+      return {
+        tokensToInvalidate,
+        emitPayload: {
+          ok: true,
+          id: selected ? selected.id : null,
+          proposal_id: selected ? selected.proposal_id : null,
+          state: selected ? selected.state : null,
+          ...(selected ? { sha: selected.sha, base_sha: selected.base_sha, fast_metric: selected.fast_metric } : {}),
+          incumbent_sha: state.incumbent_sha,
+          evaluations_used: state.evaluations_used,
+          budget: state.budget,
+          stop_recommended: state.evaluations_used >= state.budget,
+          ...(staleIds.length > 0 ? { stale_ids: staleIds } : {}),
+          ...(expiredIds.length > 0 ? { expired_repair_ids: expiredIds } : {}),
+        },
+      };
     }
 
-    emit({
-      ok: true,
-      candidate: selected,
-      stale_candidates: staleCandidates,
-    });
+    return {
+      tokensToInvalidate,
+      emitPayload: {
+        ok: true,
+        candidate: selected,
+        stale_candidates: staleCandidates,
+        ...(expiredRepairs.length > 0 ? { expired_repairs: expiredRepairs } : {}),
+      },
+    };
   });
+  if (nextEvalRes.tokensToInvalidate.length > 0) {
+    cleanupRepairTokensOutsideSwarmLock(runDir, nextEvalRes.tokensToInvalidate, 'repair_ttl_expired');
+  }
+  emit(nextEvalRes.emitPayload);
 }
 
 async function cmdResolve(flags) {
@@ -1238,6 +1484,10 @@ async function cmdResolve(flags) {
     flags['new-metric'] !== undefined
       ? parseFiniteNumber(flags['new-metric'], 'new-metric')
       : undefined;
+  const rawRepairToken = optionalString(flags, 'repair-token', undefined);
+  const repairToken = rawRepairToken !== undefined ? rawRepairToken.trim() : undefined;
+  const rawRepairExpiresAt = optionalString(flags, 'repair-expires-at', undefined);
+  const repairExpiresAt = rawRepairExpiresAt !== undefined ? rawRepairExpiresAt.trim() : undefined;
   const notes = optionalString(flags, 'notes', '');
 
   if (outcome === 'promoted' && (!newIncumbentSha || newIncumbentSha.trim() === '')) {
@@ -1246,8 +1496,16 @@ async function cmdResolve(flags) {
       reason: 'missing_new_incumbent_sha',
     });
   }
+  if (outcome === 'repair_requested') {
+    if (!repairToken || !repairExpiresAt || !Number.isFinite(Date.parse(repairExpiresAt))) {
+      throw new CliError('Outcome "repair_requested" requires --repair-token <tok> and valid ISO --repair-expires-at <iso>', {
+        exitCode: 2,
+        reason: 'missing_repair_metadata',
+      });
+    }
+  }
 
-  await withLock(runDir, () => {
+  const resolveRes = await withLock(runDir, () => {
     const state = readState(statePath);
     const candidate = state.candidates.find((c) => c.id === candidateId);
     if (!candidate) {
@@ -1270,24 +1528,60 @@ async function cmdResolve(flags) {
       });
     }
 
-    const terminalState = outcomeToState(outcome);
     const nowIso = new Date().toISOString();
-    candidate.state = terminalState;
-    candidate.outcome = outcome;
-    if (notes) candidate.notes = notes;
-    candidate.resolved_at = nowIso;
+    const tokensToInvalidate = [];
+    let cleanupReason = 'swarm_cleanup';
+    let effectiveOutcome = outcome;
+    let effectiveNotes = notes;
+
+    if (candidate.state === 'REPAIR_REQUESTED') {
+      if (outcome !== 'discarded' && outcome !== 'stale_base') {
+        reject3({
+          ok: false,
+          reason: 'invalid_repair_resolution',
+          candidate_id: candidateId,
+          state: candidate.state,
+          outcome,
+        });
+      }
+      if (candidate.repair_token) tokensToInvalidate.push(candidate.repair_token);
+      cleanupReason = outcome === 'stale_base' ? 'swarm_repair_stale_base' : 'swarm_repair_discarded';
+    } else if (outcome === 'repair_requested') {
+      if (candidate.base_sha !== state.incumbent_sha) {
+        effectiveOutcome = 'stale_base';
+        effectiveNotes = effectiveNotes || 'repair_base_stale';
+        tokensToInvalidate.push(repairToken);
+        cleanupReason = 'swarm_repair_stale_base';
+      } else if (state.evaluations_used >= state.budget) {
+        effectiveOutcome = 'discarded';
+        effectiveNotes = effectiveNotes || 'repair_budget_exhausted';
+        tokensToInvalidate.push(repairToken);
+        cleanupReason = 'repair_budget_exhausted';
+      }
+    }
+
+    const nextState = outcomeToState(effectiveOutcome);
+    candidate.state = nextState;
+    candidate.outcome = effectiveOutcome;
+    if (effectiveNotes) candidate.notes = effectiveNotes;
+    if (effectiveOutcome === 'repair_requested') {
+      candidate.repair_token = repairToken;
+      candidate.repair_expires_at = repairExpiresAt;
+    } else {
+      candidate.resolved_at = nowIso;
+    }
     candidate.updated_at = nowIso;
 
     const proposal = state.proposals.find((p) => p.id === candidate.proposal_id) || null;
     if (proposal) {
-      proposal.state = terminalState;
+      proposal.state = nextState;
       proposal.updated_at = nowIso;
     }
 
     const rebaseCandidates = [];
     let incumbentEvent = null;
 
-    if (outcome === 'promoted') {
+    if (effectiveOutcome === 'promoted') {
       const prevSha = state.incumbent_sha;
       const nextSha = newIncumbentSha.trim();
       candidate.new_incumbent_sha = nextSha;
@@ -1300,20 +1594,31 @@ async function cmdResolve(flags) {
 
       for (const other of state.candidates) {
         if (other.id === candidate.id) continue;
-        if (other.state === 'QUEUED_FOR_GATE' && other.base_sha !== state.incumbent_sha) {
+        if ((other.state === 'QUEUED_FOR_GATE' || other.state === 'REPAIR_REQUESTED') && other.base_sha !== state.incumbent_sha) {
+          const wasRepair = other.state === 'REPAIR_REQUESTED';
           other.state = 'STALE_BASE';
           other.current_incumbent_sha = state.incumbent_sha;
           other.updated_at = nowIso;
           rebaseCandidates.push(other);
+          if (wasRepair) {
+            other.outcome = 'stale_base';
+            const otherProp = state.proposals.find((p) => p.id === other.proposal_id);
+            if (otherProp && otherProp.state === 'REPAIR_REQUESTED') {
+              otherProp.state = 'STALE_BASE';
+              otherProp.updated_at = nowIso;
+            }
+            if (other.repair_token) tokensToInvalidate.push(other.repair_token);
+            cleanupReason = 'swarm_repair_stale_base';
+          }
         }
       }
 
       appendBoardEvent(boardPath, state, 'control', 'candidate_resolved', {
         candidate_id: candidate.id,
         proposal_id: candidate.proposal_id,
-        outcome,
-        state: terminalState,
-        notes,
+        outcome: effectiveOutcome,
+        state: nextState,
+        notes: effectiveNotes,
       });
 
       incumbentEvent = appendBoardEvent(boardPath, state, 'control', 'incumbent_updated', {
@@ -1328,9 +1633,10 @@ async function cmdResolve(flags) {
       appendBoardEvent(boardPath, state, 'control', 'candidate_resolved', {
         candidate_id: candidate.id,
         proposal_id: candidate.proposal_id,
-        outcome,
-        state: terminalState,
-        notes,
+        outcome: effectiveOutcome,
+        state: nextState,
+        ...(effectiveOutcome === 'repair_requested' ? { repair_token: repairToken, repair_expires_at: repairExpiresAt } : {}),
+        notes: effectiveNotes,
       });
     }
 
@@ -1338,36 +1644,47 @@ async function cmdResolve(flags) {
 
     if (flags.slim) {
       const rebaseIds = rebaseCandidates.map((c) => c.id);
-      emit({
-        ok: true,
-        id: candidate.id,
-        proposal_id: candidate.proposal_id,
-        state: candidate.state,
-        base_sha: candidate.base_sha,
-        incumbent_sha: state.incumbent_sha,
-        ...(state.incumbent_metric !== null && state.incumbent_metric !== undefined
-          ? { incumbent_metric: state.incumbent_metric }
-          : {}),
-        evaluations_used: state.evaluations_used,
-        budget: state.budget,
-        stop_recommended: state.evaluations_used >= state.budget,
-        ...(incumbentEvent ? { seq: incumbentEvent.seq } : {}),
-        ...(rebaseIds.length > 0 ? { rebase_ids: rebaseIds } : {}),
-      });
-      return;
+      return {
+        tokensToInvalidate,
+        cleanupReason,
+        emitPayload: {
+          ok: true,
+          id: candidate.id,
+          proposal_id: candidate.proposal_id,
+          state: candidate.state,
+          base_sha: candidate.base_sha,
+          incumbent_sha: state.incumbent_sha,
+          ...(state.incumbent_metric !== null && state.incumbent_metric !== undefined
+            ? { incumbent_metric: state.incumbent_metric }
+            : {}),
+          evaluations_used: state.evaluations_used,
+          budget: state.budget,
+          stop_recommended: state.evaluations_used >= state.budget,
+          ...(incumbentEvent ? { seq: incumbentEvent.seq } : {}),
+          ...(rebaseIds.length > 0 ? { rebase_ids: rebaseIds } : {}),
+        },
+      };
     }
 
-    emit({
-      ok: true,
-      candidate,
-      proposal,
-      incumbent_sha: state.incumbent_sha,
-      incumbent_metric: state.incumbent_metric,
-      rebase_candidates: rebaseCandidates,
-      stop_recommended: state.evaluations_used >= state.budget,
-      ...(incumbentEvent ? { seq: incumbentEvent.seq } : {}),
-    });
+    return {
+      tokensToInvalidate,
+      cleanupReason,
+      emitPayload: {
+        ok: true,
+        candidate,
+        proposal,
+        incumbent_sha: state.incumbent_sha,
+        incumbent_metric: state.incumbent_metric,
+        rebase_candidates: rebaseCandidates,
+        stop_recommended: state.evaluations_used >= state.budget,
+        ...(incumbentEvent ? { seq: incumbentEvent.seq } : {}),
+      },
+    };
   });
+  if (resolveRes.tokensToInvalidate.length > 0) {
+    cleanupRepairTokensOutsideSwarmLock(runDir, resolveRes.tokensToInvalidate, resolveRes.cleanupReason);
+  }
+  emit(resolveRes.emitPayload);
 }
 
 async function cmdBoard(flags) {
@@ -1432,7 +1749,7 @@ async function cmdStatus(flags) {
     const stalled = state.status === 'active' && elapsedSec > stallSec;
 
     const activeProposals = state.proposals
-      .filter((p) => IN_FLIGHT_PROPOSAL_STATES.has(p.state))
+      .filter((p) => IN_FLIGHT_PROPOSAL_STATES.has(p.state) || REPAIR_PROPOSAL_STATES.has(p.state))
       .map((p) => ({
         id: p.id,
         worker: p.worker,
@@ -1441,6 +1758,17 @@ async function cmdStatus(flags) {
         state: p.state,
         critique_rounds: p.critique_rounds,
         write_scopes: p.write_scopes,
+      }));
+
+    const repairCandidates = state.candidates
+      .filter((c) => c.state === 'REPAIR_REQUESTED')
+      .map((c) => ({
+        id: c.id,
+        proposal_id: c.proposal_id,
+        worker: c.worker,
+        base_sha: c.base_sha,
+        repair_token: c.repair_token || null,
+        repair_expires_at: c.repair_expires_at || null,
       }));
 
     const queuedCandidates = state.candidates
@@ -1490,6 +1818,7 @@ async function cmdStatus(flags) {
       local_discard_streak: localDiscardStreak,
       pivot_recommended: pivotRecommended,
       active_proposals: activeProposals,
+      repair_candidates: repairCandidates,
       queued_candidates: queuedCandidates,
       stale_candidates: staleCandidates,
       stalled,
@@ -1507,8 +1836,10 @@ async function cmdSyncIncumbent(flags) {
     ? parseFiniteNumber(flags['incumbent-metric'], 'incumbent-metric')
     : undefined;
   const reason = optionalString(flags, 'reason', 'incumbent_amended').trim() || 'incumbent_amended';
+  const invalidateRepairs = Boolean(flags['invalidate-repairs']);
+  const skipRepairCleanup = Boolean(flags['skip-repair-cleanup']);
 
-  await withLock(runDir, () => {
+  const syncRes = await withLock(runDir, () => {
     const state = readState(statePath);
     if (state.status !== 'active') {
       reject3({ ok: false, reason: 'not_active', status: state.status });
@@ -1523,12 +1854,25 @@ async function cmdSyncIncumbent(flags) {
     }
 
     const staleCandidates = [];
+    const tokensToInvalidate = [];
     for (const cand of state.candidates || []) {
-      if (cand.state === 'QUEUED_FOR_GATE' && cand.base_sha !== incumbentSha) {
+      if (cand.state === 'QUEUED_FOR_GATE' && (cand.base_sha !== incumbentSha || invalidateRepairs)) {
         cand.state = 'STALE_BASE';
         cand.current_incumbent_sha = incumbentSha;
         cand.updated_at = nowIso;
         staleCandidates.push(cand.id);
+      } else if (cand.state === 'REPAIR_REQUESTED' && (cand.base_sha !== incumbentSha || invalidateRepairs)) {
+        cand.state = 'STALE_BASE';
+        cand.outcome = 'stale_base';
+        cand.current_incumbent_sha = incumbentSha;
+        cand.updated_at = nowIso;
+        staleCandidates.push(cand.id);
+        const prop = (state.proposals || []).find((p) => p.id === cand.proposal_id);
+        if (prop && prop.state === 'REPAIR_REQUESTED') {
+          prop.state = 'STALE_BASE';
+          prop.updated_at = nowIso;
+        }
+        if (cand.repair_token) tokensToInvalidate.push(cand.repair_token);
       }
     }
 
@@ -1542,14 +1886,69 @@ async function cmdSyncIncumbent(flags) {
     });
     writeStateAtomic(statePath, state);
 
-    emit({
-      ok: true,
-      incumbent_sha: state.incumbent_sha,
-      incumbent_metric: state.incumbent_metric,
-      stale_candidates: staleCandidates,
-      seq: event.seq,
-    });
+    return {
+      tokensToInvalidate,
+      emitPayload: {
+        ok: true,
+        incumbent_sha: state.incumbent_sha,
+        incumbent_metric: state.incumbent_metric,
+        stale_candidates: staleCandidates,
+        seq: event.seq,
+      },
+    };
   });
+  if (!skipRepairCleanup && syncRes.tokensToInvalidate.length > 0) {
+    cleanupRepairTokensOutsideSwarmLock(runDir, syncRes.tokensToInvalidate, 'swarm_sync_incumbent');
+  }
+  emit(syncRes.emitPayload);
+}
+
+async function cmdRepairAbandon(flags) {
+  const { statePath, runDir, boardPath } = resolvePaths(flags);
+  const candidateId = requireString(flags, 'candidate');
+  const worker = requireString(flags, 'worker');
+  const reason = optionalString(flags, 'reason', 'repair_abandoned').trim() || 'repair_abandoned';
+
+  const res = await withLock(runDir, () => {
+    const state = readState(statePath);
+    const cand = state.candidates.find((c) => c.id === candidateId);
+    if (!cand) {
+      throw new CliError(`Candidate not found: ${candidateId}`, { exitCode: 2, reason: 'candidate_not_found' });
+    }
+    if (cand.worker !== worker) {
+      reject3({ ok: false, reason: 'worker_mismatch', expected_worker: cand.worker, actual_worker: worker });
+    }
+    if (cand.state !== 'REPAIR_REQUESTED') {
+      reject3({ ok: false, reason: 'invalid_candidate_state', candidate_id: candidateId, state: cand.state });
+    }
+    const nowIso = new Date().toISOString();
+    cand.state = 'DISCARDED';
+    cand.outcome = 'discarded';
+    cand.notes = reason;
+    cand.resolved_at = nowIso;
+    cand.updated_at = nowIso;
+    const prop = state.proposals.find((p) => p.id === cand.proposal_id);
+    if (prop && prop.state === 'REPAIR_REQUESTED') {
+      prop.state = 'DISCARDED';
+      prop.updated_at = nowIso;
+    }
+    const event = appendBoardEvent(boardPath, state, 'control', 'repair_abandoned', {
+      candidate_id: cand.id,
+      proposal_id: cand.proposal_id,
+      worker,
+      repair_token: cand.repair_token || null,
+      reason,
+    });
+    writeStateAtomic(statePath, state);
+    return {
+      tokensToInvalidate: cand.repair_token ? [cand.repair_token] : [],
+      emitPayload: { ok: true, id: cand.id, proposal_id: cand.proposal_id, state: cand.state, seq: event.seq },
+    };
+  });
+  if (res.tokensToInvalidate.length > 0) {
+    cleanupRepairTokensOutsideSwarmLock(runDir, res.tokensToInvalidate, 'repair_abandoned');
+  }
+  emit(res.emitPayload);
 }
 
 async function cmdClose(flags) {
@@ -1561,7 +1960,7 @@ async function cmdClose(flags) {
     );
   }
 
-  await withLock(runDir, () => {
+  const closeRes = await withLock(runDir, () => {
     const state = readState(statePath);
     if (state.status === 'closed') {
       reject3({
@@ -1573,6 +1972,21 @@ async function cmdClose(flags) {
     }
 
     const nowIso = new Date().toISOString();
+    const tokensToInvalidate = [];
+    for (const cand of state.candidates || []) {
+      if (cand.state === 'REPAIR_REQUESTED') {
+        cand.state = 'DISCARDED';
+        cand.outcome = 'discarded';
+        cand.notes = 'swarm_closed';
+        cand.updated_at = nowIso;
+        const prop = (state.proposals || []).find((p) => p.id === cand.proposal_id);
+        if (prop && prop.state === 'REPAIR_REQUESTED') {
+          prop.state = 'DISCARDED';
+          prop.updated_at = nowIso;
+        }
+        if (cand.repair_token) tokensToInvalidate.push(cand.repair_token);
+      }
+    }
     state.status = 'closed';
     state.close_reason = reason;
     state.closed_at = nowIso;
@@ -1587,14 +2001,21 @@ async function cmdClose(flags) {
     });
     writeStateAtomic(statePath, state);
 
-    emit({
-      ok: true,
-      status: state.status,
-      close_reason: state.close_reason,
-      closed_at: state.closed_at,
-      seq: event.seq,
-    });
+    return {
+      tokensToInvalidate,
+      emitPayload: {
+        ok: true,
+        status: state.status,
+        close_reason: state.close_reason,
+        closed_at: state.closed_at,
+        seq: event.seq,
+      },
+    };
   });
+  if (closeRes.tokensToInvalidate.length > 0) {
+    cleanupRepairTokensOutsideSwarmLock(runDir, closeRes.tokensToInvalidate, 'swarm_closed');
+  }
+  emit(closeRes.emitPayload);
 }
 
 function globToRegex(globPattern) {
@@ -1730,6 +2151,9 @@ async function main() {
         break;
       case 'sync-incumbent':
         await cmdSyncIncumbent(flags);
+        break;
+      case 'repair-abandon':
+        await cmdRepairAbandon(flags);
         break;
       case 'close':
         await cmdClose(flags);

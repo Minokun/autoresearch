@@ -632,5 +632,173 @@ assert_js "$SYNC_SAME" 'data.ok === true && data.incumbent_sha === "sha0" && dat
 SYNC_ADV=$(node "$CTL" sync-incumbent --state "$STATE_SYNC" --incumbent-sha sha1_amend --incumbent-metric 0.58 --reason "tracked amend")
 assert_js "$SYNC_ADV" 'data.ok === true && data.incumbent_sha === "sha1_amend" && data.incumbent_metric === 0.58 && data.stale_candidates[0] === "C-001"' "sync-incumbent with new SHA sweeps QUEUED_FOR_GATE to STALE_BASE"
 
+# ============================================================================
+# Batch 2: REPAIR_REQUESTED state machine, --repair-of supersession, cleanup
+# ============================================================================
+RUN_REP="$TMP_ROOT/run_repair_sm"
+mkdir -p "$RUN_REP/repairs"
+node "$CTL" init --run-dir "$RUN_REP" --mode experiment --incumbent-sha rbase0 --incumbent-metric 0.50 --budget 3 --critique-cap 1 >/dev/null
+STATE_REP="$RUN_REP/swarm-state.json"
+FUTURE_ISO=$(node -e 'console.log(new Date(Date.now() + 600000).toISOString())')
+PAST_ISO=$(node -e 'console.log(new Date(Date.now() - 60000).toISOString())')
+
+# Helper to seed a repair token JSON file for post-lock cleanup verification
+seed_repair_tok() {
+  local tok="$1" status="$2" exp="$3"
+  node -e '
+    const fs = require("fs");
+    const [p, tok, status, exp] = process.argv.slice(1);
+    fs.writeFileSync(p, JSON.stringify({
+      token: tok, base_sha: "rbase0", candidate_sha: "rcand1",
+      status, attempts_left: 1, expires_at: exp, rubric_epoch: 1
+    }, null, 2) + "\n");
+  ' "$RUN_REP/repairs/${tok}.json" "$tok" "$status" "$exp"
+}
+
+node "$CTL" propose --state "$STATE_REP" --worker w1 --channel wildcard --problem-id P-R1 --hypothesis "h1" --write-scopes "src/r1.py" --base-sha rbase0 >/dev/null
+node "$CTL" submit --state "$STATE_REP" --proposal P-001 --worker w1 --sha rcand1 --base-sha rbase0 --fast-metric 0.60 --description "cand1" >/dev/null
+node "$CTL" next-eval --state "$STATE_REP" --slim >/dev/null
+
+# resolve --outcome repair_requested requires --repair-token and valid ISO --repair-expires-at
+RES_MISS_CODE=0
+node "$CTL" resolve --state "$STATE_REP" --candidate C-001 --outcome repair_requested >/dev/null 2>&1 || RES_MISS_CODE=$?
+[[ "$RES_MISS_CODE" -ne 0 ]] && pass "resolve repair_requested rejects missing --repair-token/--repair-expires-at" || fail "resolve repair_requested should fail without token/expiry"
+
+RES_BADISO_CODE=0
+node "$CTL" resolve --state "$STATE_REP" --candidate C-001 --outcome repair_requested --repair-token R-1-aaaa1111 --repair-expires-at not-a-date >/dev/null 2>&1 || RES_BADISO_CODE=$?
+[[ "$RES_BADISO_CODE" -ne 0 ]] && pass "resolve repair_requested rejects invalid ISO --repair-expires-at" || fail "resolve repair_requested should fail on invalid ISO"
+
+seed_repair_tok "R-1-aaaa1111" "pending" "$FUTURE_ISO"
+RES_REP=$(node "$CTL" resolve --state "$STATE_REP" --candidate C-001 --outcome repair_requested --repair-token R-1-aaaa1111 --repair-expires-at "$FUTURE_ISO" --notes "hurt c2")
+assert_js "$RES_REP" 'data.ok === true && data.candidate.state === "REPAIR_REQUESTED" && data.candidate.repair_token === "R-1-aaaa1111"' "resolve sets REPAIR_REQUESTED with token and expiry"
+
+# While REPAIR_REQUESTED: propose, critique, and non-repair submit are locked; status reports repair_candidates & active_proposals
+REP_ST=$(node "$CTL" status --state "$STATE_REP")
+assert_js "$REP_ST" 'Array.isArray(data.active_proposals) && data.active_proposals.length >= 1 && data.active_proposals[0].state === "REPAIR_REQUESTED" && Array.isArray(data.repair_candidates) && data.repair_candidates.length === 1 && data.repair_candidates[0].id === "C-001"' "status reports repair_candidates and counts proposal in active_proposals"
+node -e '
+  const fs = require("fs");
+  const st = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+  const c1 = st.candidates.find(x => x.id === "C-001");
+  if (c1.outcome !== "repair_requested") process.exit(1);
+' "$STATE_REP" && grep -q "'repair_requested'" "$CTL" && pass "DEDUP_OUTCOMES includes repair_requested and resolve records outcome" || fail "DEDUP_OUTCOMES missing repair_requested"
+
+LOCK_PROP_CODE=0
+LOCK_PROP=$(node "$CTL" propose --state "$STATE_REP" --worker w2 --channel debate --problem-id P-R2 --hypothesis "overlap" --write-scopes "src/r1.py" --base-sha rbase0 2>/dev/null) || LOCK_PROP_CODE=$?
+[[ "$LOCK_PROP_CODE" -eq 3 ]] && assert_js "$LOCK_PROP" 'data.reason === "scope_conflict"' "propose blocked with scope_conflict while REPAIR_REQUESTED" || fail "propose should exit 3 while REPAIR_REQUESTED ($LOCK_PROP_CODE $LOCK_PROP)"
+
+LOCK_CRIT_CODE=0
+node "$CTL" critique --state "$STATE_REP" --proposal P-001 --critic live-critic --verdict challenge --notes "late" >/dev/null 2>&1 || LOCK_CRIT_CODE=$?
+[[ "$LOCK_CRIT_CODE" -ne 0 ]] && pass "critique rejected while proposal is in REPAIR_REQUESTED" || fail "critique should fail during REPAIR_REQUESTED"
+
+LOCK_SUB_CODE=0
+node "$CTL" submit --state "$STATE_REP" --proposal P-001 --worker w1 --sha rcand_nonrep --base-sha rbase0 --fast-metric 0.65 >/dev/null 2>&1 || LOCK_SUB_CODE=$?
+[[ "$LOCK_SUB_CODE" -eq 3 ]] && pass "non-repair submit rejected (exit 3) while REPAIR_REQUESTED" || fail "non-repair submit should exit 3 during REPAIR_REQUESTED ($LOCK_SUB_CODE)"
+
+# submit --repair-of supersedes parent and queues repair child
+REP_SUB=$(node "$CTL" submit --state "$STATE_REP" --proposal P-001 --worker w1 --sha rcand1_fix --base-sha rbase0 --fast-metric 0.62 --repair-of R-1-aaaa1111 --description "fix c2")
+assert_js "$REP_SUB" 'data.ok === true && data.candidate.id === "C-002" && data.candidate.repair_of_token === "R-1-aaaa1111" && data.candidate.repair_parent_id === "C-001"' "submit --repair-of queues repair child linked to parent and token"
+node -e '
+  const fs = require("fs");
+  const st = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+  const p = st.proposals.find(x => x.id === "P-001");
+  const c1 = st.candidates.find(x => x.id === "C-001");
+  if (p.state !== "IMPLEMENTING") process.exit(1);
+  if (c1.state !== "DISCARDED" || c1.superseded_by !== "C-002" || c1.repair_candidate_id !== "C-002") process.exit(2);
+' "$STATE_REP" && pass "submit --repair-of marks parent DISCARDED with superseded_by and restores proposal to IMPLEMENTING" || fail "submit --repair-of state mutation mismatch"
+
+# Resolve repair child promoted -> verify DEDUP_OUTCOMES includes repair_requested (we check via status/outcomes or next repair flow)
+node "$CTL" next-eval --state "$STATE_REP" --slim >/dev/null
+node "$CTL" resolve --state "$STATE_REP" --candidate C-002 --outcome promoted --new-incumbent-sha rbase1 --new-metric 0.62 --slim >/dev/null
+
+# Budget exhaustion downgrades resolve --outcome repair_requested
+RUN_RBDG="$TMP_ROOT/run_repair_budget"
+mkdir -p "$RUN_RBDG/repairs"
+node "$CTL" init --run-dir "$RUN_RBDG" --mode experiment --incumbent-sha bsha0 --incumbent-metric 0.50 --budget 1 >/dev/null
+STATE_RBDG="$RUN_RBDG/swarm-state.json"
+node "$CTL" propose --state "$STATE_RBDG" --worker w1 --channel wildcard --problem-id P-B1 --hypothesis "h" --write-scopes "src/b.py" --base-sha bsha0 >/dev/null
+node "$CTL" submit --state "$STATE_RBDG" --proposal P-001 --worker w1 --sha bcand1 --base-sha bsha0 --fast-metric 0.55 >/dev/null
+node "$CTL" next-eval --state "$STATE_RBDG" --slim >/dev/null
+RBDG_RES=$(node "$CTL" resolve --state "$STATE_RBDG" --candidate C-001 --outcome repair_requested --repair-token R-1-bbbb2222 --repair-expires-at "$FUTURE_ISO")
+assert_js "$RBDG_RES" 'data.ok === true && data.candidate.state === "DISCARDED"' "resolve repair_requested downgrades to DISCARDED when budget is exhausted"
+
+# Expired submit --repair-of persists mutated state AND runs post-lock token cleanup before exit 3
+RUN_REXP="$TMP_ROOT/run_repair_exp"
+mkdir -p "$RUN_REXP/repairs"
+node "$CTL" init --run-dir "$RUN_REXP" --mode experiment --incumbent-sha rbase0 --incumbent-metric 0.50 --budget 5 >/dev/null
+STATE_REXP="$RUN_REXP/swarm-state.json"
+node "$CTL" propose --state "$STATE_REXP" --worker w1 --channel wildcard --problem-id P-E1 --hypothesis "h" --write-scopes "src/e.py" --base-sha rbase0 >/dev/null
+node "$CTL" submit --state "$STATE_REXP" --proposal P-001 --worker w1 --sha ecand1 --base-sha rbase0 --fast-metric 0.55 >/dev/null
+node "$CTL" next-eval --state "$STATE_REXP" --slim >/dev/null
+seed_repair_tok_in() {
+  local dir="$1" tok="$2" exp="$3"
+  node -e '
+    const fs = require("fs");
+    fs.writeFileSync(process.argv[1], JSON.stringify({
+      token: process.argv[2], base_sha: "rbase0", candidate_sha: "ecand1",
+      status: "pending", attempts_left: 1, expires_at: process.argv[3], rubric_epoch: 1
+    }, null, 2) + "\n");
+  ' "$dir/repairs/${tok}.json" "$tok" "$exp"
+}
+seed_repair_tok_in "$RUN_REXP" "R-1-eeee1111" "$PAST_ISO"
+node "$CTL" resolve --state "$STATE_REXP" --candidate C-001 --outcome repair_requested --repair-token R-1-eeee1111 --repair-expires-at "$PAST_ISO" >/dev/null
+EXP_SUB_CODE=0
+node "$CTL" submit --state "$STATE_REXP" --proposal P-001 --worker w1 --sha ecand1_fix --base-sha rbase0 --fast-metric 0.58 --repair-of R-1-eeee1111 >/dev/null 2>&1 || EXP_SUB_CODE=$?
+[[ "$EXP_SUB_CODE" -eq 3 ]] && pass "expired submit --repair-of exits 3" || fail "expired submit --repair-of should exit 3 (got $EXP_SUB_CODE)"
+node -e '
+  const fs = require("fs");
+  const st = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+  const c1 = st.candidates.find(x => x.id === "C-001");
+  const tok = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+  if (c1.state !== "DISCARDED") process.exit(1);
+  if (tok.status === "pending") process.exit(2);
+' "$STATE_REXP" "$RUN_REXP/repairs/R-1-eeee1111.json" && pass "expired submit --repair-of persists DISCARDED and cleans up token post-lock" || fail "expired submit --repair-of did not persist state or clean token"
+
+# next-eval expires REPAIR_REQUESTED via null-safe isIsoExpired and cleans token post-lock
+node "$CTL" propose --state "$STATE_REXP" --worker w2 --channel wildcard --problem-id P-E2 --hypothesis "h2" --write-scopes "src/e2.py" --base-sha rbase0 >/dev/null
+node "$CTL" submit --state "$STATE_REXP" --proposal P-002 --worker w2 --sha ecand2 --base-sha rbase0 --fast-metric 0.56 >/dev/null
+node "$CTL" next-eval --state "$STATE_REXP" --slim >/dev/null
+seed_repair_tok_in "$RUN_REXP" "R-2-eeee2222" "$PAST_ISO"
+node "$CTL" resolve --state "$STATE_REXP" --candidate C-002 --outcome repair_requested --repair-token R-2-eeee2222 --repair-expires-at "$PAST_ISO" >/dev/null
+node "$CTL" next-eval --state "$STATE_REXP" --slim >/dev/null
+node -e '
+  const fs = require("fs");
+  const st = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+  const c2 = st.candidates.find(x => x.id === "C-002");
+  const tok = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+  if (c2.state !== "DISCARDED") process.exit(1);
+  if (tok.status === "pending") process.exit(2);
+' "$STATE_REXP" "$RUN_REXP/repairs/R-2-eeee2222.json" && pass "next-eval expires REPAIR_REQUESTED and cleans token post-lock" || fail "next-eval did not expire REPAIR_REQUESTED cleanly"
+
+# sync-incumbent --invalidate-repairs sweeps REPAIR_REQUESTED even when incumbent_sha is unchanged
+node "$CTL" propose --state "$STATE_REXP" --worker w3 --channel wildcard --problem-id P-E3 --hypothesis "h3" --write-scopes "src/e3.py" --base-sha rbase0 >/dev/null
+node "$CTL" submit --state "$STATE_REXP" --proposal P-003 --worker w3 --sha ecand3 --base-sha rbase0 --fast-metric 0.57 >/dev/null
+node "$CTL" next-eval --state "$STATE_REXP" --slim >/dev/null
+seed_repair_tok_in "$RUN_REXP" "R-3-eeee3333" "$FUTURE_ISO"
+node "$CTL" resolve --state "$STATE_REXP" --candidate C-003 --outcome repair_requested --repair-token R-3-eeee3333 --repair-expires-at "$FUTURE_ISO" >/dev/null
+SYNC_INV=$(node "$CTL" sync-incumbent --state "$STATE_REXP" --incumbent-sha rbase0 --incumbent-metric 0.50 --invalidate-repairs --reason "amend same sha")
+assert_js "$SYNC_INV" 'data.ok === true && data.stale_candidates.includes("C-003")' "sync-incumbent --invalidate-repairs sweeps REPAIR_REQUESTED even with unchanged SHA"
+
+# repair-abandon works and close sweeps open REPAIR_REQUESTED
+node "$CTL" propose --state "$STATE_REXP" --worker w4 --channel wildcard --problem-id P-E4 --hypothesis "h4" --write-scopes "src/e4.py" --base-sha rbase0 >/dev/null
+node "$CTL" submit --state "$STATE_REXP" --proposal P-004 --worker w4 --sha ecand4 --base-sha rbase0 --fast-metric 0.57 >/dev/null
+node "$CTL" next-eval --state "$STATE_REXP" --slim >/dev/null
+seed_repair_tok_in "$RUN_REXP" "R-4-eeee4444" "$FUTURE_ISO"
+node "$CTL" resolve --state "$STATE_REXP" --candidate C-004 --outcome repair_requested --repair-token R-4-eeee4444 --repair-expires-at "$FUTURE_ISO" >/dev/null
+RAB=$(node "$CTL" repair-abandon --state "$STATE_REXP" --candidate C-004 --worker w4 --reason "skip")
+assert_js "$RAB" 'data.ok === true && data.id === "C-004"' "swarm-ctl repair-abandon settles REPAIR_REQUESTED candidate"
+
+node "$CTL" propose --state "$STATE_REXP" --worker w5 --channel wildcard --problem-id P-E5 --hypothesis "h5" --write-scopes "src/e5.py" --base-sha rbase0 >/dev/null
+node "$CTL" submit --state "$STATE_REXP" --proposal P-005 --worker w5 --sha ecand5 --base-sha rbase0 --fast-metric 0.58 >/dev/null
+node "$CTL" next-eval --state "$STATE_REXP" --slim >/dev/null
+seed_repair_tok_in "$RUN_REXP" "R-5-eeee5555" "$FUTURE_ISO"
+node "$CTL" resolve --state "$STATE_REXP" --candidate C-005 --outcome repair_requested --repair-token R-5-eeee5555 --repair-expires-at "$FUTURE_ISO" >/dev/null
+node "$CTL" close --state "$STATE_REXP" --reason user_stop >/dev/null
+node -e '
+  const fs = require("fs");
+  const st = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+  const c5 = st.candidates.find(x => x.id === "C-005");
+  if (!["DISCARDED", "STALE_BASE"].includes(c5.state)) process.exit(1);
+' "$STATE_REXP" && pass "close sweeps open REPAIR_REQUESTED candidate" || fail "close did not sweep open REPAIR_REQUESTED"
+
 printf '\n=== Summary: %d/%d passed ===\n' "$PASS" "$TOTAL"
 [[ "$FAIL" -eq 0 ]]

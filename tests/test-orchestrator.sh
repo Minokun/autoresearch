@@ -1335,6 +1335,55 @@ if (JSON.stringify(d.suggested_pipeline) !== JSON.stringify(["discover", "reason
 ' "$DISC_TR" && pass "triage discover-system emits discovery_mode=discover, has_playbook=true, and discover->reason->plan->rsi" || fail "triage discover-system failed"
 rm -rf "$DISC_TMP"
 
+# Fixture 4: AI-enabled SaaS repo with models/prompts/pricing_strategy + conversion goal
+SAAS_TMP=$(mktemp -d "${TMPDIR:-/tmp}/orch-saas-XXXXXX")
+mkdir -p "$SAAS_TMP/backend/models" "$SAAS_TMP/backend/services" "$SAAS_TMP/prompts"
+printf 'class User: pass\n' > "$SAAS_TMP/backend/models/user.py"
+printf 'def price(): pass\n' > "$SAAS_TMP/backend/services/pricing_strategy.py"
+printf 'PROMPT = "write"\n' > "$SAAS_TMP/prompts/writer.py"
+SAAS_TR=$(bash "$ORCH" triage "我需要你想办法提升用户转化率" "$SAAS_TMP" 2>/dev/null)
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.goal_signals?.product_growth_goal !== true) process.exit(1);
+if (d.goal_signals?.quant_or_ml_domain !== false) process.exit(2);
+if (d.rsi_elevation?.recommended !== false) process.exit(3);
+if (d.discovery_mode !== "improve") process.exit(4);
+if (JSON.stringify(d.suggested_pipeline) !== JSON.stringify(["improve", "reason"])) process.exit(5);
+' "$SAAS_TR" && pass "triage AI-SaaS conversion goal: avoids quant_or_ml_domain false positive and routes improve->reason" || fail "triage AI-SaaS conversion goal failed ($SAAS_TR)"
+rm -rf "$SAAS_TMP"
+
+# Fixture 5: closeout-check detects dirty research branch, degraded holdouts & missing LEARNINGS
+CL_TMP=$(mktemp -d "${TMPDIR:-/tmp}/orch-closeout-XXXXXX")
+git -C "$CL_TMP" init -q -b main
+printf 'hello\n' > "$CL_TMP/app.py"
+git -C "$CL_TMP" -c user.name=Test -c user.email=test@example.com add app.py
+git -C "$CL_TMP" -c user.name=Test -c user.email=test@example.com commit -q -m "init"
+git -C "$CL_TMP" checkout -q -b research/stage1-test
+printf 'changed\n' >> "$CL_TMP/app.py"
+mkdir -p "$CL_TMP/autoresearch"
+printf '{"schema_version":1,"holdouts":{"core20":{"holdout_id":"core20","opens_count":3,"degraded":true}}}\n' > "$CL_TMP/autoresearch/holdout-ledger.json"
+printf '# Learnings\n' > "$CL_TMP/autoresearch/LEARNINGS.md"
+
+CL_DIRTY=$(bash "$ORCH" closeout-check "$CL_TMP" --run-dir autoresearch/discover-261217-1000 2>/dev/null)
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.ok !== false || d.on_research_branch !== true || d.dirty_non_autoresearch_count < 1) process.exit(1);
+if (d.learnings_referenced_run !== false || d.degraded_holdouts.length !== 1) process.exit(2);
+const ws = d.warnings.join("|");
+if (!ws.includes("on_research_branch_with_dirty_worktree") || !ws.includes("degraded_holdouts_present") || !ws.includes("learnings_not_updated_for_run")) process.exit(3);
+' "$CL_DIRTY" && pass "closeout-check flags dirty research branch, degraded holdout, and missing LEARNINGS" || fail "closeout-check dirty check failed ($CL_DIRTY)"
+
+git -C "$CL_TMP" checkout -q -- app.py
+git -C "$CL_TMP" checkout -q main
+printf '{"schema_version":1,"holdouts":{"core20":{"holdout_id":"core20","opens_count":1,"degraded":false}}}\n' > "$CL_TMP/autoresearch/holdout-ledger.json"
+printf -- '- [L-001] discover-261217-1000 summary\n' >> "$CL_TMP/autoresearch/LEARNINGS.md"
+CL_CLEAN=$(bash "$ORCH" closeout-check "$CL_TMP" --run-dir autoresearch/discover-261217-1000 2>/dev/null)
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.ok !== true || d.warnings.length !== 0 || d.on_research_branch !== false || d.learnings_referenced_run !== true) process.exit(1);
+' "$CL_CLEAN" && pass "closeout-check reports ok=true when back on main with clean worktree, intact holdouts, and updated LEARNINGS" || fail "closeout-check clean check failed ($CL_CLEAN)"
+rm -rf "$CL_TMP"
+
 # ============================================================================
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

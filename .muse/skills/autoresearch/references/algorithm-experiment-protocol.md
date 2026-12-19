@@ -35,3 +35,16 @@ To compare two algorithm runs (`A` vs `B`) deterministically with `1.5σ` signif
 
 - **Fork-and-Flush rounds**: prefer `run_workflow(ScriptPath="<skill_dir>/workflows/fork-and-flush.py", Args=...)` (with `workspace_mode: "share"`, `shared_resource: false` unless tests share a DB/port), or `invoke_subagent` with `Workspace: "share"` / `"branch"`, plus `node scripts/fork-select.mjs` for deterministic planning & winner selection.
 - **Multi-seed confirmation (`Confirm:`)**: run `run_workflow(ScriptPath="<skill_dir>/workflows/multi-seed-confirm.py", Args=...)` or evaluate seeds and pipe to `node scripts/fork-select.mjs confirm-seeds <seeds.json> --incumbent <val> --direction <dir> [--min-delta D]` to enforce the `1.5σ` significance gate.
+
+## 6. Multi-Arm / Multi-Objective Sweep Protocol (Protocol-First — No `--no-commit`)
+
+No new `rsi-gate.mjs` subcommand is required. **Ban `--no-commit` during competing multi-arm sweeps**: `evaluate --no-commit` leaves `commitSha = manifest.incumbent.sha` while overwriting `manifest.incumbent`, `seen-hashes`, `sim-memory.json`, and TSV with dirty tracked edits — causing later `--from-sha` to abort on dirty tracked edits, reject Pareto winners with `<= baseline` scalar `Metric`, and mint a new SHA via `merge --squash` + commit. Note also that `stepping-stone` caps at `4` and evicts by unique axis then `primary_metric`.
+
+1. **Isolated sweep**: keep the main worktree clean at `baseline_sha`. Evaluate each pre-registered arm in an isolated branch/worktree off `baseline_sha`, commit cleanly as `arm_sha`, run the locked read-only evaluator (no sealed holdout), and append objective vectors + `arm_sha` to unbounded `<run_dir>/arm-results.jsonl`.
+2. **Winner selection + single promotion**:
+   - **Case A** (`C_win` satisfies `delta > 0 && delta >= min_delta` on scalar `Metric` and passes `Confirm`/`Guard`): run ONE `node <skill_dir>/scripts/rsi-gate.mjs evaluate --manifest <run_dir>/rsi-manifest.json --iteration 1 --from-sha <C_win_sha> --description "<winner>"` (without `--no-commit`).
+   - **Case B** (Pareto-better `C_win` has `<= baseline` scalar `Metric`): never force `--from-sha` or inflate scalar `metric`. Either start a fresh run with multi-objective `Verify`, or escalate via `promotion-brief.md` + `arm-results.jsonl` (caveat: in Case B, `manifest.incumbent.sha === manifest.baseline.sha`, so Phase 3 `#blind` Critic does not auto-trigger from `incumbent.sha != baseline.sha` unless run explicitly on `promotion-brief.md`).
+3. **Post-promotion assertions (before `#blind` `rsi-critic.py` and `finalize`)**:
+   - `git rev-parse HEAD === manifest.incumbent.sha`
+   - clean `git status --porcelain`
+   - `git diff --exit-code "<selected_winner_sha>" HEAD -- ':(glob)<glob1>' ':(glob)<glob2>'`

@@ -15,6 +15,7 @@ const {
   resolveGitWorktreeContext,
   findActiveRun,
   shellSegments,
+  shellSegmentsWithEnv,
   extractToolPaths,
   emitPass,
   emitBlock
@@ -35,6 +36,10 @@ const CONTROL_PLANE_FILES = new Set([
   'research-charter.md',
   'holdout-ledger.json',
   'incumbent_items.json',
+  'prev_incumbent_items.json',
+  'last_rejected_items.json',
+  'regret-digest.json',
+  'regret-streaks.json',
   'eval-amendments.json'
 ]);
 const DEFAULT_PROTECTED_RE = /(^|[\/_-])(holdout|heldout|ground[-_]?truth|golden|eval[-_]?set|test[-_]?labels)([\/._-]|$)/i;
@@ -50,12 +55,1034 @@ const SIBLING_CLI_CONTROL_FILES = new Set([
   'stage-ledger.json',
   'holdout-ledger.json',
   'incumbent_items.json',
+  'prev_incumbent_items.json',
+  'last_rejected_items.json',
+  'regret-digest.json',
+  'regret-streaks.json',
   'eval-amendments.json'
 ]);
 const SHELL_TOOLS = new Set(['exec']);
 const READ_TOOLS = new Set(['read', 'notebook_read', 'grep', 'glob', 'find_file_by_name']);
 const WRITE_TOOLS = new Set(['write', 'edit', 'notebook_edit', 'apply_patch']);
 const INTERPRETER_EXES = new Set(['node', 'bun', 'deno', 'python', 'python3', 'ruby', 'perl']);
+const GIT_CONFIG_ENV_RE = /^(?:GIT_CONFIG_COUNT|GIT_CONFIG_KEY_\d+|GIT_CONFIG_VALUE_\d+|GIT_CONFIG_PARAMETERS|GIT_CONFIG|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM)=/;
+const REDIRECT_RE = /^&?[<>]+[&|]?$/;
+const OUT_REDIRECT_RE = /(?:^|[^<])(?:>>?|&>|&>>|>\|)$/;
+const IN_REDIRECT_RE = /^(?:\d+)?<(?:>)?$/;
+const WRITE_EXES = new Set(['tee', 'touch', 'truncate', 'rm', 'rmdir', 'unlink', 'shred', 'chmod', 'chown', 'chattr']);
+const COPY_EXES = new Set(['cp', 'mv', 'install', 'ln']);
+const EXPLICIT_READ_EXES = new Set([
+  'cat', 'head', 'tail', 'less', 'more', 'bat', 'nl', 'od', 'xxd', 'strings', 'hexdump',
+  'wc', 'sort', 'uniq', 'diff', 'cmp', 'jq', 'yq', 'ls', 'stat', 'file',
+  'tar', 'zip', 'unzip', 'gzip', 'zcat', 'scp', 'rsync', 'source', '.',
+]);
+const PATTERN_TOOLS = new Set(['grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'awk', 'gawk', 'mawk']);
+const PATCH_EXES = new Set(['patch', 'gpatch', 'applypatch']);
+const GREP_OPTS_WITH_VAL = new Set([
+  '-e', '--regexp', '-f', '--file', '-m', '--max-count',
+  '-A', '--after-context', '-B', '--before-context', '-C', '--context',
+  '--exclude', '--exclude-dir', '--exclude-from', '--include', '--label',
+]);
+const RG_OPTS_WITH_VAL = new Set([
+  ...GREP_OPTS_WITH_VAL,
+  '-g', '--glob', '--iglob', '-t', '--type', '-T', '--type-not',
+  '--ignore-file', '-j', '--threads', '-M', '--max-columns',
+  '-E', '--encoding', '-d', '--max-depth',
+]);
+const AG_ACK_OPTS_WITH_VAL = new Set(['-G', '-g', '-m', '-A', '-B', '-C', '--ignore', '--ignore-dir', '--type']);
+const AWK_OPTS_WITH_VAL = new Set(['-F', '--field-separator', '-v', '--assign', '-f', '--file']);
+const SED_OPTS_WITH_VAL = new Set(['-e', '--expression', '-f', '--file']);
+const FILE_VALUE_OPTS = new Set(['-f', '--file', '--exclude-from', '--ignore-file']);
+const CURL_DATA_OPTS = new Set([
+  '-F', '--form', '-d', '--data', '--data-binary', '--data-raw', '--data-urlencode', '-T', '--upload-file',
+]);
+const PATCH_OPTS_WITH_VAL = new Set([
+  '-p', '--strip', '-i', '--input', '-o', '--output', '-r', '--reject-file',
+  '-d', '--directory', '-D', '--ifdef', '-V', '--version-control',
+  '-z', '--suffix', '-B', '--prefix', '-Y', '--basename-prefix',
+  '-F', '--fuzz', '-g', '--get', '--read-only',
+]);
+const REPAIR_PATCH_RE = /repairs[\\/][^'"\s)]*\.patch/i;
+const REPAIR_WRITE_PATH_RE = /(?:autoresearch[\\/][^'"\s)]*[\\/]|^|[\s'"(=])repairs[\\/]|autoresearch[\\/][^'"\s)]*[\\/]repairs(?:['"\\/\s)]|$)/i;
+const GIT_SHELL_ALIAS_DANGER_RE = /(?:repairs[\\/]|patch|apply|\beval\b|\bsh\s+-c\b|\$1|\$@|\$\*)/i;
+const QUOTED_LITERAL_RE = /(['"])((?:\\(?:\r\n|[\s\S])|(?!\1)[^\\\r\n\u2028\u2029])*)\1/g;
+
+const RO_FS_READ = new Set([
+  'readFileSync', 'readdirSync', 'statSync', 'lstatSync',
+  'existsSync', 'realpathSync', 'accessSync', 'readlinkSync',
+]);
+const RO_ENC = new Set([
+  'utf8', 'utf-8', 'ascii', 'latin1', 'base64', 'hex', 'ucs2', 'utf16le',
+]);
+const RO_PATH_OP = new Set([
+  'join', 'resolve', 'dirname', 'basename', 'extname',
+  'relative', 'normalize', 'isAbsolute', 'sep', 'posix', 'win32',
+]);
+const RO_PATH_CALL_ONLY = new Set([
+  'join', 'resolve', 'dirname', 'basename', 'extname',
+  'relative', 'normalize', 'isAbsolute',
+]);
+const RO_VALUE_PROPS = new Set([
+  'length', 'size', 'split', 'slice', 'substring', 'substr',
+  'trim', 'trimStart', 'trimEnd', 'toLowerCase', 'toUpperCase',
+  'includes', 'startsWith', 'endsWith', 'indexOf', 'lastIndexOf',
+  'match', 'search', 'replace', 'replaceAll', 'repeat',
+  'padStart', 'padEnd', 'charAt', 'charCodeAt', 'codePointAt', 'at',
+  'join', 'map', 'filter', 'reduce', 'reduceRight', 'forEach',
+  'find', 'findIndex', 'findLast', 'findLastIndex', 'some', 'every',
+  'flat', 'flatMap', 'concat', 'reverse', 'sort',
+  'keys', 'values', 'entries', 'has', 'toString', 'toFixed', 'toPrecision',
+]);
+const RO_AMBIENT_CALLS = {
+  console: new Set(['log', 'info', 'warn', 'error', 'debug', 'dir', 'table']),
+  JSON: new Set(['parse', 'stringify']),
+  Math: new Set(['min', 'max', 'abs', 'floor', 'ceil', 'round', 'trunc']),
+  Array: new Set(['isArray']),
+  Number: new Set(['isFinite', 'isInteger', 'isNaN']),
+};
+const RO_BARE_CALLS = new Set([
+  'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'String', 'Number', 'Boolean',
+]);
+const RO_ALLOWED_MODULES = new Map([
+  ['fs', 'fs'],
+  ['node:fs', 'fs'],
+  ['path', 'path'],
+  ['node:path', 'path'],
+]);
+const RO_KEYWORDS = new Set([
+  'await', 'break', 'case', 'catch', 'class', 'const', 'continue', 'debugger',
+  'default', 'delete', 'do', 'else', 'enum', 'export', 'extends', 'false',
+  'finally', 'for', 'function', 'if', 'import', 'in', 'instanceof', 'let',
+  'new', 'null', 'of', 'return', 'static', 'super', 'switch', 'this',
+  'throw', 'true', 'try', 'typeof', 'var', 'void', 'while', 'with',
+  'yield', 'async', 'undefined',
+]);
+const RO_RESERVED_NAMES = new Set([
+  'require', 'eval', 'Function', 'constructor', '__proto__', 'prototype',
+  'this', 'arguments', 'super', 'global', 'globalThis', 'process',
+  'module', 'exports', 'fetch', 'WebSocket', 'NaN', 'Infinity',
+]);
+const RO_AMBIENT_GLOBALS = new Set([
+  'console', 'JSON', 'Math', 'Array', 'Number', 'String', 'Boolean',
+  'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'Object', 'RegExp', 'Date',
+  'Buffer', 'Error', 'Promise', 'Set', 'Map', 'WeakMap', 'WeakSet',
+  'Symbol', 'BigInt', 'Reflect', 'Proxy', 'URL', 'URLSearchParams',
+  'TextEncoder', 'TextDecoder', 'Intl', 'AbortController', 'AbortSignal',
+  'Event', 'EventTarget', 'Atomics', 'SharedArrayBuffer', 'ArrayBuffer',
+  'DataView', 'Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array',
+  'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array',
+  'BigInt64Array', 'BigUint64Array', 'setTimeout', 'setInterval',
+  'setImmediate', 'clearTimeout', 'clearInterval', 'clearImmediate',
+  'queueMicrotask', 'atob', 'btoa', 'structuredClone', 'decodeURI',
+  'decodeURIComponent', 'encodeURI', 'encodeURIComponent', 'escape',
+  'unescape', 'undefined', 'NaN', 'Infinity', 'true', 'false', 'null',
+]);
+const RO_VALUE_KW = new Set(['true', 'false', 'null', 'undefined', 'NaN', 'Infinity']);
+const RO_BINARY_OPS = new Set([
+  '||', '&&', '??', '|', '^', '&', '==', '!=', '===', '!==',
+  '<', '<=', '>', '>=', '<<', '>>', '>>>', '+', '-', '*', '%', '**',
+]);
+const RO_MULTI_PUNCT = [
+  '===', '!==', '>>>', '==', '!=', '<=', '>=', '&&', '||', '??',
+  '=>', '<<', '>>', '**', '++', '--',
+];
+const RO_SINGLE_PUNCT = new Set([
+  '(', ')', '{', '}', '[', ']', '.', ',', ';', ':', '?', '!', '~',
+  '+', '-', '*', '%', '<', '>', '=', '&', '|', '^',
+]);
+const INLINE_GUARD_HINT =
+  "For read-only inspection, use pure fs.readFileSync with .includes()/.slice() and .at(i), sed -n 'a,bp', or read_file.";
+const JS_WRITE_TOKEN_RE =
+  /\b(?:writeFile|writeFileSync|appendFile|appendFileSync|truncate|truncateSync|unlink|unlinkSync|rm|rmSync|rmdir|rmdirSync|rename|renameSync|copyFile|copyFileSync|cpSync|write_text|write_bytes|remove|removeSync|replace|rmtree|copyfile|copy2|chmod|chmodSync|fchmod|fchmodSync|lchmod|lchmodSync|chown|chownSync|fchown|fchownSync|lchown|lchownSync|createWriteStream|openSync|writeSync|writevSync|ftruncate|ftruncateSync|symlink|symlinkSync|linkSync|utimes|utimesSync|lutimes|lutimesSync|futimes|futimesSync|mkdirSync|mkdtempSync|promises)\b|fs\/promises|\bcp\s*\(|\.cp\b|\bO_(?:WRONLY|RDWR|CREAT|TRUNC|APPEND|EXCL)\b/;
+const NODE_WRITE_FALLBACK_RE =
+  /\b(?:open|write|writev|link|mkdir|mkdtemp)\b|\]\s*\(|['"`]\s*\+\s*['"`]|\b(?:eval|Function|Reflect|Proxy|getBuiltinModule|mainModule|binding|dlopen)\b/;
+const NON_NODE_WRITE_FALLBACK_RE =
+  /open\s*\([^)]*,\s*['"][wax+]/i;
+const NON_NODE_EXTRA_WRITE_RE =
+  /\bos\.open\b|\bmode\s*=\s*['"][wax+]/i;
+
+function computeFallbackWriteIntent(code, isNode) {
+  if (/>\s*['"]?[^\s'"]+/.test(code)) return true;
+  if (JS_WRITE_TOKEN_RE.test(code)) return true;
+  if (isNode) {
+    if (NODE_WRITE_FALLBACK_RE.test(code)) return true;
+    if (/\[\s*(?![0-9]+\s*\])/.test(code) && /\b(?:require|import|process)\b/.test(code)) return true;
+    return false;
+  }
+  return NON_NODE_WRITE_FALLBACK_RE.test(code) || NON_NODE_EXTRA_WRITE_RE.test(code);
+}
+
+function decodeJsEscapesAndNormalize(raw, pathMod) {
+  let out = '';
+  let i = 0;
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (ch !== '\\') {
+      if (ch === '\0') return { ok: false, reason: 'null-byte' };
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (i + 1 >= raw.length) {
+      out += '\\';
+      i += 1;
+      continue;
+    }
+    const next = raw[i + 1];
+    if (next === '\n' || next === '\u2028' || next === '\u2029') {
+      i += 2;
+      continue;
+    }
+    if (next === '\r') {
+      i += raw[i + 2] === '\n' ? 3 : 2;
+      continue;
+    }
+    if (next === '\\') { out += '\\'; i += 2; continue; }
+    if (next === 'n') { out += '\n'; i += 2; continue; }
+    if (next === 'r') { out += '\r'; i += 2; continue; }
+    if (next === 't') { out += '\t'; i += 2; continue; }
+    if (next === 'b') { out += '\b'; i += 2; continue; }
+    if (next === 'f') { out += '\f'; i += 2; continue; }
+    if (next === 'v') { out += '\v'; i += 2; continue; }
+    if (next === "'") { out += "'"; i += 2; continue; }
+    if (next === '"') { out += '"'; i += 2; continue; }
+    if (next === 'x') {
+      const hex = raw.slice(i + 2, i + 4);
+      if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+        const cp = parseInt(hex, 16);
+        if (cp === 0) return { ok: false, reason: 'null-byte' };
+        out += String.fromCharCode(cp);
+        i += 4;
+        continue;
+      }
+      out += next;
+      i += 2;
+      continue;
+    }
+    if (next === 'u') {
+      if (raw[i + 2] === '{') {
+        const close = raw.indexOf('}', i + 3);
+        if (close === -1) return { ok: false, reason: 'invalid-unicode-escape' };
+        const hex = raw.slice(i + 3, close);
+        if (!/^[0-9a-fA-F]+$/.test(hex)) return { ok: false, reason: 'invalid-unicode-escape' };
+        const cp = parseInt(hex, 16);
+        if (cp === 0) return { ok: false, reason: 'null-byte' };
+        if (!Number.isFinite(cp) || cp > 0x10ffff) return { ok: false, reason: 'invalid-unicode-escape' };
+        out += String.fromCodePoint(cp);
+        i = close + 1;
+        continue;
+      }
+      const hex = raw.slice(i + 2, i + 6);
+      if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+        const cp = parseInt(hex, 16);
+        if (cp === 0) return { ok: false, reason: 'null-byte' };
+        out += String.fromCharCode(cp);
+        i += 6;
+        continue;
+      }
+      out += next;
+      i += 2;
+      continue;
+    }
+    if (next >= '0' && next <= '7') {
+      let len = 1;
+      if (next <= '3') {
+        if (i + 2 < raw.length && raw[i + 2] >= '0' && raw[i + 2] <= '7') {
+          len = 2;
+          if (i + 3 < raw.length && raw[i + 3] >= '0' && raw[i + 3] <= '7') len = 3;
+        }
+      } else if (i + 2 < raw.length && raw[i + 2] >= '0' && raw[i + 2] <= '7') {
+        len = 2;
+      }
+      const cp = parseInt(raw.slice(i + 1, i + 1 + len), 8);
+      if (cp === 0) return { ok: false, reason: 'null-byte' };
+      out += String.fromCharCode(cp);
+      i += 1 + len;
+      continue;
+    }
+    out += next;
+    i += 2;
+  }
+  if (out.includes('\0')) return { ok: false, reason: 'null-byte' };
+  return { ok: true, value: pathMod.posix.normalize(out.replace(/\\/g, '/')) };
+}
+
+function tokenizeReadOnlyNodeJs(code) {
+  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\u2028\u2029]/.test(code)) return null;
+  const tokens = [];
+  let i = 0;
+  const n = code.length;
+  while (i < n) {
+    const ch = code[i];
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      const q = ch;
+      let val = '';
+      i += 1;
+      let closed = false;
+      while (i < n) {
+        const sc = code[i];
+        if (sc === q) {
+          closed = true;
+          i += 1;
+          break;
+        }
+        if (sc === '\n' || sc === '\r') return null;
+        if (sc === '\\') {
+          if (i + 1 >= n) return null;
+          const esc = code[i + 1];
+          if (esc === '\\') val += '\\';
+          else if (esc === "'") val += "'";
+          else if (esc === '"') val += '"';
+          else if (esc === 'n') val += '\n';
+          else if (esc === 'r') val += '\r';
+          else if (esc === 't') val += '\t';
+          else return null;
+          i += 2;
+          continue;
+        }
+        val += sc;
+        i += 1;
+      }
+      if (!closed) return null;
+      tokens.push({ type: 'lit', value: val });
+      continue;
+    }
+    if (ch === '`' || ch === '\\' || ch === '/') return null;
+    if (ch === '?' && code[i + 1] === '.') return null;
+    if (ch === '.' && code[i + 1] === '.' && code[i + 2] === '.') return null;
+    if (ch >= '0' && ch <= '9') {
+      const match = /^[0-9]+(?:\.[0-9]+)?/.exec(code.slice(i));
+      if (!match) return null;
+      const rawNum = match[0];
+      const nextCh = code[i + rawNum.length] || '';
+      if (/[A-Za-z_$]/.test(nextCh)) return null;
+      tokens.push({ type: 'num', value: rawNum, isInt: /^[0-9]+$/.test(rawNum) });
+      i += rawNum.length;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      const match = /^[A-Za-z_$][A-Za-z0-9_$]*/.exec(code.slice(i));
+      if (!match) return null;
+      tokens.push({ type: 'id', value: match[0] });
+      i += match[0].length;
+      continue;
+    }
+    let matchedOp = null;
+    for (const op of RO_MULTI_PUNCT) {
+      if (code.startsWith(op, i)) {
+        matchedOp = op;
+        break;
+      }
+    }
+    if (matchedOp) {
+      tokens.push({ type: 'punct', value: matchedOp });
+      i += matchedOp.length;
+      continue;
+    }
+    if (RO_SINGLE_PUNCT.has(ch)) {
+      tokens.push({ type: 'punct', value: ch });
+      i += 1;
+      continue;
+    }
+    return null;
+  }
+  return tokens;
+}
+
+function checkPureReadOnlyNodeFsCode(code, ctx) {
+  const { activeDir, cwd, manifest, pathMod, checkRsiManifestGuard, isBlockResult, makeDeny } = ctx;
+  const tokens = tokenizeReadOnlyNodeJs(code);
+  if (!tokens || tokens.length === 0) return { ok: false, denyResult: null };
+
+  const cwdPosix = String(cwd || '').replace(/\\/g, '/');
+  const fsAliases = new Set(['fs']);
+  const pathAliases = new Set(['path']);
+  const explicitTopAliases = new Set();
+  const scopes = [new Set()];
+  let pos = 0;
+  let denyResult = null;
+
+  const cur = () => tokens[pos] || null;
+  const peek = (k) => tokens[pos + k] || null;
+  const isPunct = (t, v) => Boolean(t && t.type === 'punct' && t.value === v);
+  const isId = (t, v) => Boolean(t && t.type === 'id' && (v === undefined || t.value === v));
+  const consumeIfPunct = (v) => {
+    if (isPunct(cur(), v)) {
+      pos += 1;
+      return true;
+    }
+    return false;
+  };
+  const isLocal = (name) => {
+    for (let s = scopes.length - 1; s >= 0; s--) {
+      if (scopes[s].has(name)) return true;
+    }
+    return false;
+  };
+  const canBindName = (name) => {
+    if (!name || RO_KEYWORDS.has(name) || RO_AMBIENT_GLOBALS.has(name) || RO_RESERVED_NAMES.has(name)) return false;
+    if (fsAliases.has(name) || pathAliases.has(name)) return false;
+    if (scopes[scopes.length - 1].has(name)) return false;
+    return true;
+  };
+
+  function validatePaths(rawPaths) {
+    for (const p of rawPaths) {
+      if (typeof p !== 'string' || p.includes('\0')) {
+        denyResult = makeDeny('inline-bypass-guard', 'Autoresearch RSI guard: inline script contains null byte in path argument. ' + INLINE_GUARD_HINT);
+        return false;
+      }
+      const fwd = p.replace(/\\/g, '/');
+      const normRel = pathMod.posix.normalize(fwd);
+      const normAbs = pathMod.posix.resolve(cwdPosix, normRel);
+      for (const form of new Set([fwd, normRel, normAbs])) {
+        if (manifest && REPAIR_PATCH_RE.test(form)) {
+          denyResult = makeDeny('repair-patch-read-guard', 'Autoresearch RSI repair-patch-read-guard: inline script references a repair patch file during an active RSI run.');
+          return false;
+        }
+        const r = checkRsiManifestGuard(activeDir, cwd, 'read', form);
+        if (isBlockResult(r)) {
+          denyResult = r;
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  function findCloseParen(openIdx) {
+    let depth = 0;
+    for (let i = openIdx; i < tokens.length; i++) {
+      if (isPunct(tokens[i], '(')) depth += 1;
+      else if (isPunct(tokens[i], ')')) {
+        depth -= 1;
+        if (depth === 0) return i;
+      }
+    }
+    return -1;
+  }
+
+  function matchArrowHead() {
+    const t0 = cur();
+    if (isId(t0) && !RO_KEYWORDS.has(t0.value) && isPunct(peek(1), '=>')) {
+      return { params: [t0.value], nextPos: pos + 2 };
+    }
+    if (isPunct(t0, '(')) {
+      const closeIdx = findCloseParen(pos);
+      if (closeIdx === -1) return 'invalid';
+      if (!isPunct(tokens[closeIdx + 1], '=>')) return null;
+      const params = [];
+      if (closeIdx > pos + 1) {
+        let idx = pos + 1;
+        while (idx < closeIdx) {
+          const p = tokens[idx];
+          if (!isId(p)) return 'invalid';
+          params.push(p.value);
+          idx += 1;
+          if (idx === closeIdx) break;
+          if (!isPunct(tokens[idx], ',')) return 'invalid';
+          idx += 1;
+          if (idx === closeIdx) return 'invalid';
+        }
+      }
+      return { params, nextPos: closeIdx + 2 };
+    }
+    return null;
+  }
+
+  function parseLiteralOrPathExprArgValue() {
+    const t = cur();
+    if (!t) return null;
+    if (t.type === 'lit') {
+      pos += 1;
+      if (!validatePaths([t.value])) return null;
+      return { value: t.value };
+    }
+    if (isId(t) && pathAliases.has(t.value) && isPunct(peek(1), '.')) {
+      let idx = pos + 2;
+      if (isId(tokens[idx], 'posix') || isId(tokens[idx], 'win32')) {
+        if (!isPunct(tokens[idx + 1], '.')) return null;
+        idx += 2;
+      }
+      const opTok = tokens[idx];
+      if (!isId(opTok, 'join') && !isId(opTok, 'resolve')) return null;
+      if (!isPunct(tokens[idx + 1], '(')) return null;
+      pos = idx + 2;
+      const vals = [];
+      if (isPunct(cur(), ')')) return null;
+      while (true) {
+        const argTok = cur();
+        if (!argTok || argTok.type !== 'lit') return null;
+        vals.push(argTok.value);
+        pos += 1;
+        if (consumeIfPunct(',')) continue;
+        if (consumeIfPunct(')')) break;
+        return null;
+      }
+      const fwdVals = vals.map((v) => v.replace(/\\/g, '/'));
+      const combined = opTok.value === 'join'
+        ? pathMod.posix.join(...fwdVals)
+        : pathMod.posix.resolve(cwdPosix, ...fwdVals);
+      if (!validatePaths([...vals, combined])) return null;
+      return { value: combined };
+    }
+    return null;
+  }
+
+  function parseLiteralOrPathExprArg() {
+    return Boolean(parseLiteralOrPathExprArgValue());
+  }
+
+  function parseReadOnlyEncArg() {
+    const t = cur();
+    if (!t) return false;
+    if (t.type === 'lit') {
+      if (!RO_ENC.has(t.value)) return false;
+      pos += 1;
+      return true;
+    }
+    if (isPunct(t, '{')) {
+      if (
+        !isId(peek(1), 'encoding') ||
+        !isPunct(peek(2), ':') ||
+        !(peek(3) && peek(3).type === 'lit' && RO_ENC.has(peek(3).value)) ||
+        !isPunct(peek(4), '}')
+      ) {
+        return false;
+      }
+      pos += 5;
+      return true;
+    }
+    return false;
+  }
+
+  function parseFsCall(member) {
+    if (!RO_FS_READ.has(member)) return false;
+    if (!consumeIfPunct('(')) return false;
+    if (!parseLiteralOrPathExprArg()) return false;
+    if (consumeIfPunct(',')) {
+      if (member !== 'readFileSync') return false;
+      if (!parseReadOnlyEncArg()) return false;
+    }
+    return consumeIfPunct(')');
+  }
+
+  function parsePathCall(member) {
+    if (!RO_PATH_CALL_ONLY.has(member)) return false;
+    if (!consumeIfPunct('(')) return false;
+    if (isPunct(cur(), ')')) return false;
+    const rawArgs = [];
+    while (true) {
+      const argRes = parseLiteralOrPathExprArgValue();
+      if (!argRes) return false;
+      rawArgs.push(argRes.value);
+      if (consumeIfPunct(',')) continue;
+      if (consumeIfPunct(')')) break;
+      return false;
+    }
+    if (member === 'join' || member === 'resolve') {
+      const fwdArgs = rawArgs.map((v) => v.replace(/\\/g, '/'));
+      const combined = member === 'join'
+        ? pathMod.posix.join(...fwdArgs)
+        : pathMod.posix.resolve(cwdPosix, ...fwdArgs);
+      if (!validatePaths([combined])) return false;
+    }
+    return true;
+  }
+
+  function parseGenericArgs() {
+    if (!consumeIfPunct('(')) return false;
+    if (consumeIfPunct(')')) return true;
+    while (true) {
+      if (!parseAssignExpr()) return false;
+      if (consumeIfPunct(',')) {
+        if (isPunct(cur(), ')')) return false;
+        continue;
+      }
+      if (consumeIfPunct(')')) return true;
+      return false;
+    }
+  }
+
+  function parsePrimaryExpr() {
+    const t = cur();
+    if (!t) return null;
+
+    if (t.type === 'lit' || t.type === 'num') {
+      pos += 1;
+      return { kind: 'other' };
+    }
+    if (isPunct(t, '(')) {
+      pos += 1;
+      if (!parseAssignExpr()) return null;
+      if (!consumeIfPunct(')')) return null;
+      return { kind: 'other' };
+    }
+    if (isPunct(t, '[')) {
+      pos += 1;
+      if (consumeIfPunct(']')) return { kind: 'other' };
+      while (true) {
+        if (!parseAssignExpr()) return null;
+        if (consumeIfPunct(',')) {
+          if (consumeIfPunct(']')) return { kind: 'other' };
+          continue;
+        }
+        if (consumeIfPunct(']')) return { kind: 'other' };
+        return null;
+      }
+    }
+    if (t.type !== 'id') return null;
+    if (RO_VALUE_KW.has(t.value)) {
+      pos += 1;
+      return { kind: 'other' };
+    }
+    if (t.value === 'require') {
+      if (!isPunct(peek(1), '(')) return null;
+      const modTok = peek(2);
+      if (!modTok || modTok.type !== 'lit' || !RO_ALLOWED_MODULES.has(modTok.value)) return null;
+      if (!isPunct(peek(3), ')') || !isPunct(peek(4), '.')) return null;
+      const memTok = peek(5);
+      if (!memTok || memTok.type !== 'id') return null;
+      const modKind = RO_ALLOWED_MODULES.get(modTok.value);
+      pos += 6;
+      const ok = modKind === 'fs' ? parseFsCall(memTok.value) : parsePathCall(memTok.value);
+      return ok ? { kind: 'other' } : null;
+    }
+    if (fsAliases.has(t.value)) {
+      if (!isPunct(peek(1), '.') || !peek(2) || peek(2).type !== 'id') return null;
+      const mem = peek(2).value;
+      pos += 3;
+      return parseFsCall(mem) ? { kind: 'other' } : null;
+    }
+    if (pathAliases.has(t.value)) {
+      if (!isPunct(peek(1), '.') || !peek(2) || peek(2).type !== 'id') return null;
+      const mem = peek(2).value;
+      if (!RO_PATH_OP.has(mem)) return null;
+      if (mem === 'sep') {
+        pos += 3;
+        return { kind: 'other' };
+      }
+      if (mem === 'posix' || mem === 'win32') {
+        if (!isPunct(peek(3), '.') || !peek(4) || peek(4).type !== 'id') return null;
+        const sub = peek(4).value;
+        pos += 5;
+        return parsePathCall(sub) ? { kind: 'other' } : null;
+      }
+      pos += 3;
+      return parsePathCall(mem) ? { kind: 'other' } : null;
+    }
+    if (Object.prototype.hasOwnProperty.call(RO_AMBIENT_CALLS, t.value) && isPunct(peek(1), '.')) {
+      const memTok = peek(2);
+      if (!memTok || memTok.type !== 'id' || !RO_AMBIENT_CALLS[t.value].has(memTok.value)) return null;
+      pos += 3;
+      return parseGenericArgs() ? { kind: 'other' } : null;
+    }
+    if (RO_BARE_CALLS.has(t.value) && isPunct(peek(1), '(')) {
+      pos += 1;
+      return parseGenericArgs() ? { kind: 'other' } : null;
+    }
+    if (RO_KEYWORDS.has(t.value) || RO_RESERVED_NAMES.has(t.value) || RO_AMBIENT_GLOBALS.has(t.value)) {
+      return null;
+    }
+    if (!isLocal(t.value)) return null;
+    pos += 1;
+    return { kind: 'localId' };
+  }
+
+  function parsePostfixExpr() {
+    let base = parsePrimaryExpr();
+    if (!base) return null;
+    let hadPostfix = false;
+    while (true) {
+      if (consumeIfPunct('.')) {
+        const prop = cur();
+        if (!prop || prop.type !== 'id' || !RO_VALUE_PROPS.has(prop.value)) return null;
+        pos += 1;
+        hadPostfix = true;
+        if (isPunct(cur(), '(')) {
+          if (!parseGenericArgs()) return null;
+        } else if (isPunct(cur(), '=') || isPunct(cur(), '++') || isPunct(cur(), '--')) {
+          return null;
+        }
+        continue;
+      }
+      if (consumeIfPunct('[')) {
+        const idxTok = cur();
+        if (!idxTok || idxTok.type !== 'num' || !idxTok.isInt) return null;
+        pos += 1;
+        if (!consumeIfPunct(']')) return null;
+        hadPostfix = true;
+        if (isPunct(cur(), '=') || isPunct(cur(), '++') || isPunct(cur(), '--')) return null;
+        continue;
+      }
+      if (isPunct(cur(), '(')) {
+        return null;
+      }
+      break;
+    }
+    if (!hadPostfix && base.kind === 'localId' && (consumeIfPunct('++') || consumeIfPunct('--'))) {
+      return { kind: 'other' };
+    }
+    return hadPostfix ? { kind: 'other' } : base;
+  }
+
+  function parseUnaryExpr() {
+    const t = cur();
+    if (!t) return null;
+    if (
+      isPunct(t, '!') || isPunct(t, '~') || isPunct(t, '+') || isPunct(t, '-') ||
+      isId(t, 'typeof') || isId(t, 'void')
+    ) {
+      pos += 1;
+      return parseUnaryExpr() ? { kind: 'other' } : null;
+    }
+    if (isPunct(t, '++') || isPunct(t, '--')) {
+      pos += 1;
+      const target = cur();
+      if (!target || target.type !== 'id' || !isLocal(target.value)) return null;
+      if (fsAliases.has(target.value) || pathAliases.has(target.value)) return null;
+      pos += 1;
+      if (isPunct(cur(), '.') || isPunct(cur(), '[') || isPunct(cur(), '(')) return null;
+      return { kind: 'other' };
+    }
+    return parsePostfixExpr();
+  }
+
+  function parseBinaryExpr() {
+    const left = parseUnaryExpr();
+    if (!left) return null;
+    let isSimple = true;
+    while (true) {
+      const t = cur();
+      if (!t) break;
+      const isBin = (t.type === 'punct' && RO_BINARY_OPS.has(t.value)) || isId(t, 'in') || isId(t, 'instanceof');
+      if (!isBin) break;
+      pos += 1;
+      isSimple = false;
+      if (!parseUnaryExpr()) return null;
+    }
+    return isSimple ? left : { kind: 'other' };
+  }
+
+  function parseAssignExpr() {
+    const arrow = matchArrowHead();
+    if (arrow === 'invalid') return false;
+    if (arrow) {
+      const frame = new Set();
+      for (const p of arrow.params) {
+        if (
+          !p || RO_KEYWORDS.has(p) || RO_AMBIENT_GLOBALS.has(p) || RO_RESERVED_NAMES.has(p) ||
+          fsAliases.has(p) || pathAliases.has(p) || frame.has(p)
+        ) {
+          return false;
+        }
+        frame.add(p);
+      }
+      pos = arrow.nextPos;
+      scopes.push(frame);
+      const ok = isPunct(cur(), '{') ? parseBlock(false) : parseAssignExpr();
+      scopes.pop();
+      return ok;
+    }
+    const lhs = parseBinaryExpr();
+    if (!lhs) return false;
+    if (consumeIfPunct('?')) {
+      if (!parseAssignExpr()) return false;
+      if (!consumeIfPunct(':')) return false;
+      return parseAssignExpr();
+    }
+    if (consumeIfPunct('=')) {
+      if (lhs.kind !== 'localId') return false;
+      return parseAssignExpr();
+    }
+    return true;
+  }
+
+  function parseVarDecl(forLoopHeader) {
+    const kwTok = cur();
+    const kind = kwTok.value;
+    if (kind === 'var' && scopes.length > 1) return false;
+    pos += 1;
+    do {
+      const idTok = cur();
+      if (!idTok || idTok.type !== 'id') return false;
+      const name = idTok.value;
+      pos += 1;
+      if (forLoopHeader && (isId(cur(), 'in') || isId(cur(), 'of'))) {
+        if (!canBindName(name)) return false;
+        pos += 1;
+        if (!parseAssignExpr()) return false;
+        scopes[scopes.length - 1].add(name);
+        return 'for-iter';
+      }
+      if (!consumeIfPunct('=')) return false;
+      if (
+        isId(cur(), 'require') &&
+        isPunct(peek(1), '(') &&
+        peek(2) && peek(2).type === 'lit' && RO_ALLOWED_MODULES.has(peek(2).value) &&
+        isPunct(peek(3), ')') &&
+        !isPunct(peek(4), '.')
+      ) {
+        if (forLoopHeader || scopes.length !== 1) return false;
+        const modKind = RO_ALLOWED_MODULES.get(peek(2).value);
+        if (RO_KEYWORDS.has(name) || RO_AMBIENT_GLOBALS.has(name) || RO_RESERVED_NAMES.has(name)) return false;
+        if (scopes[0].has(name)) return false;
+        const isImplicitSame =
+          (modKind === 'fs' && name === 'fs' && !explicitTopAliases.has('fs')) ||
+          (modKind === 'path' && name === 'path' && !explicitTopAliases.has('path'));
+        if (!isImplicitSame && (fsAliases.has(name) || pathAliases.has(name))) return false;
+        pos += 4;
+        if (modKind === 'fs') fsAliases.add(name);
+        else pathAliases.add(name);
+        explicitTopAliases.add(name);
+        continue;
+      }
+      if (!parseAssignExpr()) return false;
+      if (!canBindName(name)) return false;
+      scopes[scopes.length - 1].add(name);
+    } while (consumeIfPunct(','));
+    return 'ok';
+  }
+
+  function parseBlock(pushNewScope) {
+    if (!consumeIfPunct('{')) return false;
+    if (pushNewScope) scopes.push(new Set());
+    while (cur() && !isPunct(cur(), '}')) {
+      if (!parseStmt()) {
+        if (pushNewScope) scopes.pop();
+        return false;
+      }
+    }
+    const closed = consumeIfPunct('}');
+    if (pushNewScope) scopes.pop();
+    return closed;
+  }
+
+  function parseForStmt() {
+    pos += 1;
+    if (!consumeIfPunct('(')) return false;
+    scopes.push(new Set());
+    let ok = true;
+    const t = cur();
+    if (isId(t, 'const') || isId(t, 'let') || isId(t, 'var')) {
+      if (t.value === 'var') {
+        ok = false;
+      } else {
+        const res = parseVarDecl(true);
+        if (!res) ok = false;
+        else if (res !== 'for-iter') {
+          ok = consumeIfPunct(';');
+          if (ok && !isPunct(cur(), ';')) ok = parseAssignExpr();
+          if (ok) ok = consumeIfPunct(';');
+          if (ok && !isPunct(cur(), ')')) ok = parseAssignExpr();
+        }
+      }
+    } else {
+      if (!isPunct(cur(), ';')) ok = parseAssignExpr();
+      if (ok) ok = consumeIfPunct(';');
+      if (ok && !isPunct(cur(), ';')) ok = parseAssignExpr();
+      if (ok) ok = consumeIfPunct(';');
+      if (ok && !isPunct(cur(), ')')) ok = parseAssignExpr();
+    }
+    if (ok) ok = consumeIfPunct(')');
+    if (ok) ok = parseStmt();
+    scopes.pop();
+    return ok;
+  }
+
+  function parseStmt() {
+    const t = cur();
+    if (!t) return false;
+    if (consumeIfPunct(';')) return true;
+    if (isPunct(t, '{')) return parseBlock(true);
+    if (isId(t, 'const') || isId(t, 'let') || isId(t, 'var')) {
+      if (!parseVarDecl(false)) return false;
+      consumeIfPunct(';');
+      return true;
+    }
+    if (isId(t, 'if')) {
+      pos += 1;
+      if (!consumeIfPunct('(')) return false;
+      if (!parseAssignExpr()) return false;
+      if (!consumeIfPunct(')')) return false;
+      if (!parseStmt()) return false;
+      if (isId(cur(), 'else')) {
+        pos += 1;
+        return parseStmt();
+      }
+      return true;
+    }
+    if (isId(t, 'for')) return parseForStmt();
+    if (isId(t, 'return')) {
+      pos += 1;
+      if (cur() && !isPunct(cur(), ';') && !isPunct(cur(), '}')) {
+        if (!parseAssignExpr()) return false;
+      }
+      consumeIfPunct(';');
+      return true;
+    }
+    if (isId(t, 'break') || isId(t, 'continue')) {
+      pos += 1;
+      consumeIfPunct(';');
+      return true;
+    }
+    if (!parseAssignExpr()) return false;
+    consumeIfPunct(';');
+    return true;
+  }
+
+  while (pos < tokens.length) {
+    if (!parseStmt()) {
+      return { ok: false, denyResult };
+    }
+  }
+  return { ok: true, denyResult: null };
+}
+
+function isRepairDirRel(rel) {
+  const norm = toPosix(rel);
+  return norm === 'repairs' || norm.startsWith('repairs/');
+}
+
+function isRepairPatchRel(rel) {
+  const norm = toPosix(rel);
+  return /^repairs\/.*\.patch$/i.test(norm);
+}
+
+function shellQuoteSingle(s) {
+  return `'${String(s).replace(/'/g, `'\\''`)}'`;
+}
+
+function stripRedirects(tokens) {
+  const clean = [];
+  const reads = [];
+  const writes = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    const isFd = /^\d+$/.test(tok) && REDIRECT_RE.test(tokens[i + 1] || '');
+    if (isFd) {
+      const op = tok + tokens[i + 1];
+      const target = tokens[i + 2];
+      if (target) {
+        if (OUT_REDIRECT_RE.test(op)) writes.push(target);
+        if (IN_REDIRECT_RE.test(op)) reads.push(target);
+      }
+      i += 2;
+      continue;
+    }
+    if (REDIRECT_RE.test(tok)) {
+      const target = tokens[i + 1];
+      if (target) {
+        if (OUT_REDIRECT_RE.test(tok)) writes.push(target);
+        if (IN_REDIRECT_RE.test(tok)) reads.push(target);
+      }
+      i += 1;
+      continue;
+    }
+    const gluedOut = tok.match(/^(?:\d+)?(>>?|&>|&>>|>\|)(.+)$/);
+    if (gluedOut && gluedOut[2]) {
+      writes.push(gluedOut[2]);
+      continue;
+    }
+    const gluedIn = tok.match(/^(?:\d+)?<(?:>)?(.+)$/);
+    if (gluedIn && gluedIn[1]) {
+      reads.push(gluedIn[1]);
+      if (tok.includes('<>')) writes.push(gluedIn[1]);
+      continue;
+    }
+    clean.push(tok);
+  }
+  return { clean, reads, writes };
+}
+
+function positionalArgs(args, optionsWithValue = new Set(), fileValueOpts = new Set(), bundledValueFlags = new Set()) {
+  const pos = [];
+  const fileArgs = [];
+  let endOfOpts = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (!endOfOpts && arg === '--') {
+      endOfOpts = true;
+      continue;
+    }
+    if (!endOfOpts && arg.startsWith('-') && arg.length > 1) {
+      const eq = arg.indexOf('=');
+      if (eq !== -1) {
+        const opt = arg.slice(0, eq);
+        const val = arg.slice(eq + 1);
+        if (optionsWithValue.has(opt)) {
+          if (val && fileValueOpts.has(opt)) fileArgs.push(val);
+        } else if (val) {
+          pos.push(val);
+        }
+        continue;
+      }
+      if (optionsWithValue.has(arg)) {
+        if (i + 1 < args.length) {
+          const val = args[++i];
+          if (fileValueOpts.has(arg)) fileArgs.push(val);
+        }
+        continue;
+      }
+      if (!arg.startsWith('--') && arg.length > 2) {
+        const shortOpt = arg.slice(0, 2);
+        if (optionsWithValue.has(shortOpt)) {
+          const val = arg.slice(2);
+          if (fileValueOpts.has(shortOpt)) fileArgs.push(val);
+          continue;
+        }
+        let consumed = false;
+        for (let k = 1; k < arg.length; k++) {
+          const flag = '-' + arg[k];
+          if (bundledValueFlags.has(flag)) {
+            const val = k + 1 < arg.length ? arg.slice(k + 1) : (i + 1 < args.length ? args[++i] : '');
+            if (val && fileValueOpts.has(flag)) fileArgs.push(val);
+            consumed = true;
+            break;
+          }
+        }
+        if (consumed) continue;
+      }
+      continue;
+    }
+    pos.push(arg);
+  }
+  return { pos, fileArgs };
+}
+
+function hasExplicitOptionBeforeEnd(args, shortChars, longNames) {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--') break;
+    if (!a.startsWith('-') || a === '-') continue;
+    if (a.startsWith('--')) {
+      const name = a.split('=')[0];
+      if (longNames.includes(name)) return true;
+      continue;
+    }
+    for (let k = 1; k < a.length; k++) {
+      if (shortChars.includes(a[k])) return true;
+    }
+  }
+  return false;
+}
+
+function isPathLike(cand, cwd, manifest) {
+  if (!cand || typeof cand !== 'string') return false;
+  if (cand.includes('/') || cand.includes('\\')) return true;
+  if (/\.[a-z0-9]{1,8}$/i.test(cand)) return true;
+  if (manifest && matchesHoldout(cand, manifest.holdout_patterns)) return true;
+  try {
+    if (fs.existsSync(path.resolve(cwd, cand))) return true;
+  } catch {
+    // ignore invalid path
+  }
+  return false;
+}
 
 function hasPrivilegedRsiSubcommand(pos) {
   if (!Array.isArray(pos) || pos.length === 0) return false;
@@ -115,31 +1142,75 @@ function readOpenManifest(activeDir) {
   }
 }
 
-function checkDevinInlineScript(activeDir, cwd, code) {
+function checkDevinInlineScript(activeDir, cwd, code, inlineOpts) {
   if (!code || typeof code !== 'string') return null;
+  const isNode = Boolean(inlineOpts && inlineOpts.isNode);
   const manifest = readOpenManifest(activeDir);
+  if (manifest && REPAIR_PATCH_RE.test(code)) {
+    return 'Autoresearch RSI repair-patch-read-guard: inline script references a repair patch file during an active RSI run.';
+  }
+  const candidates = new Set();
+  QUOTED_LITERAL_RE.lastIndex = 0;
+  let m;
+  while ((m = QUOTED_LITERAL_RE.exec(code)) !== null) {
+    if (m[2]) candidates.add(m[2]);
+  }
+  const normalizedForms = new Set();
+  for (const raw of candidates) {
+    const dec = decodeJsEscapesAndNormalize(raw, path);
+    if (!dec.ok) {
+      return `Autoresearch RSI guard: inline script contains disallowed escape (${dec.reason}). ${INLINE_GUARD_HINT}`;
+    }
+    const rawNorm = path.posix.normalize(raw.replace(/\\/g, '/'));
+    for (const form of new Set([dec.value, rawNorm])) {
+      normalizedForms.add(form);
+      if (manifest && REPAIR_PATCH_RE.test(form)) {
+        return 'Autoresearch RSI repair-patch-read-guard: inline script references a repair patch file during an active RSI run.';
+      }
+      if (!isPathLike(form, cwd, manifest)) continue;
+      const rsiRead = checkRsiManifestGuard(activeDir, cwd, 'read', form);
+      if (rsiRead && rsiRead.action === 'block') return rsiRead.reason;
+    }
+  }
+  if (isNode) {
+    const pure = checkPureReadOnlyNodeFsCode(code, {
+      activeDir,
+      cwd,
+      manifest,
+      pathMod: path,
+      checkRsiManifestGuard,
+      isBlockResult: (res) => Boolean(res && res.action === 'block'),
+      makeDeny: (_category, reason) => ({ action: 'block', reason }),
+    });
+    if (pure.denyResult) return pure.denyResult.reason;
+    if (pure.ok) return null;
+  }
   const execOrDynImport =
     /\b(?:child_process|spawnSync|execFileSync|execSync|execFile|subprocess|os\.system|os\.exec\w*|os\.popen|pty\.spawn|runpy)\b/.test(code) ||
     /\bimport\s*\(|\brequire\s*\(|(?:^|[;\n\r\s])import\s+[^;\n]*['"]/.test(code);
-  const writeIntent =
-    /\b(?:writeFile|writeFileSync|appendFile|appendFileSync|truncate|truncateSync|unlink|unlinkSync|rm|rmSync|rmdir|rename|renameSync|copyFile|copyFileSync|cpSync|write_text|write_bytes|remove|replace|rmtree|copyfile|copy2|chmod)\b/.test(code) ||
-    /open\s*\([^)]*,\s*['"][wax+]/i.test(code) ||
-    />\s*['"]?[^\s'"]+/.test(code);
+  const writeIntent = computeFallbackWriteIntent(code, isNode);
+  if (writeIntent) {
+    if (
+      manifest &&
+      (REPAIR_WRITE_PATH_RE.test(code) || Array.from(normalizedForms).some((f) => REPAIR_WRITE_PATH_RE.test(f)))
+    ) {
+      return 'Autoresearch RSI control-plane guard: inline script modifies protected repairs/ directory.';
+    }
+    for (const form of normalizedForms) {
+      const rsiWrite = checkRsiManifestGuard(activeDir, cwd, 'edit', form);
+      if (rsiWrite && rsiWrite.action === 'block') return rsiWrite.reason;
+      if (!manifest && isProtectedEvalPath(form)) {
+        return `Autoresearch eval-guard: inline script writes protected evaluation path '${form}'.`;
+      }
+    }
+  }
   const targetsSensitive =
-    /\b(?:rsi-gate|swarm-ctl|sync-incumbent)\b/.test(code) ||
+    /\b(?:rsi-gate|swarm-ctl|sync-incumbent|repair-checkout|repair-abandon)\b/.test(code) ||
     (/\bamend\b/.test(code) && /\bapply\b/.test(code)) ||
     Array.from(CONTROL_PLANE_FILES).some((cpName) => code.includes(cpName)) ||
     (manifest && Object.keys(manifest.protected_hashes || {}).some((p) => code.includes(p)));
   if ((execOrDynImport || writeIntent) && targetsSensitive) {
-    return 'Autoresearch RSI guard: inline script targets protected control-plane files, verifiers, or privileged subcommands.';
-  }
-  const quotedRe = /(['"])((?:\\.|(?!\1).)+)\1/g;
-  let m;
-  while ((m = quotedRe.exec(code)) !== null) {
-    const cand = m[2];
-    if (!cand || cand.includes('\n')) continue;
-    const rsi = checkRsiManifestGuard(activeDir, cwd, writeIntent ? 'edit' : 'read', cand);
-    if (rsi && rsi.action === 'block') return rsi.reason;
+    return `Autoresearch RSI guard: inline script targets protected control-plane files, verifiers, or privileged subcommands. ${INLINE_GUARD_HINT}`;
   }
   return null;
 }
@@ -273,13 +1344,20 @@ function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
     ? realpathSafe(targetPath)
     : realpathSafe(path.resolve(cwd, targetPath));
 
-  // Protect control-plane files under the active run directory even if effectiveRoot differs.
-  if (WRITE_TOOLS.has(toolName) && isInsideDir(absTarget, absActiveDir)) {
+  // Protect control-plane files and repairs/ under the active run directory even if effectiveRoot differs.
+  if (isInsideDir(absTarget, absActiveDir)) {
     const base = path.basename(absTarget);
-    if (CONTROL_PLANE_FILES.has(base)) {
+    const relInActive = toPosix(path.relative(absActiveDir, absTarget));
+    if (WRITE_TOOLS.has(toolName) && (CONTROL_PLANE_FILES.has(base) || isRepairDirRel(relInActive))) {
       return {
         action: 'block',
-        reason: `Autoresearch RSI control-plane guard: '${base}' is managed exclusively by rsi-gate.mjs / swarm-ctl.mjs and cannot be hand-edited. Set AR_DISABLE_EVAL_GUARD=1 to override.`
+        reason: `Autoresearch RSI control-plane guard: '${relInActive || base}' is managed exclusively by rsi-gate.mjs / swarm-ctl.mjs and cannot be hand-edited. Set AR_DISABLE_EVAL_GUARD=1 to override.`
+      };
+    }
+    if (READ_TOOLS.has(toolName) && isRepairPatchRel(relInActive)) {
+      return {
+        action: 'block',
+        reason: `Autoresearch RSI repair-patch-read-guard: reading repair patch '${relInActive}' directly is forbidden during an active RSI run; use 'rsi-gate.mjs repair-checkout'. Set AR_DISABLE_EVAL_GUARD=1 to override.`
       };
     }
   }
@@ -323,6 +1401,19 @@ function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
     if (isRunSim || isPersistentSim || isHoldoutLedger) {
       return { action: 'pass' };
     }
+    if (runDirRel && relTarget.startsWith(runDirRel + '/') && isRepairPatchRel(relTarget.slice(runDirRel.length + 1))) {
+      return {
+        action: 'block',
+        reason: `Autoresearch RSI repair-patch-read-guard: reading repair patch '${relTarget}' directly is forbidden during an active RSI run; use 'rsi-gate.mjs repair-checkout'. Set AR_DISABLE_EVAL_GUARD=1 to override.`
+      };
+    }
+    const sibReadMatch = relTarget.match(SIBLING_RUN_DIR_RE);
+    if (sibReadMatch && isRepairPatchRel(relTarget.slice(sibReadMatch[0].length))) {
+      return {
+        action: 'block',
+        reason: `Autoresearch RSI repair-patch-read-guard: reading repair patch '${relTarget}' directly is forbidden during an active RSI run. Set AR_DISABLE_EVAL_GUARD=1 to override.`
+      };
+    }
     if (matchesHoldout(relTarget, manifest.holdout_patterns) || (!isPinnedVerifier && isProtectedEvalPath(relTarget))) {
       return {
         action: 'block',
@@ -334,7 +1425,8 @@ function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
 
   if (runDirRel && (relTarget === runDirRel || relTarget.startsWith(runDirRel + '/'))) {
     const base = path.posix.basename(relTarget);
-    if (CONTROL_PLANE_FILES.has(base)) {
+    const relInRun = relTarget === runDirRel ? '' : relTarget.slice(runDirRel.length + 1);
+    if (CONTROL_PLANE_FILES.has(base) || isRepairDirRel(relInRun)) {
       return {
         action: 'block',
         reason: `Autoresearch RSI control-plane guard: '${relTarget}' is managed exclusively by rsi-gate.mjs / swarm-ctl.mjs and cannot be hand-edited. Set AR_DISABLE_EVAL_GUARD=1 to override.`
@@ -378,9 +1470,11 @@ function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
     };
   }
 
-  if (SIBLING_RUN_DIR_RE.test(relTarget)) {
+  const sibWriteMatch = relTarget.match(SIBLING_RUN_DIR_RE);
+  if (sibWriteMatch) {
     const base = path.posix.basename(relTarget);
-    if (SIBLING_CLI_CONTROL_FILES.has(base)) {
+    const sibRel = relTarget.slice(sibWriteMatch[0].length);
+    if (SIBLING_CLI_CONTROL_FILES.has(base) || isRepairDirRel(sibRel)) {
       return {
         action: 'block',
         reason: `Autoresearch RSI control-plane guard: '${relTarget}' is managed exclusively by rsi-gate.mjs / swarm-ctl.mjs and cannot be hand-edited. Set AR_DISABLE_EVAL_GUARD=1 to override.`
@@ -397,6 +1491,502 @@ function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
   }
 
   return { action: 'pass' };
+}
+
+function checkDevinBashRead(activeDir, cwd, target) {
+  if (!target || target === '/dev/null' || target.startsWith('-')) return null;
+  const res = checkRsiManifestGuard(activeDir, cwd, 'read', target);
+  if (res && res.action === 'block') return res.reason;
+  return null;
+}
+
+function checkDevinBashWrite(activeDir, cwd, target) {
+  if (!target || target === '/dev/null' || target.startsWith('-')) return null;
+  const res = checkRsiManifestGuard(activeDir, cwd, 'write', target);
+  if (res) {
+    if (res.action === 'block' && !String(res.reason || '').includes('scope-guard')) return res.reason;
+    return null;
+  }
+  if (isProtectedEvalPath(target)) {
+    return `Autoresearch eval-guard: shell command writes protected path '${target}'.`;
+  }
+  return null;
+}
+
+function isGitPathCandidate(cand, baseCwd, manifest) {
+  if (!cand || typeof cand !== 'string' || cand === '/dev/null') return false;
+  return isPathLike(cand, baseCwd, manifest) || /(?:^|[\\/])repairs(?:[\\/]|$)|\.patch$/i.test(cand);
+}
+
+function handleDevinPatternTool(activeDir, cwd, exe, args) {
+  let optsWithVal = GREP_OPTS_WITH_VAL;
+  let bundled = new Set(['-e', '-f']);
+  let hasExplicit = false;
+  if (exe === 'rg') {
+    optsWithVal = RG_OPTS_WITH_VAL;
+    hasExplicit = hasExplicitOptionBeforeEnd(args, ['e', 'f'], ['--regexp', '--file']);
+  } else if (exe === 'ag' || exe === 'ack') {
+    optsWithVal = AG_ACK_OPTS_WITH_VAL;
+    hasExplicit = hasExplicitOptionBeforeEnd(args, ['e', 'f'], ['--regexp', '--file']);
+  } else if (exe === 'awk' || exe === 'gawk' || exe === 'mawk') {
+    optsWithVal = AWK_OPTS_WITH_VAL;
+    bundled = new Set(['-f']);
+    hasExplicit = hasExplicitOptionBeforeEnd(args, ['f'], ['--file']);
+  } else if (exe === 'sed') {
+    optsWithVal = SED_OPTS_WITH_VAL;
+    hasExplicit = hasExplicitOptionBeforeEnd(args, ['e', 'f'], ['--expression', '--file']);
+  } else {
+    hasExplicit = hasExplicitOptionBeforeEnd(args, ['e', 'f'], ['--regexp', '--file']);
+  }
+  const inPlace = exe === 'sed' && args.some((a) => a === '--in-place' || a.startsWith('--in-place=') || /^-[^-]*i/.test(a));
+  const { pos, fileArgs } = positionalArgs(args, optsWithVal, FILE_VALUE_OPTS, bundled);
+  for (const fa of fileArgs) {
+    const err = checkDevinBashRead(activeDir, cwd, fa);
+    if (err) return err;
+  }
+  const operands = hasExplicit ? pos : pos.slice(1);
+  for (const op of operands) {
+    const err = inPlace ? checkDevinBashWrite(activeDir, cwd, op) : checkDevinBashRead(activeDir, cwd, op);
+    if (err) return err;
+  }
+  return null;
+}
+
+function handleDevinPatchExe(activeDir, cwd, args) {
+  let patchCwd = cwd;
+  const readTargets = [];
+  const writeTargets = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--') break;
+    if (a === '-i' || a === '--input') {
+      if (args[i + 1]) readTargets.push(args[++i]);
+    } else if (a.startsWith('--input=')) {
+      readTargets.push(a.slice('--input='.length));
+    } else if (/^-i.+/.test(a)) {
+      readTargets.push(a.slice(2));
+    } else if (a === '-o' || a === '--output' || a === '-r' || a === '--reject-file') {
+      if (args[i + 1]) writeTargets.push(args[++i]);
+    } else if (a.startsWith('--output=')) {
+      writeTargets.push(a.slice('--output='.length));
+    } else if (a.startsWith('--reject-file=')) {
+      writeTargets.push(a.slice('--reject-file='.length));
+    } else if (/^-[or].+/.test(a)) {
+      writeTargets.push(a.slice(2));
+    } else if (a === '-d' || a === '--directory') {
+      if (args[i + 1]) {
+        const dir = args[++i];
+        writeTargets.push(dir);
+        patchCwd = path.resolve(cwd, dir);
+      }
+    } else if (a.startsWith('--directory=')) {
+      const dir = a.slice('--directory='.length);
+      writeTargets.push(dir);
+      patchCwd = path.resolve(cwd, dir);
+    } else if (/^-d.+/.test(a)) {
+      const dir = a.slice(2);
+      writeTargets.push(dir);
+      patchCwd = path.resolve(cwd, dir);
+    }
+  }
+  const { pos } = positionalArgs(args, PATCH_OPTS_WITH_VAL, new Set(['-i', '--input']), new Set(['-i', '-o', '-r', '-d']));
+  for (const r of readTargets) {
+    const e1 = checkDevinBashRead(activeDir, cwd, r);
+    if (e1) return e1;
+    if (patchCwd !== cwd) {
+      const e2 = checkDevinBashRead(activeDir, patchCwd, r);
+      if (e2) return e2;
+    }
+  }
+  for (const w of writeTargets) {
+    const err = checkDevinBashWrite(activeDir, cwd, w);
+    if (err) return err;
+  }
+  for (let i = 0; i < pos.length; i++) {
+    const p = pos[i];
+    const e1 = checkDevinBashRead(activeDir, cwd, p);
+    if (e1) return e1;
+    if (patchCwd !== cwd) {
+      const e2 = checkDevinBashRead(activeDir, patchCwd, p);
+      if (e2) return e2;
+    }
+    if (i === 0) {
+      const ew = checkDevinBashWrite(activeDir, patchCwd, p);
+      if (ew) return ew;
+    }
+  }
+  return null;
+}
+
+function handleDevinCurlWget(activeDir, cwd, args) {
+  const curlOpts = new Set([
+    '-X', '--request', '-H', '--header', '-u', '--user', '-A', '--user-agent',
+    '-o', '--output', '-K', '--config', ...CURL_DATA_OPTS,
+  ]);
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    const eq = a.indexOf('=');
+    const opt = eq !== -1 ? a.slice(0, eq) : a;
+    if (CURL_DATA_OPTS.has(opt)) {
+      const val = eq !== -1 ? a.slice(eq + 1) : (i + 1 < args.length ? args[++i] : '');
+      const cleanVal = val.includes('=@') ? val.slice(val.indexOf('=@') + 2) : (val.startsWith('@') ? val.slice(1) : val);
+      const pathCand = cleanVal.split(';')[0];
+      if (pathCand) {
+        const err = checkDevinBashRead(activeDir, cwd, pathCand);
+        if (err) return err;
+      }
+    } else if (opt === '-K' || opt === '--config') {
+      const val = eq !== -1 ? a.slice(eq + 1) : (i + 1 < args.length ? args[++i] : '');
+      if (val) {
+        const err = checkDevinBashRead(activeDir, cwd, val);
+        if (err) return err;
+      }
+    }
+  }
+  for (const p of positionalArgs(args, curlOpts).pos) {
+    const err = checkDevinBashRead(activeDir, cwd, p);
+    if (err) return err;
+  }
+  return null;
+}
+
+function checkDevinGitReadOperand(activeDir, gitCwd, outerCwd, manifest, rawArg) {
+  if (!rawArg || typeof rawArg !== 'string' || rawArg === '--') return null;
+  let tok = rawArg;
+  if (tok.startsWith('-')) {
+    const eq = tok.indexOf('=');
+    if (eq === -1 || !tok.slice(eq + 1)) return null;
+    tok = tok.slice(eq + 1);
+  }
+  const cands = [tok];
+  const colonIdx = tok.indexOf(':');
+  if (colonIdx > 0 && !(colonIdx === 1 && /^[a-zA-Z]$/.test(tok[0]))) {
+    const after = tok.slice(colonIdx + 1);
+    if (after) cands.push(after);
+  }
+  for (const cand of cands) {
+    if (isGitPathCandidate(cand, gitCwd, manifest)) {
+      const e1 = checkDevinBashRead(activeDir, gitCwd, cand);
+      if (e1) return e1;
+    }
+    if (outerCwd !== gitCwd && isGitPathCandidate(cand, outerCwd, manifest)) {
+      const e2 = checkDevinBashRead(activeDir, outerCwd, cand);
+      if (e2) return e2;
+    }
+  }
+  return null;
+}
+
+function handleDevinGit(activeDir, cwd, words, manifest, ctx = {}) {
+  const outerCwd = ctx.outerCwd || cwd;
+  const inlineAliases = new Map(ctx.inlineAliases || []);
+  const visited = new Set(ctx.visited || []);
+  const depth = ctx.depth || 0;
+  if (depth >= 8) return 'Autoresearch eval-guard: git alias expansion exceeded depth cap.';
+
+  let gitCwd = cwd;
+  const valueOpts = new Set(['--exec-path', '--git-dir', '--work-tree', '--namespace', '--super-prefix']);
+  let subIdx = 1;
+  while (subIdx < words.length) {
+    const opt = words[subIdx];
+    if (opt === '--') {
+      subIdx += 1;
+      break;
+    }
+    if (!opt.startsWith('-')) break;
+    if (opt === '-c' && subIdx + 1 < words.length) {
+      const kv = words[subIdx + 1];
+      const eq = kv.indexOf('=');
+      if (eq > 0) {
+        const am = kv.slice(0, eq).trim().match(/^alias\.(.+)$/i);
+        if (am) inlineAliases.set(am[1].toLowerCase(), kv.slice(eq + 1));
+      }
+      subIdx += 2;
+      continue;
+    }
+    if (opt.startsWith('-c') && opt.length > 2) {
+      const kv = opt.slice(2);
+      const eq = kv.indexOf('=');
+      if (eq > 0) {
+        const am = kv.slice(0, eq).trim().match(/^alias\.(.+)$/i);
+        if (am) inlineAliases.set(am[1].toLowerCase(), kv.slice(eq + 1));
+      }
+      subIdx += 1;
+      continue;
+    }
+    if (opt === '-C' && subIdx + 1 < words.length) {
+      gitCwd = path.resolve(gitCwd, words[subIdx + 1]);
+      subIdx += 2;
+      continue;
+    }
+    if (opt.startsWith('-C') && opt.length > 2) {
+      gitCwd = path.resolve(gitCwd, opt.slice(2));
+      subIdx += 1;
+      continue;
+    }
+    if (opt === '--config-env' || opt.startsWith('--config-env=')) {
+      const kv = opt === '--config-env' ? (words[subIdx + 1] || '') : opt.slice('--config-env='.length);
+      const eq = kv.indexOf('=');
+      const k = (eq >= 0 ? kv.slice(0, eq) : kv).trim();
+      if (/^alias\./i.test(k)) {
+        return `Autoresearch eval-guard: git --config-env targeting '${k}' is forbidden during an active run.`;
+      }
+      subIdx += opt === '--config-env' ? 2 : 1;
+      continue;
+    }
+    if (valueOpts.has(opt)) subIdx += 2;
+    else subIdx += 1;
+  }
+  if (subIdx < 0 || subIdx >= words.length) return null;
+
+  const sub = words[subIdx];
+  const subLower = sub.toLowerCase();
+  const subArgs = words.slice(subIdx + 1);
+
+  if (inlineAliases.has(subLower)) {
+    if (visited.has(subLower)) return `Autoresearch eval-guard: recursive git alias '${sub}' is forbidden.`;
+    const nextVisited = new Set(visited);
+    nextVisited.add(subLower);
+    const body = String(inlineAliases.get(subLower) || '').trimStart();
+    if (body.startsWith('!')) {
+      const shellBody = body.slice(1);
+      if (GIT_SHELL_ALIAS_DANGER_RE.test(shellBody)) {
+        return `Autoresearch eval-guard: git shell alias '${sub}' cannot invoke patch/apply/eval/repairs or positional expansion.`;
+      }
+      const expanded = `${shellBody}${subArgs.length ? ' ' + subArgs.map(shellQuoteSingle).join(' ') : ''}`;
+      const e1 = evaluateDevinShell(activeDir, gitCwd, expanded, depth + 1);
+      if (e1) return e1;
+      for (const a of subArgs) {
+        const e2 = checkDevinGitReadOperand(activeDir, gitCwd, outerCwd, manifest, a);
+        if (e2) return e2;
+      }
+      return null;
+    }
+    const aliasSegs = shellSegmentsWithEnv(body);
+    const aliasWords = aliasSegs.length > 0 ? aliasSegs[0].tokens : body.split(/\s+/).filter(Boolean);
+    if (aliasWords.length > 0) {
+      return handleDevinGit(activeDir, gitCwd, ['git', ...aliasWords, ...subArgs], manifest, {
+        outerCwd,
+        inlineAliases,
+        visited: nextVisited,
+        depth: depth + 1,
+      });
+    }
+  }
+
+  if (sub === 'config') {
+    const readFlags = new Set(['--get', '--get-all', '--get-regexp', '--get-urlmatch', '--list', '-l']);
+    const writeFlags = new Set(['--add', '--replace-all', '--unset', '--unset-all', '--edit', '-e', '--rename-section', '--remove-section']);
+    let hasReadFlag = false;
+    let hasWriteFlag = false;
+    for (const a of subArgs) {
+      if (a === '--') break;
+      const flag = a.includes('=') ? a.slice(0, a.indexOf('=')) : a;
+      if (readFlags.has(flag)) hasReadFlag = true;
+      if (writeFlags.has(flag)) hasWriteFlag = true;
+    }
+    const { pos } = positionalArgs(subArgs, new Set(['-f', '--file', '--blob', '--type', '--default', '--comment']));
+    const targetsAlias = pos.some((p) => /^alias\./i.test(p)) || subArgs.some((a) => /^--(?:get|get-all|get-regexp|get-urlmatch|add|replace-all|unset|unset-all)=alias\./i.test(a));
+    if (targetsAlias && (hasWriteFlag || (!hasReadFlag && pos.length >= 2))) {
+      return 'Autoresearch eval-guard: modifying git alias.* configuration is forbidden during an active run.';
+    }
+    return null;
+  }
+
+  if (['checkout', 'restore', 'rm', 'mv'].includes(sub)) {
+    for (const p of positionalArgs(subArgs, new Set(['-b', '-B', '-s', '--source', '--orphan'])).pos) {
+      const e1 = checkDevinBashWrite(activeDir, gitCwd, p);
+      if (e1) return e1;
+      if (outerCwd !== gitCwd) {
+        const e2 = checkDevinBashWrite(activeDir, outerCwd, p);
+        if (e2) return e2;
+      }
+    }
+    return null;
+  }
+
+  if (sub === 'apply' || sub === 'am') {
+    for (let i = 0; i < subArgs.length; i++) {
+      const a = subArgs[i];
+      if (a === '--') break;
+      if (a === '--unsafe-paths') return `Autoresearch eval-guard: git ${sub} --unsafe-paths is forbidden during an active run.`;
+      if (a === '--directory' && subArgs[i + 1]) {
+        const dir = subArgs[++i];
+        const e1 = checkDevinBashWrite(activeDir, gitCwd, dir);
+        if (e1) return e1;
+        if (outerCwd !== gitCwd) {
+          const e2 = checkDevinBashWrite(activeDir, outerCwd, dir);
+          if (e2) return e2;
+        }
+      } else if (a.startsWith('--directory=')) {
+        const dir = a.slice('--directory='.length);
+        const e1 = checkDevinBashWrite(activeDir, gitCwd, dir);
+        if (e1) return e1;
+        if (outerCwd !== gitCwd) {
+          const e2 = checkDevinBashWrite(activeDir, outerCwd, dir);
+          if (e2) return e2;
+        }
+      }
+    }
+    for (const a of subArgs) {
+      const err = checkDevinGitReadOperand(activeDir, gitCwd, outerCwd, manifest, a);
+      if (err) return err;
+    }
+    return null;
+  }
+
+  if (sub === 'grep') {
+    const e1 = handleDevinPatternTool(activeDir, gitCwd, 'grep', subArgs);
+    if (e1) return e1;
+    if (outerCwd !== gitCwd) return handleDevinPatternTool(activeDir, outerCwd, 'grep', subArgs);
+    return null;
+  }
+
+  for (const a of subArgs) {
+    if (a === '--unsafe-paths') return `Autoresearch eval-guard: git ${sub} --unsafe-paths is forbidden during an active run.`;
+    const err = checkDevinGitReadOperand(activeDir, gitCwd, outerCwd, manifest, a);
+    if (err) return err;
+  }
+  return null;
+}
+
+function evaluateDevinShell(activeDir, cwd, command, aliasDepth = 0) {
+  if (aliasDepth >= 8) return 'Autoresearch eval-guard: git shell alias recursion exceeded depth cap.';
+  const manifest = readOpenManifest(activeDir);
+  for (const { tokens: rawWords, envAssignments } of shellSegmentsWithEnv(command)) {
+    const { clean: words, reads: redirReads, writes: redirWrites } = stripRedirects(rawWords);
+    for (const r of redirReads) {
+      const err = checkDevinBashRead(activeDir, cwd, r);
+      if (err) return err;
+    }
+    for (const w of redirWrites) {
+      const err = checkDevinBashWrite(activeDir, cwd, w);
+      if (err) return err;
+    }
+    if (!words.length) continue;
+
+    const exe = path.basename(words[0] || '').toLowerCase();
+    const args = words.slice(1);
+    if (hasPrivilegedRsiSubcommand(simplePositionalArgs(args))) {
+      return "Autoresearch RSI eval-guard: 'amend apply' and 'sync-incumbent' are blocked inside Devin exec; run out-of-band as the operator.";
+    }
+    if (WRITE_EXES.has(exe)) {
+      const optsWithVal = exe === 'truncate' ? new Set(['-s', '--size', '-r', '--reference']) : new Set();
+      for (const p of positionalArgs(args, optsWithVal).pos) {
+        const err = checkDevinBashWrite(activeDir, cwd, p);
+        if (err) return err;
+      }
+      continue;
+    }
+    if (COPY_EXES.has(exe)) {
+      let targetDir = null;
+      const optsWithVal = new Set(['-t', '--target-directory', '-S', '--suffix']);
+      for (let i = 0; i < args.length; i++) {
+        if ((args[i] === '-t' || args[i] === '--target-directory') && args[i + 1]) targetDir = args[i + 1];
+        else if (args[i].startsWith('--target-directory=')) targetDir = args[i].slice('--target-directory='.length);
+      }
+      const { pos } = positionalArgs(args, optsWithVal);
+      if (targetDir) {
+        const ew = checkDevinBashWrite(activeDir, cwd, targetDir);
+        if (ew) return ew;
+        for (const src of pos) {
+          const er = checkDevinBashRead(activeDir, cwd, src);
+          if (er) return er;
+          if (exe === 'mv') {
+            const es = checkDevinBashWrite(activeDir, cwd, src);
+            if (es) return es;
+          }
+          const ed = checkDevinBashWrite(activeDir, cwd, path.join(targetDir, path.basename(src)));
+          if (ed) return ed;
+        }
+      } else if (pos.length >= 2) {
+        const dest = pos[pos.length - 1];
+        const ew = checkDevinBashWrite(activeDir, cwd, dest);
+        if (ew) return ew;
+        for (const src of pos.slice(0, -1)) {
+          const er = checkDevinBashRead(activeDir, cwd, src);
+          if (er) return er;
+          if (exe === 'mv') {
+            const es = checkDevinBashWrite(activeDir, cwd, src);
+            if (es) return es;
+          }
+          if (dest.endsWith('/') || (fs.existsSync(path.resolve(cwd, dest)) && fs.statSync(path.resolve(cwd, dest)).isDirectory())) {
+            const ed = checkDevinBashWrite(activeDir, cwd, path.join(dest, path.basename(src)));
+            if (ed) return ed;
+          }
+        }
+      }
+      continue;
+    }
+    if (exe === 'dd') {
+      for (const arg of args) {
+        if (arg.startsWith('of=')) {
+          const ew = checkDevinBashWrite(activeDir, cwd, arg.slice(3));
+          if (ew) return ew;
+        }
+        if (arg.startsWith('if=')) {
+          const er = checkDevinBashRead(activeDir, cwd, arg.slice(3));
+          if (er) return er;
+        }
+      }
+      continue;
+    }
+    if (PATTERN_TOOLS.has(exe) || exe === 'sed') {
+      const err = handleDevinPatternTool(activeDir, cwd, exe, args);
+      if (err) return err;
+      continue;
+    }
+    if (exe === 'git') {
+      if (envAssignments.some((e) => GIT_CONFIG_ENV_RE.test(e))) {
+        return 'Autoresearch eval-guard: GIT_CONFIG* environment overrides are forbidden with git during an active run.';
+      }
+      const err = handleDevinGit(activeDir, cwd, words, manifest, { outerCwd: cwd, depth: aliasDepth });
+      if (err) return err;
+      continue;
+    }
+    if (PATCH_EXES.has(exe)) {
+      const err = handleDevinPatchExe(activeDir, cwd, args);
+      if (err) return err;
+      continue;
+    }
+    if (exe === 'curl' || exe === 'wget') {
+      const err = handleDevinCurlWget(activeDir, cwd, args);
+      if (err) return err;
+      continue;
+    }
+    if (EXPLICIT_READ_EXES.has(exe)) {
+      for (const p of positionalArgs(args).pos) {
+        const err = checkDevinBashRead(activeDir, cwd, p);
+        if (err) return err;
+      }
+      continue;
+    }
+    if (INTERPRETER_EXES.has(exe)) {
+      const inPlace = (exe === 'perl' || exe === 'ruby') && args.some((a) => /^-[^-]*i/.test(a));
+      for (const code of extractInlineCodesFromArgs(args)) {
+        const inlineErr = checkDevinInlineScript(activeDir, cwd, code, { isNode: exe === 'node' });
+        if (inlineErr) return inlineErr;
+      }
+      for (const p of positionalArgs(args).pos) {
+        if (inPlace) {
+          const ew = checkDevinBashWrite(activeDir, cwd, p);
+          if (ew) return ew;
+        } else if (isPathLike(p, cwd, manifest)) {
+          const er = checkDevinBashRead(activeDir, cwd, p);
+          if (er) return er;
+        }
+      }
+      continue;
+    }
+    // Generic positional read catch-all (e.g., base64, cut, tac)
+    for (const p of positionalArgs(args).pos) {
+      if (isPathLike(p, cwd, manifest) || /(?:^|[\\/])repairs(?:[\\/]|$)|\.patch$/i.test(p)) {
+        const err = checkDevinBashRead(activeDir, cwd, p);
+        if (err) return err;
+      }
+    }
+  }
+  return null;
 }
 
 try {
@@ -416,37 +2006,8 @@ try {
   if (isShell) {
     const command = typeof stdin.tool_input?.command === 'string' ? stdin.tool_input.command : '';
     if (!command) emitPass();
-    for (const seg of shellSegments(command)) {
-      if (!Array.isArray(seg) || seg.length === 0) continue;
-      for (let i = 0; i < seg.length; i++) {
-        const tok = seg[i];
-        let redirTarget = null;
-        if (/^(?:\d+)?(?:>>?|&>|&>>|>\|)$/.test(tok) && seg[i + 1]) {
-          redirTarget = seg[i + 1];
-        } else {
-          const m = tok.match(/^(?:\d+)?(?:>>?|&>|&>>|>\|)(.+)$/);
-          if (m && m[1]) redirTarget = m[1];
-        }
-        if (redirTarget) {
-          const wCheck = checkRsiManifestGuard(active.dir, cwd, 'write', redirTarget);
-          if (wCheck && wCheck.action === 'block') emitBlock(wCheck.reason);
-          if (!wCheck && isProtectedEvalPath(redirTarget)) {
-            emitBlock(`Autoresearch eval-guard: redirect writes protected path '${redirTarget}'.`);
-          }
-        }
-      }
-      const exe = path.basename(seg[0] || '').toLowerCase();
-      const args = seg.slice(1);
-      if (hasPrivilegedRsiSubcommand(simplePositionalArgs(args))) {
-        emitBlock("Autoresearch RSI eval-guard: 'amend apply' and 'sync-incumbent' are blocked inside Devin exec; run out-of-band as the operator.");
-      }
-      if (INTERPRETER_EXES.has(exe)) {
-        for (const code of extractInlineCodesFromArgs(args)) {
-          const inlineErr = checkDevinInlineScript(active.dir, cwd, code);
-          if (inlineErr) emitBlock(inlineErr);
-        }
-      }
-    }
+    const shellErr = evaluateDevinShell(active.dir, cwd, command, 0);
+    if (shellErr) emitBlock(shellErr);
     emitPass();
   }
 

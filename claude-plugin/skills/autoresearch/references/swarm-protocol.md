@@ -19,6 +19,7 @@ Before spawning workers, the coordinator checks task scale. When any rule below 
 | `debug` | Stack trace / error message pinpoints a single file + single line with no competing hypotheses |
 | `fix` | `< 3` errors total OR all errors reside in a single file / single shared root symbol |
 | `predict` / `improve` | `--depth shallow` OR target scope is 1–2 small files |
+| `reason` | `--lightweight` OR non-measurable product/PRD refinement (`experiment_seed.measurable == false` without explicit `--judges`/`Iterations:`) OR host executes rounds via `workflows/reason-round.py` (never initialize an empty `swarm-board.jsonl` shell) |
 | `probe` | `--mode interactive` (turn-by-turn human Q&A; keep serial so user isn't spammed) |
 
 **No Unauthorized Serial Override:**
@@ -88,7 +89,7 @@ Used for `/autoresearch:rsi` (unless Auto-Scale Guard triggers on `Iterations <=
 | Role | Workspace | Owns / Responsibility | Forbidden |
 |---|---|---|---|
 | **`coordinator`** | Origin repo | Single-writer gatekeeper: `swarm-ctl.mjs init/next-eval/resolve/close`, `rsi-gate.mjs worktree-prep/evaluate --from-sha/worktree-clean/finalize`, `STALE_BASE` stacking, Wildcard Flush, Phase 3 `#blind` Critic | Never shares write access to incumbent branch |
-| **`diagnostician`** | Read-only (`inherit`) | Analyzes `last_diagnostics.json`, `rsi-results.tsv`, `sim-memory.json`, and `LEARNINGS.md` to emit a `<=400 tok` `<run_dir>/diag-digest.md` (mapping `top_error_buckets`, `P_k` IDs, concrete `case_id` samples, and `guard` margins) onto `#control`/`#debate` | Never edits files |
+| **`diagnostician`** | Read-only (`inherit`) | Analyzes `last_diagnostics.json`, `regret-digest.json` (allocating `<=120 tok` summary slice), `rsi-results.tsv`, `sim-memory.json`, and `LEARNINGS.md` to emit a `<=400 tok` `<run_dir>/diag-digest.md` (mapping `top_error_buckets`, `Regressed`/`Unsolved Gap`/`Mastered` counts, `P_k` IDs, concrete `case_id` samples, and `guard` margins) onto `#control`/`#debate` | Never edits files |
 | **`explorer-1..M`** | Isolated (`share` / worktree) | Proposes scoped hypotheses on `#debate` (`--write-scopes`), implements on its own worktree from `incumbent_sha`, runs fast `Verify`, submits candidate SHA via `swarm-ctl.mjs submit` | Never writes outside assigned `--write-scopes`; never runs `rsi-gate.mjs evaluate` |
 | **`wildcard`** | Isolated (`share` / worktree) | Flushed independent explorer excluded from `#debate` (`board --exclude-channel debate`). Proposes via `--channel wildcard` (enters `IMPLEMENTING` directly), undergoes periodic Wildcard Flush | Never reads `#debate` |
 | **`live-critic`** | Read-only (`inherit`) | Reviews `#debate` proposals against SIM dead-ends, Goodhart risks, `Guard-Metric`, **premise-probe readiness**, and **Tiered Novelty (`param_tweak` cap=1/axis)** (`critique_cap = 1`) | Never edits files; never enters `#blind` |
@@ -192,9 +193,11 @@ All `scripts/...` paths resolve relative to `<skill_dir>`. Pass `--slim` on writ
 
    node <skill_dir>/scripts/swarm-ctl.mjs resolve --slim \
      --state <run_dir>/swarm-state.json --candidate <C-001> \
-     --outcome <promoted|discarded|discarded_noise|rejected_cheat|stale_base> \
+     --outcome <promoted|discarded|discarded_noise|rejected_cheat|stale_base|repair_requested> \
+     [--repair-token <token> --repair-expires-at <iso>] \
      [--new-incumbent-sha <sha>] [--new-metric <num>] [--notes "<text>"]
    ```
+   - **1-Shot Scoped Repair (`REPAIR_REQUESTED`):** When `rsi-gate.mjs evaluate` returns `status: "repair-requested"` with `repair_token`, coordinator resolves with `--outcome repair_requested --repair-token <token> --repair-expires-at <iso>` (locking `propose`, `critique`, and non-repair `submit` for that proposal). The assigned worker checks out via `rsi-gate.mjs repair-checkout --manifest <m> --token <token> --worktree <slug>`, fixes regressions, commits, and submits via `swarm-ctl.mjs submit --repair-of <token> ...` (or aborts via `swarm-ctl.mjs repair-abandon`). Coordinator then calls `rsi-gate.mjs evaluate --repair-of <token> --worker <slug> ...`. `STALE_BASE` (incumbent advance) or `amend apply` invalidates open repair tokens; expanded files keep strict Soft-HURT margin while subset edits relax margin to `0`. Direct reads of `<run_dir>/repairs/**/*.patch` and writes under `<run_dir>/repairs/` are denied by `eval-guard`.
 5. **Runner-Up `cherry-pick` Stacking on `STALE_BASE`**:
    - When `resolve --outcome promoted` advances `incumbent_sha`, sync active worker worktrees cleanly via `node <skill_dir>/scripts/rsi-gate.mjs worktree-sync --manifest <run_dir>/rsi-manifest.json --all` (preserves symlinks/venv caches; avoid manual `git reset --hard` loops). Any remaining `QUEUED_FOR_GATE` candidates built on the old SHA transition to `STALE_BASE` (returned in `rebase_candidates`).
    - For promising `STALE_BASE` runner-ups (e.g., `fast_metric` beating the new incumbent or targeting a disjoint error bucket), refresh a worktree at the new `incumbent_sha` and run `git cherry-pick <candidate_sha>`. If clean, re-verify and re-submit with the new `--base-sha`; if conflicted, `git cherry-pick --abort` and skip/drop.

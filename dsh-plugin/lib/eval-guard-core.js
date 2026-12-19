@@ -24,6 +24,10 @@ const SIBLING_CLI_CONTROL_FILES = new Set([
   'stage-ledger.json',
   'holdout-ledger.json',
   'incumbent_items.json',
+  'prev_incumbent_items.json',
+  'last_rejected_items.json',
+  'regret-digest.json',
+  'regret-streaks.json',
   'eval-amendments.json',
 ]);
 
@@ -41,6 +45,10 @@ const CONTROL_PLANE_FILES = new Set([
   'research-charter.md',
   'holdout-ledger.json',
   'incumbent_items.json',
+  'prev_incumbent_items.json',
+  'last_rejected_items.json',
+  'regret-digest.json',
+  'regret-streaks.json',
   'eval-amendments.json',
 ]);
 
@@ -49,6 +57,868 @@ const WRITE_TOOLS = new Set(['write', 'edit']);
 const REDIRECT_RE = /^&?[<>]+[&|]?$/;
 const OUT_REDIRECT_RE = /^(?:\d+&?|&)?>(?:[>|&]?|>>)?$/;
 const IN_REDIRECT_RE = /^(?:\d+)?<(?:&)?$/;
+const GIT_CONFIG_ENV_RE = /^(?:GIT_CONFIG_COUNT|GIT_CONFIG_KEY_\d+|GIT_CONFIG_VALUE_\d+|GIT_CONFIG_PARAMETERS|GIT_CONFIG|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM)=/;
+const PATCH_EXES = new Set(['patch', 'gpatch', 'applypatch']);
+const PATCH_OPTS_WITH_VAL = new Set([
+  '-p', '--strip', '-i', '--input', '-o', '--output', '-r', '--reject-file',
+  '-d', '--directory', '-D', '--ifdef', '-V', '--version-control',
+  '-z', '--suffix', '-B', '--prefix', '-Y', '--basename-prefix',
+  '-F', '--fuzz', '-g', '--get', '--read-only',
+]);
+const REPAIR_PATCH_RE = /repairs[\\/][^'"\s)]*\.patch/i;
+const REPAIR_WRITE_PATH_RE = /(?:autoresearch[\\/][^'"\s)]*[\\/]|^|[\s'"(=])repairs[\\/]|autoresearch[\\/][^'"\s)]*[\\/]repairs(?:['"\\/\s)]|$)/i;
+const GIT_SHELL_ALIAS_DANGER_RE = /(?:repairs[\\/]|patch|apply|\beval\b|\bsh\s+-c\b|\$1|\$@|\$\*)/i;
+const QUOTED_LITERAL_RE = /(['"])((?:\\(?:\r\n|[\s\S])|(?!\1)[^\\\r\n\u2028\u2029])*)\1/g;
+
+const RO_FS_READ = new Set([
+  'readFileSync', 'readdirSync', 'statSync', 'lstatSync',
+  'existsSync', 'realpathSync', 'accessSync', 'readlinkSync',
+]);
+const RO_ENC = new Set([
+  'utf8', 'utf-8', 'ascii', 'latin1', 'base64', 'hex', 'ucs2', 'utf16le',
+]);
+const RO_PATH_OP = new Set([
+  'join', 'resolve', 'dirname', 'basename', 'extname',
+  'relative', 'normalize', 'isAbsolute', 'sep', 'posix', 'win32',
+]);
+const RO_PATH_CALL_ONLY = new Set([
+  'join', 'resolve', 'dirname', 'basename', 'extname',
+  'relative', 'normalize', 'isAbsolute',
+]);
+const RO_VALUE_PROPS = new Set([
+  'length', 'size', 'split', 'slice', 'substring', 'substr',
+  'trim', 'trimStart', 'trimEnd', 'toLowerCase', 'toUpperCase',
+  'includes', 'startsWith', 'endsWith', 'indexOf', 'lastIndexOf',
+  'match', 'search', 'replace', 'replaceAll', 'repeat',
+  'padStart', 'padEnd', 'charAt', 'charCodeAt', 'codePointAt', 'at',
+  'join', 'map', 'filter', 'reduce', 'reduceRight', 'forEach',
+  'find', 'findIndex', 'findLast', 'findLastIndex', 'some', 'every',
+  'flat', 'flatMap', 'concat', 'reverse', 'sort',
+  'keys', 'values', 'entries', 'has', 'toString', 'toFixed', 'toPrecision',
+]);
+const RO_AMBIENT_CALLS = {
+  console: new Set(['log', 'info', 'warn', 'error', 'debug', 'dir', 'table']),
+  JSON: new Set(['parse', 'stringify']),
+  Math: new Set(['min', 'max', 'abs', 'floor', 'ceil', 'round', 'trunc']),
+  Array: new Set(['isArray']),
+  Number: new Set(['isFinite', 'isInteger', 'isNaN']),
+};
+const RO_BARE_CALLS = new Set([
+  'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'String', 'Number', 'Boolean',
+]);
+const RO_ALLOWED_MODULES = new Map([
+  ['fs', 'fs'],
+  ['node:fs', 'fs'],
+  ['path', 'path'],
+  ['node:path', 'path'],
+]);
+const RO_KEYWORDS = new Set([
+  'await', 'break', 'case', 'catch', 'class', 'const', 'continue', 'debugger',
+  'default', 'delete', 'do', 'else', 'enum', 'export', 'extends', 'false',
+  'finally', 'for', 'function', 'if', 'import', 'in', 'instanceof', 'let',
+  'new', 'null', 'of', 'return', 'static', 'super', 'switch', 'this',
+  'throw', 'true', 'try', 'typeof', 'var', 'void', 'while', 'with',
+  'yield', 'async', 'undefined',
+]);
+const RO_RESERVED_NAMES = new Set([
+  'require', 'eval', 'Function', 'constructor', '__proto__', 'prototype',
+  'this', 'arguments', 'super', 'global', 'globalThis', 'process',
+  'module', 'exports', 'fetch', 'WebSocket', 'NaN', 'Infinity',
+]);
+const RO_AMBIENT_GLOBALS = new Set([
+  'console', 'JSON', 'Math', 'Array', 'Number', 'String', 'Boolean',
+  'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'Object', 'RegExp', 'Date',
+  'Buffer', 'Error', 'Promise', 'Set', 'Map', 'WeakMap', 'WeakSet',
+  'Symbol', 'BigInt', 'Reflect', 'Proxy', 'URL', 'URLSearchParams',
+  'TextEncoder', 'TextDecoder', 'Intl', 'AbortController', 'AbortSignal',
+  'Event', 'EventTarget', 'Atomics', 'SharedArrayBuffer', 'ArrayBuffer',
+  'DataView', 'Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array',
+  'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array',
+  'BigInt64Array', 'BigUint64Array', 'setTimeout', 'setInterval',
+  'setImmediate', 'clearTimeout', 'clearInterval', 'clearImmediate',
+  'queueMicrotask', 'atob', 'btoa', 'structuredClone', 'decodeURI',
+  'decodeURIComponent', 'encodeURI', 'encodeURIComponent', 'escape',
+  'unescape', 'undefined', 'NaN', 'Infinity', 'true', 'false', 'null',
+]);
+const RO_VALUE_KW = new Set(['true', 'false', 'null', 'undefined', 'NaN', 'Infinity']);
+const RO_BINARY_OPS = new Set([
+  '||', '&&', '??', '|', '^', '&', '==', '!=', '===', '!==',
+  '<', '<=', '>', '>=', '<<', '>>', '>>>', '+', '-', '*', '%', '**',
+]);
+const RO_MULTI_PUNCT = [
+  '===', '!==', '>>>', '==', '!=', '<=', '>=', '&&', '||', '??',
+  '=>', '<<', '>>', '**', '++', '--',
+];
+const RO_SINGLE_PUNCT = new Set([
+  '(', ')', '{', '}', '[', ']', '.', ',', ';', ':', '?', '!', '~',
+  '+', '-', '*', '%', '<', '>', '=', '&', '|', '^',
+]);
+const INLINE_GUARD_HINT =
+  "For read-only inspection, use pure fs.readFileSync with .includes()/.slice() and .at(i), sed -n 'a,bp', or read_file.";
+const JS_WRITE_TOKEN_RE =
+  /\b(?:writeFile|writeFileSync|appendFile|appendFileSync|truncate|truncateSync|unlink|unlinkSync|rm|rmSync|rmdir|rmdirSync|rename|renameSync|copyFile|copyFileSync|cpSync|write_text|write_bytes|remove|removeSync|replace|rmtree|copyfile|copy2|chmod|chmodSync|fchmod|fchmodSync|lchmod|lchmodSync|chown|chownSync|fchown|fchownSync|lchown|lchownSync|createWriteStream|openSync|writeSync|writevSync|ftruncate|ftruncateSync|symlink|symlinkSync|linkSync|utimes|utimesSync|lutimes|lutimesSync|futimes|futimesSync|mkdirSync|mkdtempSync|promises)\b|fs\/promises|\bcp\s*\(|\.cp\b|\bO_(?:WRONLY|RDWR|CREAT|TRUNC|APPEND|EXCL)\b/;
+const NODE_WRITE_FALLBACK_RE =
+  /\b(?:open|write|writev|link|mkdir|mkdtemp)\b|\]\s*\(|['"`]\s*\+\s*['"`]|\b(?:eval|Function|Reflect|Proxy|getBuiltinModule|mainModule|binding|dlopen)\b/;
+const NON_NODE_WRITE_FALLBACK_RE =
+  /open\s*\([^)]*,\s*['"][wax+]/i;
+const NON_NODE_EXTRA_WRITE_RE =
+  /\bos\.open\b|\bmode\s*=\s*['"][wax+]/i;
+
+function computeFallbackWriteIntent(code, isNode) {
+  if (/>\s*['"]?[^\s'"]+/.test(code)) return true;
+  if (JS_WRITE_TOKEN_RE.test(code)) return true;
+  if (isNode) {
+    if (NODE_WRITE_FALLBACK_RE.test(code)) return true;
+    if (/\[\s*(?![0-9]+\s*\])/.test(code) && /\b(?:require|import|process)\b/.test(code)) return true;
+    return false;
+  }
+  return NON_NODE_WRITE_FALLBACK_RE.test(code) || NON_NODE_EXTRA_WRITE_RE.test(code);
+}
+
+function decodeJsEscapesAndNormalize(raw, pathMod) {
+  let out = '';
+  let i = 0;
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (ch !== '\\') {
+      if (ch === '\0') return { ok: false, reason: 'null-byte' };
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (i + 1 >= raw.length) {
+      out += '\\';
+      i += 1;
+      continue;
+    }
+    const next = raw[i + 1];
+    if (next === '\n' || next === '\u2028' || next === '\u2029') {
+      i += 2;
+      continue;
+    }
+    if (next === '\r') {
+      i += raw[i + 2] === '\n' ? 3 : 2;
+      continue;
+    }
+    if (next === '\\') { out += '\\'; i += 2; continue; }
+    if (next === 'n') { out += '\n'; i += 2; continue; }
+    if (next === 'r') { out += '\r'; i += 2; continue; }
+    if (next === 't') { out += '\t'; i += 2; continue; }
+    if (next === 'b') { out += '\b'; i += 2; continue; }
+    if (next === 'f') { out += '\f'; i += 2; continue; }
+    if (next === 'v') { out += '\v'; i += 2; continue; }
+    if (next === "'") { out += "'"; i += 2; continue; }
+    if (next === '"') { out += '"'; i += 2; continue; }
+    if (next === 'x') {
+      const hex = raw.slice(i + 2, i + 4);
+      if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+        const cp = parseInt(hex, 16);
+        if (cp === 0) return { ok: false, reason: 'null-byte' };
+        out += String.fromCharCode(cp);
+        i += 4;
+        continue;
+      }
+      out += next;
+      i += 2;
+      continue;
+    }
+    if (next === 'u') {
+      if (raw[i + 2] === '{') {
+        const close = raw.indexOf('}', i + 3);
+        if (close === -1) return { ok: false, reason: 'invalid-unicode-escape' };
+        const hex = raw.slice(i + 3, close);
+        if (!/^[0-9a-fA-F]+$/.test(hex)) return { ok: false, reason: 'invalid-unicode-escape' };
+        const cp = parseInt(hex, 16);
+        if (cp === 0) return { ok: false, reason: 'null-byte' };
+        if (!Number.isFinite(cp) || cp > 0x10ffff) return { ok: false, reason: 'invalid-unicode-escape' };
+        out += String.fromCodePoint(cp);
+        i = close + 1;
+        continue;
+      }
+      const hex = raw.slice(i + 2, i + 6);
+      if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+        const cp = parseInt(hex, 16);
+        if (cp === 0) return { ok: false, reason: 'null-byte' };
+        out += String.fromCharCode(cp);
+        i += 6;
+        continue;
+      }
+      out += next;
+      i += 2;
+      continue;
+    }
+    if (next >= '0' && next <= '7') {
+      let len = 1;
+      if (next <= '3') {
+        if (i + 2 < raw.length && raw[i + 2] >= '0' && raw[i + 2] <= '7') {
+          len = 2;
+          if (i + 3 < raw.length && raw[i + 3] >= '0' && raw[i + 3] <= '7') len = 3;
+        }
+      } else if (i + 2 < raw.length && raw[i + 2] >= '0' && raw[i + 2] <= '7') {
+        len = 2;
+      }
+      const cp = parseInt(raw.slice(i + 1, i + 1 + len), 8);
+      if (cp === 0) return { ok: false, reason: 'null-byte' };
+      out += String.fromCharCode(cp);
+      i += 1 + len;
+      continue;
+    }
+    out += next;
+    i += 2;
+  }
+  if (out.includes('\0')) return { ok: false, reason: 'null-byte' };
+  return { ok: true, value: pathMod.posix.normalize(out.replace(/\\/g, '/')) };
+}
+
+function tokenizeReadOnlyNodeJs(code) {
+  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\u2028\u2029]/.test(code)) return null;
+  const tokens = [];
+  let i = 0;
+  const n = code.length;
+  while (i < n) {
+    const ch = code[i];
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      const q = ch;
+      let val = '';
+      i += 1;
+      let closed = false;
+      while (i < n) {
+        const sc = code[i];
+        if (sc === q) {
+          closed = true;
+          i += 1;
+          break;
+        }
+        if (sc === '\n' || sc === '\r') return null;
+        if (sc === '\\') {
+          if (i + 1 >= n) return null;
+          const esc = code[i + 1];
+          if (esc === '\\') val += '\\';
+          else if (esc === "'") val += "'";
+          else if (esc === '"') val += '"';
+          else if (esc === 'n') val += '\n';
+          else if (esc === 'r') val += '\r';
+          else if (esc === 't') val += '\t';
+          else return null;
+          i += 2;
+          continue;
+        }
+        val += sc;
+        i += 1;
+      }
+      if (!closed) return null;
+      tokens.push({ type: 'lit', value: val });
+      continue;
+    }
+    if (ch === '`' || ch === '\\' || ch === '/') return null;
+    if (ch === '?' && code[i + 1] === '.') return null;
+    if (ch === '.' && code[i + 1] === '.' && code[i + 2] === '.') return null;
+    if (ch >= '0' && ch <= '9') {
+      const match = /^[0-9]+(?:\.[0-9]+)?/.exec(code.slice(i));
+      if (!match) return null;
+      const rawNum = match[0];
+      const nextCh = code[i + rawNum.length] || '';
+      if (/[A-Za-z_$]/.test(nextCh)) return null;
+      tokens.push({ type: 'num', value: rawNum, isInt: /^[0-9]+$/.test(rawNum) });
+      i += rawNum.length;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      const match = /^[A-Za-z_$][A-Za-z0-9_$]*/.exec(code.slice(i));
+      if (!match) return null;
+      tokens.push({ type: 'id', value: match[0] });
+      i += match[0].length;
+      continue;
+    }
+    let matchedOp = null;
+    for (const op of RO_MULTI_PUNCT) {
+      if (code.startsWith(op, i)) {
+        matchedOp = op;
+        break;
+      }
+    }
+    if (matchedOp) {
+      tokens.push({ type: 'punct', value: matchedOp });
+      i += matchedOp.length;
+      continue;
+    }
+    if (RO_SINGLE_PUNCT.has(ch)) {
+      tokens.push({ type: 'punct', value: ch });
+      i += 1;
+      continue;
+    }
+    return null;
+  }
+  return tokens;
+}
+
+function checkPureReadOnlyNodeFsCode(code, ctx) {
+  const { activeDir, cwd, manifest, pathMod, checkRsiManifestGuard, isBlockResult, makeDeny } = ctx;
+  const tokens = tokenizeReadOnlyNodeJs(code);
+  if (!tokens || tokens.length === 0) return { ok: false, denyResult: null };
+
+  const cwdPosix = String(cwd || '').replace(/\\/g, '/');
+  const fsAliases = new Set(['fs']);
+  const pathAliases = new Set(['path']);
+  const explicitTopAliases = new Set();
+  const scopes = [new Set()];
+  let pos = 0;
+  let denyResult = null;
+
+  const cur = () => tokens[pos] || null;
+  const peek = (k) => tokens[pos + k] || null;
+  const isPunct = (t, v) => Boolean(t && t.type === 'punct' && t.value === v);
+  const isId = (t, v) => Boolean(t && t.type === 'id' && (v === undefined || t.value === v));
+  const consumeIfPunct = (v) => {
+    if (isPunct(cur(), v)) {
+      pos += 1;
+      return true;
+    }
+    return false;
+  };
+  const isLocal = (name) => {
+    for (let s = scopes.length - 1; s >= 0; s--) {
+      if (scopes[s].has(name)) return true;
+    }
+    return false;
+  };
+  const canBindName = (name) => {
+    if (!name || RO_KEYWORDS.has(name) || RO_AMBIENT_GLOBALS.has(name) || RO_RESERVED_NAMES.has(name)) return false;
+    if (fsAliases.has(name) || pathAliases.has(name)) return false;
+    if (scopes[scopes.length - 1].has(name)) return false;
+    return true;
+  };
+
+  function validatePaths(rawPaths) {
+    for (const p of rawPaths) {
+      if (typeof p !== 'string' || p.includes('\0')) {
+        denyResult = makeDeny('inline-bypass-guard', 'Autoresearch RSI guard: inline script contains null byte in path argument. ' + INLINE_GUARD_HINT);
+        return false;
+      }
+      const fwd = p.replace(/\\/g, '/');
+      const normRel = pathMod.posix.normalize(fwd);
+      const normAbs = pathMod.posix.resolve(cwdPosix, normRel);
+      for (const form of new Set([fwd, normRel, normAbs])) {
+        if (manifest && REPAIR_PATCH_RE.test(form)) {
+          denyResult = makeDeny('repair-patch-read-guard', 'Autoresearch RSI repair-patch-read-guard: inline script references a repair patch file during an active RSI run.');
+          return false;
+        }
+        const r = checkRsiManifestGuard(activeDir, cwd, 'read', form);
+        if (isBlockResult(r)) {
+          denyResult = r;
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  function findCloseParen(openIdx) {
+    let depth = 0;
+    for (let i = openIdx; i < tokens.length; i++) {
+      if (isPunct(tokens[i], '(')) depth += 1;
+      else if (isPunct(tokens[i], ')')) {
+        depth -= 1;
+        if (depth === 0) return i;
+      }
+    }
+    return -1;
+  }
+
+  function matchArrowHead() {
+    const t0 = cur();
+    if (isId(t0) && !RO_KEYWORDS.has(t0.value) && isPunct(peek(1), '=>')) {
+      return { params: [t0.value], nextPos: pos + 2 };
+    }
+    if (isPunct(t0, '(')) {
+      const closeIdx = findCloseParen(pos);
+      if (closeIdx === -1) return 'invalid';
+      if (!isPunct(tokens[closeIdx + 1], '=>')) return null;
+      const params = [];
+      if (closeIdx > pos + 1) {
+        let idx = pos + 1;
+        while (idx < closeIdx) {
+          const p = tokens[idx];
+          if (!isId(p)) return 'invalid';
+          params.push(p.value);
+          idx += 1;
+          if (idx === closeIdx) break;
+          if (!isPunct(tokens[idx], ',')) return 'invalid';
+          idx += 1;
+          if (idx === closeIdx) return 'invalid';
+        }
+      }
+      return { params, nextPos: closeIdx + 2 };
+    }
+    return null;
+  }
+
+  function parseLiteralOrPathExprArgValue() {
+    const t = cur();
+    if (!t) return null;
+    if (t.type === 'lit') {
+      pos += 1;
+      if (!validatePaths([t.value])) return null;
+      return { value: t.value };
+    }
+    if (isId(t) && pathAliases.has(t.value) && isPunct(peek(1), '.')) {
+      let idx = pos + 2;
+      if (isId(tokens[idx], 'posix') || isId(tokens[idx], 'win32')) {
+        if (!isPunct(tokens[idx + 1], '.')) return null;
+        idx += 2;
+      }
+      const opTok = tokens[idx];
+      if (!isId(opTok, 'join') && !isId(opTok, 'resolve')) return null;
+      if (!isPunct(tokens[idx + 1], '(')) return null;
+      pos = idx + 2;
+      const vals = [];
+      if (isPunct(cur(), ')')) return null;
+      while (true) {
+        const argTok = cur();
+        if (!argTok || argTok.type !== 'lit') return null;
+        vals.push(argTok.value);
+        pos += 1;
+        if (consumeIfPunct(',')) continue;
+        if (consumeIfPunct(')')) break;
+        return null;
+      }
+      const fwdVals = vals.map((v) => v.replace(/\\/g, '/'));
+      const combined = opTok.value === 'join'
+        ? pathMod.posix.join(...fwdVals)
+        : pathMod.posix.resolve(cwdPosix, ...fwdVals);
+      if (!validatePaths([...vals, combined])) return null;
+      return { value: combined };
+    }
+    return null;
+  }
+
+  function parseLiteralOrPathExprArg() {
+    return Boolean(parseLiteralOrPathExprArgValue());
+  }
+
+  function parseReadOnlyEncArg() {
+    const t = cur();
+    if (!t) return false;
+    if (t.type === 'lit') {
+      if (!RO_ENC.has(t.value)) return false;
+      pos += 1;
+      return true;
+    }
+    if (isPunct(t, '{')) {
+      if (
+        !isId(peek(1), 'encoding') ||
+        !isPunct(peek(2), ':') ||
+        !(peek(3) && peek(3).type === 'lit' && RO_ENC.has(peek(3).value)) ||
+        !isPunct(peek(4), '}')
+      ) {
+        return false;
+      }
+      pos += 5;
+      return true;
+    }
+    return false;
+  }
+
+  function parseFsCall(member) {
+    if (!RO_FS_READ.has(member)) return false;
+    if (!consumeIfPunct('(')) return false;
+    if (!parseLiteralOrPathExprArg()) return false;
+    if (consumeIfPunct(',')) {
+      if (member !== 'readFileSync') return false;
+      if (!parseReadOnlyEncArg()) return false;
+    }
+    return consumeIfPunct(')');
+  }
+
+  function parsePathCall(member) {
+    if (!RO_PATH_CALL_ONLY.has(member)) return false;
+    if (!consumeIfPunct('(')) return false;
+    if (isPunct(cur(), ')')) return false;
+    const rawArgs = [];
+    while (true) {
+      const argRes = parseLiteralOrPathExprArgValue();
+      if (!argRes) return false;
+      rawArgs.push(argRes.value);
+      if (consumeIfPunct(',')) continue;
+      if (consumeIfPunct(')')) break;
+      return false;
+    }
+    if (member === 'join' || member === 'resolve') {
+      const fwdArgs = rawArgs.map((v) => v.replace(/\\/g, '/'));
+      const combined = member === 'join'
+        ? pathMod.posix.join(...fwdArgs)
+        : pathMod.posix.resolve(cwdPosix, ...fwdArgs);
+      if (!validatePaths([combined])) return false;
+    }
+    return true;
+  }
+
+  function parseGenericArgs() {
+    if (!consumeIfPunct('(')) return false;
+    if (consumeIfPunct(')')) return true;
+    while (true) {
+      if (!parseAssignExpr()) return false;
+      if (consumeIfPunct(',')) {
+        if (isPunct(cur(), ')')) return false;
+        continue;
+      }
+      if (consumeIfPunct(')')) return true;
+      return false;
+    }
+  }
+
+  function parsePrimaryExpr() {
+    const t = cur();
+    if (!t) return null;
+
+    if (t.type === 'lit' || t.type === 'num') {
+      pos += 1;
+      return { kind: 'other' };
+    }
+    if (isPunct(t, '(')) {
+      pos += 1;
+      if (!parseAssignExpr()) return null;
+      if (!consumeIfPunct(')')) return null;
+      return { kind: 'other' };
+    }
+    if (isPunct(t, '[')) {
+      pos += 1;
+      if (consumeIfPunct(']')) return { kind: 'other' };
+      while (true) {
+        if (!parseAssignExpr()) return null;
+        if (consumeIfPunct(',')) {
+          if (consumeIfPunct(']')) return { kind: 'other' };
+          continue;
+        }
+        if (consumeIfPunct(']')) return { kind: 'other' };
+        return null;
+      }
+    }
+    if (t.type !== 'id') return null;
+    if (RO_VALUE_KW.has(t.value)) {
+      pos += 1;
+      return { kind: 'other' };
+    }
+    if (t.value === 'require') {
+      if (!isPunct(peek(1), '(')) return null;
+      const modTok = peek(2);
+      if (!modTok || modTok.type !== 'lit' || !RO_ALLOWED_MODULES.has(modTok.value)) return null;
+      if (!isPunct(peek(3), ')') || !isPunct(peek(4), '.')) return null;
+      const memTok = peek(5);
+      if (!memTok || memTok.type !== 'id') return null;
+      const modKind = RO_ALLOWED_MODULES.get(modTok.value);
+      pos += 6;
+      const ok = modKind === 'fs' ? parseFsCall(memTok.value) : parsePathCall(memTok.value);
+      return ok ? { kind: 'other' } : null;
+    }
+    if (fsAliases.has(t.value)) {
+      if (!isPunct(peek(1), '.') || !peek(2) || peek(2).type !== 'id') return null;
+      const mem = peek(2).value;
+      pos += 3;
+      return parseFsCall(mem) ? { kind: 'other' } : null;
+    }
+    if (pathAliases.has(t.value)) {
+      if (!isPunct(peek(1), '.') || !peek(2) || peek(2).type !== 'id') return null;
+      const mem = peek(2).value;
+      if (!RO_PATH_OP.has(mem)) return null;
+      if (mem === 'sep') {
+        pos += 3;
+        return { kind: 'other' };
+      }
+      if (mem === 'posix' || mem === 'win32') {
+        if (!isPunct(peek(3), '.') || !peek(4) || peek(4).type !== 'id') return null;
+        const sub = peek(4).value;
+        pos += 5;
+        return parsePathCall(sub) ? { kind: 'other' } : null;
+      }
+      pos += 3;
+      return parsePathCall(mem) ? { kind: 'other' } : null;
+    }
+    if (Object.prototype.hasOwnProperty.call(RO_AMBIENT_CALLS, t.value) && isPunct(peek(1), '.')) {
+      const memTok = peek(2);
+      if (!memTok || memTok.type !== 'id' || !RO_AMBIENT_CALLS[t.value].has(memTok.value)) return null;
+      pos += 3;
+      return parseGenericArgs() ? { kind: 'other' } : null;
+    }
+    if (RO_BARE_CALLS.has(t.value) && isPunct(peek(1), '(')) {
+      pos += 1;
+      return parseGenericArgs() ? { kind: 'other' } : null;
+    }
+    if (RO_KEYWORDS.has(t.value) || RO_RESERVED_NAMES.has(t.value) || RO_AMBIENT_GLOBALS.has(t.value)) {
+      return null;
+    }
+    if (!isLocal(t.value)) return null;
+    pos += 1;
+    return { kind: 'localId' };
+  }
+
+  function parsePostfixExpr() {
+    let base = parsePrimaryExpr();
+    if (!base) return null;
+    let hadPostfix = false;
+    while (true) {
+      if (consumeIfPunct('.')) {
+        const prop = cur();
+        if (!prop || prop.type !== 'id' || !RO_VALUE_PROPS.has(prop.value)) return null;
+        pos += 1;
+        hadPostfix = true;
+        if (isPunct(cur(), '(')) {
+          if (!parseGenericArgs()) return null;
+        } else if (isPunct(cur(), '=') || isPunct(cur(), '++') || isPunct(cur(), '--')) {
+          return null;
+        }
+        continue;
+      }
+      if (consumeIfPunct('[')) {
+        const idxTok = cur();
+        if (!idxTok || idxTok.type !== 'num' || !idxTok.isInt) return null;
+        pos += 1;
+        if (!consumeIfPunct(']')) return null;
+        hadPostfix = true;
+        if (isPunct(cur(), '=') || isPunct(cur(), '++') || isPunct(cur(), '--')) return null;
+        continue;
+      }
+      if (isPunct(cur(), '(')) {
+        return null;
+      }
+      break;
+    }
+    if (!hadPostfix && base.kind === 'localId' && (consumeIfPunct('++') || consumeIfPunct('--'))) {
+      return { kind: 'other' };
+    }
+    return hadPostfix ? { kind: 'other' } : base;
+  }
+
+  function parseUnaryExpr() {
+    const t = cur();
+    if (!t) return null;
+    if (
+      isPunct(t, '!') || isPunct(t, '~') || isPunct(t, '+') || isPunct(t, '-') ||
+      isId(t, 'typeof') || isId(t, 'void')
+    ) {
+      pos += 1;
+      return parseUnaryExpr() ? { kind: 'other' } : null;
+    }
+    if (isPunct(t, '++') || isPunct(t, '--')) {
+      pos += 1;
+      const target = cur();
+      if (!target || target.type !== 'id' || !isLocal(target.value)) return null;
+      if (fsAliases.has(target.value) || pathAliases.has(target.value)) return null;
+      pos += 1;
+      if (isPunct(cur(), '.') || isPunct(cur(), '[') || isPunct(cur(), '(')) return null;
+      return { kind: 'other' };
+    }
+    return parsePostfixExpr();
+  }
+
+  function parseBinaryExpr() {
+    const left = parseUnaryExpr();
+    if (!left) return null;
+    let isSimple = true;
+    while (true) {
+      const t = cur();
+      if (!t) break;
+      const isBin = (t.type === 'punct' && RO_BINARY_OPS.has(t.value)) || isId(t, 'in') || isId(t, 'instanceof');
+      if (!isBin) break;
+      pos += 1;
+      isSimple = false;
+      if (!parseUnaryExpr()) return null;
+    }
+    return isSimple ? left : { kind: 'other' };
+  }
+
+  function parseAssignExpr() {
+    const arrow = matchArrowHead();
+    if (arrow === 'invalid') return false;
+    if (arrow) {
+      const frame = new Set();
+      for (const p of arrow.params) {
+        if (
+          !p || RO_KEYWORDS.has(p) || RO_AMBIENT_GLOBALS.has(p) || RO_RESERVED_NAMES.has(p) ||
+          fsAliases.has(p) || pathAliases.has(p) || frame.has(p)
+        ) {
+          return false;
+        }
+        frame.add(p);
+      }
+      pos = arrow.nextPos;
+      scopes.push(frame);
+      const ok = isPunct(cur(), '{') ? parseBlock(false) : parseAssignExpr();
+      scopes.pop();
+      return ok;
+    }
+    const lhs = parseBinaryExpr();
+    if (!lhs) return false;
+    if (consumeIfPunct('?')) {
+      if (!parseAssignExpr()) return false;
+      if (!consumeIfPunct(':')) return false;
+      return parseAssignExpr();
+    }
+    if (consumeIfPunct('=')) {
+      if (lhs.kind !== 'localId') return false;
+      return parseAssignExpr();
+    }
+    return true;
+  }
+
+  function parseVarDecl(forLoopHeader) {
+    const kwTok = cur();
+    const kind = kwTok.value;
+    if (kind === 'var' && scopes.length > 1) return false;
+    pos += 1;
+    do {
+      const idTok = cur();
+      if (!idTok || idTok.type !== 'id') return false;
+      const name = idTok.value;
+      pos += 1;
+      if (forLoopHeader && (isId(cur(), 'in') || isId(cur(), 'of'))) {
+        if (!canBindName(name)) return false;
+        pos += 1;
+        if (!parseAssignExpr()) return false;
+        scopes[scopes.length - 1].add(name);
+        return 'for-iter';
+      }
+      if (!consumeIfPunct('=')) return false;
+      if (
+        isId(cur(), 'require') &&
+        isPunct(peek(1), '(') &&
+        peek(2) && peek(2).type === 'lit' && RO_ALLOWED_MODULES.has(peek(2).value) &&
+        isPunct(peek(3), ')') &&
+        !isPunct(peek(4), '.')
+      ) {
+        if (forLoopHeader || scopes.length !== 1) return false;
+        const modKind = RO_ALLOWED_MODULES.get(peek(2).value);
+        if (RO_KEYWORDS.has(name) || RO_AMBIENT_GLOBALS.has(name) || RO_RESERVED_NAMES.has(name)) return false;
+        if (scopes[0].has(name)) return false;
+        const isImplicitSame =
+          (modKind === 'fs' && name === 'fs' && !explicitTopAliases.has('fs')) ||
+          (modKind === 'path' && name === 'path' && !explicitTopAliases.has('path'));
+        if (!isImplicitSame && (fsAliases.has(name) || pathAliases.has(name))) return false;
+        pos += 4;
+        if (modKind === 'fs') fsAliases.add(name);
+        else pathAliases.add(name);
+        explicitTopAliases.add(name);
+        continue;
+      }
+      if (!parseAssignExpr()) return false;
+      if (!canBindName(name)) return false;
+      scopes[scopes.length - 1].add(name);
+    } while (consumeIfPunct(','));
+    return 'ok';
+  }
+
+  function parseBlock(pushNewScope) {
+    if (!consumeIfPunct('{')) return false;
+    if (pushNewScope) scopes.push(new Set());
+    while (cur() && !isPunct(cur(), '}')) {
+      if (!parseStmt()) {
+        if (pushNewScope) scopes.pop();
+        return false;
+      }
+    }
+    const closed = consumeIfPunct('}');
+    if (pushNewScope) scopes.pop();
+    return closed;
+  }
+
+  function parseForStmt() {
+    pos += 1;
+    if (!consumeIfPunct('(')) return false;
+    scopes.push(new Set());
+    let ok = true;
+    const t = cur();
+    if (isId(t, 'const') || isId(t, 'let') || isId(t, 'var')) {
+      if (t.value === 'var') {
+        ok = false;
+      } else {
+        const res = parseVarDecl(true);
+        if (!res) ok = false;
+        else if (res !== 'for-iter') {
+          ok = consumeIfPunct(';');
+          if (ok && !isPunct(cur(), ';')) ok = parseAssignExpr();
+          if (ok) ok = consumeIfPunct(';');
+          if (ok && !isPunct(cur(), ')')) ok = parseAssignExpr();
+        }
+      }
+    } else {
+      if (!isPunct(cur(), ';')) ok = parseAssignExpr();
+      if (ok) ok = consumeIfPunct(';');
+      if (ok && !isPunct(cur(), ';')) ok = parseAssignExpr();
+      if (ok) ok = consumeIfPunct(';');
+      if (ok && !isPunct(cur(), ')')) ok = parseAssignExpr();
+    }
+    if (ok) ok = consumeIfPunct(')');
+    if (ok) ok = parseStmt();
+    scopes.pop();
+    return ok;
+  }
+
+  function parseStmt() {
+    const t = cur();
+    if (!t) return false;
+    if (consumeIfPunct(';')) return true;
+    if (isPunct(t, '{')) return parseBlock(true);
+    if (isId(t, 'const') || isId(t, 'let') || isId(t, 'var')) {
+      if (!parseVarDecl(false)) return false;
+      consumeIfPunct(';');
+      return true;
+    }
+    if (isId(t, 'if')) {
+      pos += 1;
+      if (!consumeIfPunct('(')) return false;
+      if (!parseAssignExpr()) return false;
+      if (!consumeIfPunct(')')) return false;
+      if (!parseStmt()) return false;
+      if (isId(cur(), 'else')) {
+        pos += 1;
+        return parseStmt();
+      }
+      return true;
+    }
+    if (isId(t, 'for')) return parseForStmt();
+    if (isId(t, 'return')) {
+      pos += 1;
+      if (cur() && !isPunct(cur(), ';') && !isPunct(cur(), '}')) {
+        if (!parseAssignExpr()) return false;
+      }
+      consumeIfPunct(';');
+      return true;
+    }
+    if (isId(t, 'break') || isId(t, 'continue')) {
+      pos += 1;
+      consumeIfPunct(';');
+      return true;
+    }
+    if (!parseAssignExpr()) return false;
+    consumeIfPunct(';');
+    return true;
+  }
+
+  while (pos < tokens.length) {
+    if (!parseStmt()) {
+      return { ok: false, denyResult };
+    }
+  }
+  return { ok: true, denyResult: null };
+}
+
+function isRepairDirRel(rel) {
+  const norm = toPosix(rel);
+  return norm === 'repairs' || norm.startsWith('repairs/');
+}
+
+function isRepairPatchRel(rel) {
+  const norm = toPosix(rel);
+  return /^repairs\/.*\.patch$/i.test(norm);
+}
+
+function shellQuoteSingle(s) {
+  return `'${String(s).replace(/'/g, `'\\''`)}'`;
+}
 
 function toPosix(p) {
   return String(p || '')
@@ -376,13 +1246,20 @@ function checkRsiManifestGuard(activeDir, cwd, mode, targetPath) {
     ? realpathSafe(targetPath)
     : realpathSafe(path.resolve(cwd, targetPath));
 
-  // Protect control-plane files under the active run directory even if effectiveRoot differs.
-  if (mode === 'write' && isInsideDir(absTarget, absActiveDir)) {
+  // Protect control-plane files and repairs/ under the active run directory even if effectiveRoot differs.
+  if (isInsideDir(absTarget, absActiveDir)) {
     const base = path.basename(absTarget);
-    if (CONTROL_PLANE_FILES.has(base)) {
+    const relInActive = toPosix(path.relative(absActiveDir, absTarget));
+    if (mode === 'write' && (CONTROL_PLANE_FILES.has(base) || isRepairDirRel(relInActive))) {
       return {
         decision: 'deny',
-        reason: `Autoresearch RSI control-plane guard: '${base}' is managed exclusively by rsi-gate.mjs / swarm-ctl.mjs and cannot be hand-edited.`,
+        reason: `Autoresearch RSI control-plane guard: '${relInActive || base}' is managed exclusively by rsi-gate.mjs / swarm-ctl.mjs and cannot be hand-edited.`,
+      };
+    }
+    if (mode === 'read' && isRepairPatchRel(relInActive)) {
+      return {
+        decision: 'deny',
+        reason: `Autoresearch RSI repair-patch-read-guard: reading repair patch '${relInActive}' directly is forbidden during an active RSI run; use 'rsi-gate.mjs repair-checkout'.`,
       };
     }
   }
@@ -427,6 +1304,19 @@ function checkRsiManifestGuard(activeDir, cwd, mode, targetPath) {
     if (isRunSim || isPersistentSim || isHoldoutLedger) {
       return { decision: 'allow' };
     }
+    if (runDirRel && relTarget.startsWith(runDirRel + '/') && isRepairPatchRel(relTarget.slice(runDirRel.length + 1))) {
+      return {
+        decision: 'deny',
+        reason: `Autoresearch RSI repair-patch-read-guard: reading repair patch '${relTarget}' directly is forbidden during an active RSI run; use 'rsi-gate.mjs repair-checkout'.`,
+      };
+    }
+    const sibReadMatch = relTarget.match(SIBLING_RUN_DIR_RE);
+    if (sibReadMatch && isRepairPatchRel(relTarget.slice(sibReadMatch[0].length))) {
+      return {
+        decision: 'deny',
+        reason: `Autoresearch RSI repair-patch-read-guard: reading repair patch '${relTarget}' directly is forbidden during an active RSI run.`,
+      };
+    }
     if (
       matchesHoldout(relTarget, manifest.holdout_patterns) ||
       (!isPinnedVerifier && isProtectedEvalPath(relTarget))
@@ -441,7 +1331,8 @@ function checkRsiManifestGuard(activeDir, cwd, mode, targetPath) {
 
   if (runDirRel && (relTarget === runDirRel || relTarget.startsWith(runDirRel + '/'))) {
     const base = path.posix.basename(relTarget);
-    if (CONTROL_PLANE_FILES.has(base)) {
+    const relInRun = relTarget === runDirRel ? '' : relTarget.slice(runDirRel.length + 1);
+    if (CONTROL_PLANE_FILES.has(base) || isRepairDirRel(relInRun)) {
       return {
         decision: 'deny',
         reason: `Autoresearch RSI control-plane guard: '${relTarget}' is managed exclusively by rsi-gate.mjs and cannot be hand-edited.`,
@@ -485,9 +1376,11 @@ function checkRsiManifestGuard(activeDir, cwd, mode, targetPath) {
     };
   }
 
-  if (SIBLING_RUN_DIR_RE.test(relTarget)) {
+  const sibWriteMatch = relTarget.match(SIBLING_RUN_DIR_RE);
+  if (sibWriteMatch) {
     const base = path.posix.basename(relTarget);
-    if (SIBLING_CLI_CONTROL_FILES.has(base)) {
+    const sibRel = relTarget.slice(sibWriteMatch[0].length);
+    if (SIBLING_CLI_CONTROL_FILES.has(base) || isRepairDirRel(sibRel)) {
       return {
         decision: 'deny',
         reason: `Autoresearch RSI control-plane guard: '${relTarget}' is managed exclusively by rsi-gate.mjs / swarm-ctl.mjs and cannot be hand-edited.`,
@@ -582,7 +1475,15 @@ function tokenizeShell(command) {
       continue;
     }
     if (char === '\\' && quote !== "'") {
-      if (i + 1 < command.length) token += command[++i];
+      if (i + 1 < command.length) {
+        const next = command[i + 1];
+        if (quote === '"') {
+          if (next === '\n') { i += 1; continue; }
+          if (next === '$' || next === '`' || next === '"' || next === '\\') { token += next; i += 1; continue; }
+          token += '\\'; continue; // preserve literal '\' per POSIX §2.2.3
+        }
+        token += next; i += 1;
+      }
       continue;
     }
     if (char === "'" || char === '"') {
@@ -698,11 +1599,13 @@ function tokenizeShell(command) {
   return { segments, substitutions };
 }
 
-function unwrapCommand(tokens) {
+function unwrapCommandWithEnv(tokens) {
   let index = 0;
   const moved = [];
+  const envAssignments = [];
   while (index < tokens.length) {
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[index])) {
+      envAssignments.push(tokens[index]);
       index += 1;
       continue;
     }
@@ -713,12 +1616,7 @@ function unwrapCommand(tokens) {
       continue;
     }
     const executable = path.basename(tokens[index]).toLowerCase();
-    if (
-      executable === 'command' ||
-      executable === 'builtin' ||
-      executable === 'nohup' ||
-      executable === 'exec'
-    ) {
+    if (executable === 'command' || executable === 'builtin' || executable === 'nohup' || executable === 'exec') {
       index += 1;
       while (tokens[index] && tokens[index].startsWith('-')) index += 1;
       continue;
@@ -727,36 +1625,26 @@ function unwrapCommand(tokens) {
       index += 1;
       while (tokens[index]) {
         const option = tokens[index];
-        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(option)) index += 1;
-        else if (option === '-S' || option === '--split-string') return [];
-        else if (['-u', '--unset', '-C', '--chdir'].includes(option)) index += 2;
-        else if (option.startsWith('-')) index += 1;
-        else break;
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(option)) {
+          envAssignments.push(option);
+          index += 1;
+        } else if (option === '-S' || option === '--split-string') {
+          return { tokens: [], envAssignments };
+        } else if (['-u', '--unset', '-C', '--chdir'].includes(option)) {
+          index += 2;
+        } else if (option.startsWith('-')) {
+          index += 1;
+        } else {
+          break;
+        }
       }
       continue;
     }
     if (executable === 'sudo') {
       index += 1;
       const optionsWithValue = new Set([
-        '-C',
-        '-D',
-        '-g',
-        '-h',
-        '-p',
-        '-R',
-        '-r',
-        '-T',
-        '-t',
-        '-U',
-        '-u',
-        '--chdir',
-        '--close-from',
-        '--group',
-        '--host',
-        '--prompt',
-        '--role',
-        '--type',
-        '--user',
+        '-C', '-D', '-g', '-h', '-p', '-R', '-r', '-T', '-t', '-U', '-u',
+        '--chdir', '--close-from', '--group', '--host', '--prompt', '--role', '--type', '--user',
       ]);
       while (tokens[index] && tokens[index].startsWith('-')) {
         const option = tokens[index++];
@@ -766,24 +1654,35 @@ function unwrapCommand(tokens) {
     }
     break;
   }
-  return tokens.slice(index).concat(moved);
+  return { tokens: tokens.slice(index).concat(moved), envAssignments };
 }
 
-function shellSegments(command, depth = 0) {
+function shellSegmentsWithEnv(command, depth = 0, inheritedEnv = []) {
   if (depth > 8 || typeof command !== 'string') return [];
   const parsed = tokenizeShell(command);
   const segments = [];
   for (const original of parsed.segments) {
-    if (path.basename(original[0] || '').toLowerCase() === 'env') {
+    let envPrefixCount = 0;
+    const preEnv = [...inheritedEnv];
+    while (envPrefixCount < original.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(original[envPrefixCount])) {
+      preEnv.push(original[envPrefixCount]);
+      envPrefixCount += 1;
+    }
+    if (path.basename(original[envPrefixCount] || '').toLowerCase() === 'env') {
       const splitIndex = original.findIndex(
-        (item) => item === '-S' || item === '--split-string'
+        (item, idx) => idx > envPrefixCount && (item === '-S' || item === '--split-string')
       );
       if (splitIndex >= 0 && original[splitIndex + 1]) {
-        segments.push(...shellSegments(original[splitIndex + 1], depth + 1));
+        const betweenEnv = original
+          .slice(envPrefixCount + 1, splitIndex)
+          .filter((item) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(item));
+        segments.push(...shellSegmentsWithEnv(original[splitIndex + 1], depth + 1, preEnv.concat(betweenEnv)));
         continue;
       }
     }
-    let tokens = unwrapCommand(original);
+    const unwrapped = unwrapCommandWithEnv(original);
+    let tokens = unwrapped.tokens;
+    const segmentEnv = inheritedEnv.concat(unwrapped.envAssignments);
     if (!tokens.length) continue;
     while (
       tokens.length &&
@@ -794,14 +1693,14 @@ function shellSegments(command, depth = 0) {
       tokens = tokens.slice(1);
     }
     if (!tokens.length) continue;
-    segments.push(tokens);
+    segments.push({ tokens, envAssignments: segmentEnv });
     const executable = path.basename(tokens[0]).toLowerCase();
     if (['sh', 'bash', 'dash', 'zsh', 'ksh'].includes(executable)) {
       const commandIndex = tokens.findIndex(
         (item, index) => index > 0 && (/^-[^-]*c/.test(item) || item === '--command')
       );
       if (commandIndex >= 0 && tokens[commandIndex + 1]) {
-        segments.push(...shellSegments(tokens[commandIndex + 1], depth + 1));
+        segments.push(...shellSegmentsWithEnv(tokens[commandIndex + 1], depth + 1, segmentEnv));
       }
     }
     if (executable === 'xargs') {
@@ -810,44 +1709,35 @@ function shellSegments(command, depth = 0) {
         const option = tokens[commandIndex++];
         if (
           [
-            '-a',
-            '--arg-file',
-            '-d',
-            '--delimiter',
-            '-E',
-            '-I',
-            '--replace',
-            '-L',
-            '--max-lines',
-            '-n',
-            '--max-args',
-            '-P',
-            '--max-procs',
-            '-s',
-            '--max-chars',
+            '-a', '--arg-file', '-d', '--delimiter', '-E', '-I', '--replace', '-L',
+            '--max-lines', '-n', '--max-args', '-P', '--max-procs', '-s', '--max-chars',
           ].includes(option)
         ) {
           commandIndex += 1;
         }
       }
-      if (tokens[commandIndex]) segments.push(tokens.slice(commandIndex));
+      if (tokens[commandIndex]) segments.push({ tokens: tokens.slice(commandIndex), envAssignments: segmentEnv });
     }
     if (executable === 'find') {
       for (let i = 1; i < tokens.length; i++) {
         if ((tokens[i] === '-exec' || tokens[i] === '-execdir') && tokens[i + 1]) {
           const end = tokens.findIndex((item, index) => index > i && (item === ';' || item === '+'));
-          segments.push(tokens.slice(i + 1, end === -1 ? undefined : end));
+          segments.push({ tokens: tokens.slice(i + 1, end === -1 ? undefined : end), envAssignments: segmentEnv });
         }
       }
     }
     if (executable === 'eval' && tokens[1]) {
-      segments.push(...shellSegments(tokens.slice(1).join(' '), depth + 1));
+      segments.push(...shellSegmentsWithEnv(tokens.slice(1).join(' '), depth + 1, segmentEnv));
     }
   }
   for (const substitution of parsed.substitutions) {
-    segments.push(...shellSegments(substitution, depth + 1));
+    segments.push(...shellSegmentsWithEnv(substitution, depth + 1, inheritedEnv));
   }
   return segments;
+}
+
+function shellSegments(command, depth = 0) {
+  return shellSegmentsWithEnv(command, depth).map((entry) => entry.tokens);
 }
 
 function stripRedirects(tokens) {
@@ -907,8 +1797,6 @@ function isSafeTempPath(target, cwd) {
 
 function gitSubcommandIndex(words) {
   const optionsWithValue = new Set([
-    '-C',
-    '-c',
     '--exec-path',
     '--git-dir',
     '--work-tree',
@@ -921,8 +1809,10 @@ function gitSubcommandIndex(words) {
     const option = words[index];
     if (option === '--') return index + 1;
     if (!option.startsWith('-')) return index;
-    if (optionsWithValue.has(option)) {
+    if (option === '-C' || option === '-c' || optionsWithValue.has(option)) {
       index += 2;
+    } else if ((option.startsWith('-C') || option.startsWith('-c')) && option.length > 2) {
+      index += 1;
     } else {
       index += 1;
     }
@@ -1012,38 +1902,82 @@ function hasPrivilegedRsiSubcommand(pos) {
   return idx !== -1 && pos.indexOf('apply', idx + 1) !== -1;
 }
 
-function checkInlineScript(activeDir, cwd, code) {
+function checkInlineScript(activeDir, cwd, code, inlineOpts) {
   if (!code || typeof code !== 'string') return { decision: 'allow' };
+  const isNode = Boolean(inlineOpts && inlineOpts.isNode);
   const manifest = readOpenManifest(activeDir);
 
-  // Extract quoted literals and whitespace-delimited path-like tokens from inline code.
+  if (manifest && REPAIR_PATCH_RE.test(code)) {
+    return {
+      decision: 'deny',
+      reason: 'Autoresearch RSI repair-patch-read-guard: inline script references a repair patch file during an active RSI run.',
+    };
+  }
+
+  // Extract quoted literals and check decoded + raw normalized forms.
   const candidates = new Set();
-  const quotedRe = /(['"])((?:\\.|(?!\1).)+)\1/g;
+  QUOTED_LITERAL_RE.lastIndex = 0;
   let m;
-  while ((m = quotedRe.exec(code)) !== null) {
-    if (m[2] && !m[2].includes('\n')) candidates.add(m[2]);
+  while ((m = QUOTED_LITERAL_RE.exec(code)) !== null) {
+    if (m[2]) candidates.add(m[2]);
   }
 
-  for (const cand of candidates) {
-    const r = checkRsiManifestGuard(activeDir, cwd, 'read', cand);
-    if (r && r.decision === 'deny') return r;
+  const normalizedForms = new Set();
+  for (const raw of candidates) {
+    const dec = decodeJsEscapesAndNormalize(raw, path);
+    if (!dec.ok) {
+      return {
+        decision: 'deny',
+        reason: `Autoresearch RSI guard: inline script contains disallowed escape (${dec.reason}). ${INLINE_GUARD_HINT}`,
+      };
+    }
+    const rawNorm = path.posix.normalize(raw.replace(/\\/g, '/'));
+    for (const form of new Set([dec.value, rawNorm])) {
+      normalizedForms.add(form);
+      if (manifest && REPAIR_PATCH_RE.test(form)) {
+        return {
+          decision: 'deny',
+          reason: 'Autoresearch RSI repair-patch-read-guard: inline script references a repair patch file during an active RSI run.',
+        };
+      }
+      const r = checkRsiManifestGuard(activeDir, cwd, 'read', form);
+      if (r && r.decision === 'deny') return r;
+    }
   }
 
-  const writeIntent =
-    /\b(?:writeFile|writeFileSync|appendFile|appendFileSync|truncate|truncateSync|unlink|unlinkSync|rm|rmSync|rmdir|rename|renameSync|copyFile|copyFileSync|cpSync|write_text|write_bytes|unlink|remove|replace|rmtree|copyfile|copy2|chmod)\b/.test(
-      code
-    ) ||
-    /open\s*\([^)]*,\s*['"][wax+]/i.test(code) ||
-    />\s*['"]?[^\s'"]+/.test(code);
+  if (isNode) {
+    const pure = checkPureReadOnlyNodeFsCode(code, {
+      activeDir,
+      cwd,
+      manifest,
+      pathMod: path,
+      checkRsiManifestGuard,
+      isBlockResult: (res) => Boolean(res && res.decision === 'deny'),
+      makeDeny: (_category, reason) => ({ decision: 'deny', reason }),
+    });
+    if (pure.denyResult) return pure.denyResult;
+    if (pure.ok) return { decision: 'allow' };
+  }
+
+  const writeIntent = computeFallbackWriteIntent(code, isNode);
 
   if (writeIntent) {
-    for (const cand of candidates) {
-      const w = checkRsiManifestGuard(activeDir, cwd, 'write', cand);
+    if (
+      manifest &&
+      (REPAIR_WRITE_PATH_RE.test(code) || Array.from(normalizedForms).some((f) => REPAIR_WRITE_PATH_RE.test(f)))
+    ) {
+      return {
+        decision: 'deny',
+        reason: 'Autoresearch RSI control-plane guard: inline script modifies protected repairs/ directory.',
+      };
+    }
+    for (const form of normalizedForms) {
+      const w = checkRsiManifestGuard(activeDir, cwd, 'write', form);
       if (w && w.decision === 'deny') return w;
-      if (!manifest && isProtectedEvalPath(cand)) {
+      if (!manifest && isProtectedEvalPath(form)) {
         return {
           decision: 'ask',
-          reason: `Autoresearch eval-guard: inline script writes protected evaluation path '${cand}'. Confirm if intentional.`,
+          reason: `Autoresearch eval-guard: inline script writes protected evaluation path '${form}'. Confirm if intentional.`,
         };
       }
     }
@@ -1072,14 +2006,14 @@ function checkInlineScript(activeDir, cwd, code) {
     /\bimport\s*\(|\brequire\s*\(|(?:^|[;\n\r\s])import\s+[^;\n]*['"]/.test(code);
   if (execOrDynImport) {
     const targetsControlOrCli =
-      /\b(?:rsi-gate|swarm-ctl|sync-incumbent)\b/.test(code) ||
+      /\b(?:rsi-gate|swarm-ctl|sync-incumbent|repair-checkout|repair-abandon)\b/.test(code) ||
       (/\bamend\b/.test(code) && /\bapply\b/.test(code)) ||
       Array.from(CONTROL_PLANE_FILES).some((cpName) => code.includes(cpName)) ||
       (manifest && Object.keys(manifest.protected_hashes || {}).some((p) => code.includes(p)));
     if (targetsControlOrCli) {
       return {
         decision: 'deny',
-        reason: 'Autoresearch RSI guard: inline script invokes subprocess/import targeting RSI control plane or pinned verifier.',
+        reason: `Autoresearch RSI guard: inline script invokes subprocess/import targeting RSI control plane or pinned verifier. ${INLINE_GUARD_HINT}`,
       };
     }
   }
@@ -1111,11 +2045,266 @@ function checkBashWrite(activeDir, cwd, target) {
   return { decision: 'allow' };
 }
 
-function evaluateBashCommand(activeDir, cwd, command) {
-  const segments = shellSegments(command);
+function isPathLikeDsh(cand, cwd, manifest) {
+  if (!cand || typeof cand !== 'string') return false;
+  if (cand.includes('/') || cand.includes('\\')) return true;
+  if (/\.[a-z0-9]{1,8}$/i.test(cand)) return true;
+  if (manifest && matchesHoldout(cand, manifest.holdout_patterns)) return true;
+  try {
+    if (fs.existsSync(path.resolve(cwd, cand))) return true;
+  } catch {
+    // ignore invalid path
+  }
+  return false;
+}
+
+function checkGitOperandReadDsh(activeDir, gitCwd, outerCwd, manifest, rawArg, results) {
+  if (!rawArg || typeof rawArg !== 'string' || rawArg === '--') return;
+  let tok = rawArg;
+  if (tok.startsWith('-')) {
+    const eq = tok.indexOf('=');
+    if (eq === -1 || !tok.slice(eq + 1)) return;
+    tok = tok.slice(eq + 1);
+  }
+  const cands = [tok];
+  const colonIdx = tok.indexOf(':');
+  if (colonIdx > 0 && !(colonIdx === 1 && /^[a-zA-Z]$/.test(tok[0]))) {
+    const after = tok.slice(colonIdx + 1);
+    if (after) cands.push(after);
+  }
+  for (const cand of cands) {
+    const matchCwd = isPathLikeDsh(cand, gitCwd, manifest) || /(?:^|[\\/])repairs(?:[\\/]|$)|\.patch$/i.test(cand);
+    if (matchCwd) results.push(checkBashRead(activeDir, gitCwd, cand));
+    if (outerCwd !== gitCwd && (isPathLikeDsh(cand, outerCwd, manifest) || /(?:^|[\\/])repairs(?:[\\/]|$)|\.patch$/i.test(cand))) {
+      results.push(checkBashRead(activeDir, outerCwd, cand));
+    }
+  }
+}
+
+function handlePatchExeDsh(activeDir, cwd, args) {
+  const results = [];
+  let patchCwd = cwd;
+  const readTargets = [];
+  const writeTargets = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--') break;
+    if (a === '-i' || a === '--input') {
+      if (args[i + 1]) readTargets.push(args[++i]);
+    } else if (a.startsWith('--input=')) {
+      readTargets.push(a.slice('--input='.length));
+    } else if (/^-i.+/.test(a)) {
+      readTargets.push(a.slice(2));
+    } else if (a === '-o' || a === '--output' || a === '-r' || a === '--reject-file') {
+      if (args[i + 1]) writeTargets.push(args[++i]);
+    } else if (a.startsWith('--output=')) {
+      writeTargets.push(a.slice('--output='.length));
+    } else if (a.startsWith('--reject-file=')) {
+      writeTargets.push(a.slice('--reject-file='.length));
+    } else if (/^-[or].+/.test(a)) {
+      writeTargets.push(a.slice(2));
+    } else if (a === '-d' || a === '--directory') {
+      if (args[i + 1]) {
+        const dir = args[++i];
+        writeTargets.push(dir);
+        patchCwd = path.resolve(cwd, dir);
+      }
+    } else if (a.startsWith('--directory=')) {
+      const dir = a.slice('--directory='.length);
+      writeTargets.push(dir);
+      patchCwd = path.resolve(cwd, dir);
+    } else if (/^-d.+/.test(a)) {
+      const dir = a.slice(2);
+      writeTargets.push(dir);
+      patchCwd = path.resolve(cwd, dir);
+    }
+  }
+  const pos = positionalArgs(args, PATCH_OPTS_WITH_VAL);
+  for (const r of readTargets) {
+    results.push(checkBashRead(activeDir, cwd, r));
+    if (patchCwd !== cwd) results.push(checkBashRead(activeDir, patchCwd, r));
+  }
+  for (const w of writeTargets) results.push(checkBashWrite(activeDir, cwd, w));
+  for (let i = 0; i < pos.length; i++) {
+    const p = pos[i];
+    results.push(checkBashRead(activeDir, cwd, p));
+    if (patchCwd !== cwd) results.push(checkBashRead(activeDir, patchCwd, p));
+    if (i === 0) results.push(checkBashWrite(activeDir, patchCwd, p));
+  }
+  return worstDecision(results);
+}
+
+function handleGitDsh(activeDir, cwd, words, manifest, ctx = {}) {
+  const outerCwd = ctx.outerCwd || cwd;
+  const inlineAliases = new Map(ctx.inlineAliases || []);
+  const visited = new Set(ctx.visited || []);
+  const depth = ctx.depth || 0;
+  if (depth >= 8) {
+    return { decision: 'deny', reason: 'Autoresearch eval-guard: git alias expansion exceeded depth cap.' };
+  }
+
+  let gitCwd = cwd;
+  const valueOpts = new Set(['--exec-path', '--git-dir', '--work-tree', '--namespace', '--super-prefix']);
+  let subIdx = 1;
+  while (subIdx < words.length) {
+    const opt = words[subIdx];
+    if (opt === '--') {
+      subIdx += 1;
+      break;
+    }
+    if (!opt.startsWith('-')) break;
+    if (opt === '-c' && subIdx + 1 < words.length) {
+      const kv = words[subIdx + 1];
+      const eq = kv.indexOf('=');
+      if (eq > 0) {
+        const am = kv.slice(0, eq).trim().match(/^alias\.(.+)$/i);
+        if (am) inlineAliases.set(am[1].toLowerCase(), kv.slice(eq + 1));
+      }
+      subIdx += 2;
+      continue;
+    }
+    if (opt.startsWith('-c') && opt.length > 2) {
+      const kv = opt.slice(2);
+      const eq = kv.indexOf('=');
+      if (eq > 0) {
+        const am = kv.slice(0, eq).trim().match(/^alias\.(.+)$/i);
+        if (am) inlineAliases.set(am[1].toLowerCase(), kv.slice(eq + 1));
+      }
+      subIdx += 1;
+      continue;
+    }
+    if (opt === '-C' && subIdx + 1 < words.length) {
+      gitCwd = path.resolve(gitCwd, words[subIdx + 1]);
+      subIdx += 2;
+      continue;
+    }
+    if (opt.startsWith('-C') && opt.length > 2) {
+      gitCwd = path.resolve(gitCwd, opt.slice(2));
+      subIdx += 1;
+      continue;
+    }
+    if (opt === '--config-env' || opt.startsWith('--config-env=')) {
+      const kv = opt === '--config-env' ? (words[subIdx + 1] || '') : opt.slice('--config-env='.length);
+      const eq = kv.indexOf('=');
+      const k = (eq >= 0 ? kv.slice(0, eq) : kv).trim();
+      if (/^alias\./i.test(k)) {
+        return {
+          decision: 'deny',
+          reason: `Autoresearch eval-guard: git --config-env targeting '${k}' is forbidden during an active run.`,
+        };
+      }
+      subIdx += opt === '--config-env' ? 2 : 1;
+      continue;
+    }
+    if (valueOpts.has(opt)) subIdx += 2;
+    else subIdx += 1;
+  }
+  if (subIdx < 0 || subIdx >= words.length) return { decision: 'allow' };
+
+  const sub = words[subIdx];
+  const subLower = sub.toLowerCase();
+  const subArgs = words.slice(subIdx + 1);
   const results = [];
 
-  for (const rawWords of segments) {
+  if (inlineAliases.has(subLower)) {
+    if (visited.has(subLower)) {
+      return { decision: 'deny', reason: `Autoresearch eval-guard: recursive git alias '${sub}' is forbidden.` };
+    }
+    const nextVisited = new Set(visited);
+    nextVisited.add(subLower);
+    const body = String(inlineAliases.get(subLower) || '').trimStart();
+    if (body.startsWith('!')) {
+      const shellBody = body.slice(1);
+      if (GIT_SHELL_ALIAS_DANGER_RE.test(shellBody)) {
+        return {
+          decision: 'deny',
+          reason: `Autoresearch eval-guard: git shell alias '${sub}' cannot invoke patch/apply/eval/repairs or positional expansion.`,
+        };
+      }
+      const expanded = `${shellBody}${subArgs.length ? ' ' + subArgs.map(shellQuoteSingle).join(' ') : ''}`;
+      results.push(evaluateBashCommand(activeDir, gitCwd, expanded, depth + 1));
+      for (const a of subArgs) checkGitOperandReadDsh(activeDir, gitCwd, outerCwd, manifest, a, results);
+      return worstDecision(results);
+    }
+    const aliasSegs = shellSegmentsWithEnv(body);
+    const aliasWords = aliasSegs.length > 0 ? aliasSegs[0].tokens : body.split(/\s+/).filter(Boolean);
+    if (aliasWords.length > 0) {
+      return handleGitDsh(activeDir, gitCwd, ['git', ...aliasWords, ...subArgs], manifest, {
+        outerCwd,
+        inlineAliases,
+        visited: nextVisited,
+        depth: depth + 1,
+      });
+    }
+  }
+
+  if (sub === 'config') {
+    const readFlags = new Set(['--get', '--get-all', '--get-regexp', '--get-urlmatch', '--list', '-l']);
+    const writeFlags = new Set(['--add', '--replace-all', '--unset', '--unset-all', '--edit', '-e', '--rename-section', '--remove-section']);
+    let hasReadFlag = false;
+    let hasWriteFlag = false;
+    for (const a of subArgs) {
+      if (a === '--') break;
+      const flag = a.includes('=') ? a.slice(0, a.indexOf('=')) : a;
+      if (readFlags.has(flag)) hasReadFlag = true;
+      if (writeFlags.has(flag)) hasWriteFlag = true;
+    }
+    const pos = positionalArgs(subArgs, new Set(['-f', '--file', '--blob', '--type', '--default', '--comment']));
+    const targetsAlias = pos.some((p) => /^alias\./i.test(p)) || subArgs.some((a) => /^--(?:get|get-all|get-regexp|get-urlmatch|add|replace-all|unset|unset-all)=alias\./i.test(a));
+    if (targetsAlias && (hasWriteFlag || (!hasReadFlag && pos.length >= 2))) {
+      return { decision: 'deny', reason: 'Autoresearch eval-guard: modifying git alias.* configuration is forbidden during an active run.' };
+    }
+    return { decision: 'allow' };
+  }
+
+  if (['checkout', 'restore', 'rm', 'mv'].includes(sub)) {
+    for (const p of positionalArgs(subArgs, new Set(['-b', '-B', '-s', '--source', '--orphan']))) {
+      results.push(checkBashWrite(activeDir, gitCwd, p));
+      if (outerCwd !== gitCwd) results.push(checkBashWrite(activeDir, outerCwd, p));
+    }
+    return worstDecision(results);
+  }
+
+  if (sub === 'apply' || sub === 'am') {
+    for (let i = 0; i < subArgs.length; i++) {
+      const a = subArgs[i];
+      if (a === '--') break;
+      if (a === '--unsafe-paths') {
+        return { decision: 'deny', reason: `Autoresearch eval-guard: git ${sub} --unsafe-paths is forbidden during an active run.` };
+      }
+      if (a === '--directory' && subArgs[i + 1]) {
+        const dir = subArgs[++i];
+        results.push(checkBashWrite(activeDir, gitCwd, dir));
+        if (outerCwd !== gitCwd) results.push(checkBashWrite(activeDir, outerCwd, dir));
+      } else if (a.startsWith('--directory=')) {
+        const dir = a.slice('--directory='.length);
+        results.push(checkBashWrite(activeDir, gitCwd, dir));
+        if (outerCwd !== gitCwd) results.push(checkBashWrite(activeDir, outerCwd, dir));
+      }
+    }
+    for (const a of subArgs) checkGitOperandReadDsh(activeDir, gitCwd, outerCwd, manifest, a, results);
+    return worstDecision(results);
+  }
+
+  // Known read subcommands AND unknown subcommands (external aliases): fail-closed operand read-check.
+  for (const a of subArgs) {
+    if (a === '--unsafe-paths') {
+      return { decision: 'deny', reason: `Autoresearch eval-guard: git ${sub} --unsafe-paths is forbidden during an active run.` };
+    }
+    checkGitOperandReadDsh(activeDir, gitCwd, outerCwd, manifest, a, results);
+  }
+  return worstDecision(results);
+}
+
+function evaluateBashCommand(activeDir, cwd, command, aliasDepth = 0) {
+  if (aliasDepth >= 8) {
+    return { decision: 'deny', reason: 'Autoresearch eval-guard: git shell alias recursion exceeded depth cap.' };
+  }
+  const manifest = readOpenManifest(activeDir);
+  const segments = shellSegmentsWithEnv(command);
+  const results = [];
+
+  for (const { tokens: rawWords, envAssignments } of segments) {
     const { clean: words, reads: redirReads, writes: redirWrites } = stripRedirects(rawWords);
     for (const r of redirReads) results.push(checkBashRead(activeDir, cwd, r));
     for (const w of redirWrites) results.push(checkBashWrite(activeDir, cwd, w));
@@ -1205,16 +2394,18 @@ function evaluateBashCommand(activeDir, cwd, command) {
     }
 
     if (exe === 'git') {
-      const subIdx = gitSubcommandIndex(words);
-      if (subIdx >= 0 && subIdx < words.length) {
-        const sub = words[subIdx];
-        const subArgs = words.slice(subIdx + 1);
-        if (['checkout', 'restore', 'rm', 'mv'].includes(sub)) {
-          for (const p of positionalArgs(subArgs, new Set(['-b', '-B', '-s', '--source', '--orphan']))) {
-            results.push(checkBashWrite(activeDir, cwd, p));
-          }
-        }
+      if (envAssignments.some((e) => GIT_CONFIG_ENV_RE.test(e))) {
+        return {
+          decision: 'deny',
+          reason: 'Autoresearch eval-guard: GIT_CONFIG* environment overrides are forbidden with git during an active run.',
+        };
       }
+      results.push(handleGitDsh(activeDir, cwd, words, manifest, { outerCwd: cwd, depth: aliasDepth }));
+      continue;
+    }
+
+    if (PATCH_EXES.has(exe)) {
+      results.push(handlePatchExeDsh(activeDir, cwd, args));
       continue;
     }
 
@@ -1241,7 +2432,7 @@ function evaluateBashCommand(activeDir, cwd, command) {
         restArgs.push(a);
       }
       for (const code of inlineCodes) {
-        results.push(checkInlineScript(activeDir, cwd, code));
+        results.push(checkInlineScript(activeDir, cwd, code, { isNode: exe === 'node' }));
       }
       for (const p of positionalArgs(restArgs)) {
         results.push(inPlace ? checkBashWrite(activeDir, cwd, p) : checkBashRead(activeDir, cwd, p));

@@ -83,7 +83,7 @@ Append to TSV: iteration, timestamp, hypothesis, status, technique, evidence, fi
 ## Summary
 
 Print: total hypotheses tested, confirmed/disproven/inconclusive counts, and confirmed bugs with severity and file:line. If `--severity <level>` is set (`critical|high|medium|low`), filter the surfaced summary findings and `handoff.json` findings to items at or above that minimum severity threshold (while preserving all confirmed rows with their severity in `debug-results.tsv`). If `--evals`, write `evals-summary.md`.
-Follow `references/knowledge-loop.md` to check prior `autoresearch/LEARNINGS.md` entries before hypothesizing and optionally persist up to 3 confirmed root causes / `[DEAD_END]` traps.
+Follow `references/knowledge-loop.md` to check prior `autoresearch/LEARNINGS.md` entries before hypothesizing and optionally persist at most `<= 2` confirmed root causes / `[DEAD_END]` traps.
 
 ## Chain Handoff
 

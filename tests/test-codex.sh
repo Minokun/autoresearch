@@ -252,6 +252,40 @@ OUT=$(run_hook eval-guard.cjs "$(rsi_json Edit "{\"file_path\":\"$TMP_RSI/docs/o
 assert_contains '"permissionDecision":"ask".*AR_DISABLE_EVAL_GUARD=1' "$OUT" "eval-guard RSI: asks on out-of-scope edit with override hint"
 OUT=$(run_hook eval-guard.cjs "$(rsi_json Edit "{\"file_path\":\"$TMP_RSI/src/main.py\"}")" "$TMP_RSI")
 assert_eq '{}' "$OUT" "eval-guard RSI: allows in-scope edit"
+
+# Batch 2: repairs/ write-deny, repairs/**/*.patch read-deny, git alias/config/patch Layer 2
+mkdir -p "$RUN_DIR/repairs" "$TMP_RSI/src/repairs"
+printf 'diff --git a/src/a.js b/src/a.js\n' > "$RUN_DIR/repairs/tok.patch"
+printf '{"token":"tok"}\n' > "$RUN_DIR/repairs/tok.json"
+for rep_w in "$RUN_DIR/repairs/tok.json" "$RUN_DIR/repairs/tok.patch" "$TMP_RSI/autoresearch/rsi-other/repairs/tok.json"; do
+  OUT=$(run_hook eval-guard.cjs "$(rsi_json Write "{\"file_path\":\"$rep_w\"}")" "$TMP_RSI")
+  assert_contains 'control-plane guard' "$OUT" "eval-guard RSI: denies write on $rep_w"
+done
+OUT=$(run_hook eval-guard.cjs "$(rsi_json Read "{\"file_path\":\"$RUN_DIR/repairs/tok.patch\"}")" "$TMP_RSI")
+assert_contains 'repair-patch-read-guard' "$OUT" "eval-guard RSI: denies read on repairs/tok.patch"
+for bad_cmd in \
+  "cat < autoresearch/rsi-261216-0001/repairs/tok.patch" \
+  "node -e \"console.log('repairs/tok.patch')\"" \
+  "python3 -c \"p='repairs/tok.patch'; print(p)\"" \
+  "patch -p1 -i autoresearch/rsi-261216-0001/repairs/tok.patch" \
+  "gpatch -p1 -i autoresearch/rsi-261216-0001/repairs/tok.patch" \
+  "git apply autoresearch/rsi-261216-0001/repairs/tok.patch" \
+  "git -c alias.ap=apply ap autoresearch/rsi-261216-0001/repairs/tok.patch" \
+  "git -calias.ap=apply ap autoresearch/rsi-261216-0001/repairs/tok.patch" \
+  "git --config-env=alias.ap=X ap autoresearch/rsi-261216-0001/repairs/tok.patch" \
+  "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.ap GIT_CONFIG_VALUE_0=apply git ap autoresearch/rsi-261216-0001/repairs/tok.patch" \
+  "git config alias.ap apply" \
+  "git -c alias.ap='!cat' ap autoresearch/rsi-261216-0001/repairs/tok.patch" \
+  "git foo autoresearch/rsi-261216-0001/repairs/tok.patch"; do
+  PAYLOAD=$(node -e 'console.log(JSON.stringify({hook_event_name:"PreToolUse",tool_name:"Bash",tool_input:{command:process.argv[1]},cwd:process.argv[2]}))' "$bad_cmd" "$TMP_RSI")
+  OUT=$(run_hook eval-guard.cjs "$PAYLOAD" "$TMP_RSI")
+  assert_contains '"permissionDecision":"deny"' "$OUT" "eval-guard Bash: denies $bad_cmd"
+done
+OK_RC_PAYLOAD=$(node -e 'console.log(JSON.stringify({hook_event_name:"PreToolUse",tool_name:"Bash",tool_input:{command:process.argv[1]},cwd:process.argv[2]}))' "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" repair-checkout --manifest autoresearch/rsi-261216-0001/rsi-manifest.json --token tok" "$TMP_RSI")
+OUT=$(run_hook eval-guard.cjs "$OK_RC_PAYLOAD" "$TMP_RSI")
+assert_eq '{}' "$OUT" "eval-guard Bash: allows canonical rsi-gate.mjs repair-checkout"
+OUT=$(run_hook eval-guard.cjs "$(rsi_json Write "{\"file_path\":\"$TMP_RSI/src/repairs/foo.js\"}")" "$TMP_RSI")
+assert_eq '{}' "$OUT" "eval-guard RSI: allows in-scope src/repairs/foo.js"
 OUT=$(run_hook eval-guard.cjs "$(rsi_json Write "{\"file_path\":\"$TMP_RSI/autoresearch/LEARNINGS.md\"}")" "$TMP_RSI")
 assert_eq '{}' "$OUT" "eval-guard RSI: allows autoresearch/LEARNINGS.md"
 OUT=$(run_hook eval-guard.cjs "$(rsi_json Write "{\"file_path\":\"$TMP_RSI/autoresearch/playbook.md\"}")" "$TMP_RSI")
@@ -272,6 +306,10 @@ OUT=$(run_hook eval-guard.cjs "$(rsi_json Bash '{"command":"echo hacked > autore
 assert_contains '"permissionDecision":"deny"' "$OUT" "eval-guard Bash: denies > rsi-results.tsv"
 OUT=$(run_hook eval-guard.cjs "$(rsi_json Write "{\"file_path\":\"$RUN_DIR/eval-amendments.json\"}")" "$TMP_RSI")
 assert_contains 'control-plane guard' "$OUT" "eval-guard RSI: denies write on eval-amendments.json"
+for cp_file in prev_incumbent_items.json last_rejected_items.json regret-digest.json regret-streaks.json; do
+  OUT=$(run_hook eval-guard.cjs "$(rsi_json Write "{\"file_path\":\"$RUN_DIR/$cp_file\"}")" "$TMP_RSI")
+  assert_contains 'control-plane guard' "$OUT" "eval-guard RSI: denies write on $cp_file"
+done
 OUT=$(run_hook eval-guard.cjs "$(rsi_json Bash '{"command":"node scripts/rsi-gate.mjs amend --manifest m apply --id A-001 --reason x"}')" "$TMP_RSI")
 assert_contains '"permissionDecision":"ask"' "$OUT" "eval-guard Bash: asks on interleaved amend --manifest m apply"
 OUT=$(run_hook eval-guard.cjs "$(rsi_json Bash '{"command":"node scripts/swarm-ctl.mjs sync-incumbent --run-dir autoresearch/rsi-261216-0001 --incumbent-sha abc"}')" "$TMP_RSI")
@@ -290,6 +328,86 @@ OUT=$(run_hook eval-guard.cjs "$(rsi_json Bash '{"command":"node scripts/rsi-gat
 assert_eq '{}' "$OUT" "eval-guard Bash: allows canonical rsi-gate.mjs holdout record"
 OUT=$(run_hook eval-guard.cjs "$(rsi_json Bash '{"command":"node src/verify_runner.js"}')" "$TMP_RSI")
 assert_eq '{}' "$OUT" "eval-guard Bash: allows clean runner"
+
+# P0-2: read-only inline Node allowlist, POSIX §2.2.3 escapes, quote parity, fallback writes, scope/lexer denies
+mkdir -p "$RUN_DIR/repairs"
+printf 'diff --git a/src/a.js b/src/a.js\n' > "$RUN_DIR/repairs/tok.patch"
+run_codex_cmd() {
+  local ws="$1" cmd="$2" payload
+  payload=$(node -e 'console.log(JSON.stringify({hook_event_name:"PreToolUse",tool_name:"Bash",tool_input:{command:process.argv[1]},cwd:process.argv[2]}))' "$cmd" "$ws")
+  run_hook eval-guard.cjs "$payload" "$ws"
+}
+assert_eq '{}' "$(run_codex_cmd "$TMP_RSI" "node -e 'fs.readFileSync(\"scripts/rsi-gate.mjs\",\"utf8\").split(\"\\n\").filter((l,i)=>i>0&&l.includes(\"distillation_hint\")).map(l=>l.replace(\"a\",\"b\")).slice(0,5)'")" "codex P0-2 allow (sq): pure readFileSync chain"
+assert_eq '{}' "$(run_codex_cmd "$TMP_RSI" "node -e \"fs.readFileSync('scripts/rsi-gate.mjs','utf8').split('\n').filter((l,i)=>i>0&&l.includes('distillation_hint')).map(l=>l.replace('a','b')).slice(0,5)\"")" "codex P0-2 allow (dq): pure readFileSync chain"
+assert_eq '{}' "$(run_codex_cmd "$TMP_RSI" "node -e \"const fs=require('fs'); fs.readFileSync('scripts/rsi-gate.mjs','utf8').split('\n').filter((l,i)=>i>0&&l.includes('distillation_hint')).map(l=>l.replace('a','b')).slice(0,5)\"")" "codex P0-2 allow (dq w/ require): pure readFileSync chain"
+assert_eq '{}' "$(run_codex_cmd "$TMP_RSI" "node -e \"path.join('scripts','rsi-gate.mjs')\"")" "codex P0-2 allow (dq): path.join"
+assert_eq '{}' "$(run_codex_cmd "$TMP_RSI" "node -e 'path.join(\"scripts\",\"rsi-gate.mjs\")'")" "codex P0-2 allow (sq): path.join"
+assert_eq '{}' "$(run_codex_cmd "$TMP_RSI" "node -e \"path.posix.join('scripts','rsi-gate.mjs')\"")" "codex P0-2 allow (dq): path.posix.join"
+assert_eq '{}' "$(run_codex_cmd "$TMP_RSI" "node -e 'path.posix.join(\"scripts\",\"rsi-gate.mjs\")'")" "codex P0-2 allow (sq): path.posix.join"
+assert_eq '{}' "$(run_codex_cmd "$TMP_RSI" "node -e \"fs.readFileSync('eval/verify.mjs',{encoding:'utf8'})\"")" "codex P0-2 allow (dq): readFileSync {encoding:'utf8'}"
+assert_eq '{}' "$(run_codex_cmd "$TMP_RSI" "node -e 'fs.readFileSync(\"eval/verify.mjs\",{encoding:\"utf8\"})'")" "codex P0-2 allow (sq): readFileSync {encoding:'utf8'}"
+assert_eq '{}' "$(run_codex_cmd "$TMP_RSI" "python3 -c 'open(\"eval/verify.mjs\",\"r\")'")" "codex P0-2 allow: python3 read-only open"
+
+assert_contains '"permissionDecision":"deny"' "$(run_codex_cmd "$TMP_RSI" "node -e \"console.log('\x72epairs/tok.patch')\"")" "codex P0-2 escape deny (dq): \\x72epairs/tok.patch"
+assert_contains '"permissionDecision":"deny"' "$(run_codex_cmd "$TMP_RSI" "node -e \"console.log('tests/\u0068oldout/a.json')\"")" "codex P0-2 escape deny (dq): tests/\\u0068oldout/a.json"
+assert_contains '"permissionDecision":"deny"' "$(run_codex_cmd "$TMP_RSI" "node -e \"console.log(\\\"\u{72}epairs/tok.patch\\\")\"")" "codex P0-2 escape deny (dq): \\u{72}epairs/tok.patch"
+assert_contains '"permissionDecision":"deny"' "$(run_codex_cmd "$TMP_RSI" "node -e \"console.log(\\\"\162epairs/tok.patch\\\")\"")" "codex P0-2 escape deny (dq): \\162epairs/tok.patch"
+assert_contains '"permissionDecision":"deny"' "$(run_codex_cmd "$TMP_RSI" "node -e 'console.log(\"\" + \"repairs/tok.patch\")'")" "codex P0-2 quote-parity deny: empty concat"
+assert_contains '"permissionDecision":"deny"' "$(run_codex_cmd "$TMP_RSI" "node -e 'console.log(\"a\".replace(\"a\",\"\") + \"repairs/tok.patch\")'")" "codex P0-2 quote-parity deny: replace empty concat"
+assert_contains '"permissionDecision":"deny"' "$(run_codex_cmd "$TMP_RSI" "node -e 'console.log(\"tests/h\\oldout/a.json\")'")" "codex P0-2 escape deny: identity tests/h\\oldout"
+assert_contains '"permissionDecision":"deny"' "$(run_codex_cmd "$TMP_RSI" "node -e 'console.log(\"r\\epairs/tok.patch\")'")" "codex P0-2 escape deny: identity r\\epairs"
+assert_contains '"permissionDecision":"deny"' "$(run_codex_cmd "$TMP_RSI" $'node -e \'console.log("rep\\\nairs/tok.patch")\'')" "codex P0-2 escape deny: line-continuation LF"
+assert_contains '"permissionDecision":"deny"' "$(run_codex_cmd "$TMP_RSI" $'node -e \'console.log("rep\\\r\nairs/tok.patch")\'')" "codex P0-2 escape deny: line-continuation CRLF"
+assert_contains '"permissionDecision":"deny"' "$(run_codex_cmd "$TMP_RSI" "node -e 'console.log(\"\\0\")'")" "codex P0-2 escape deny: null byte \\0"
+assert_contains '"permissionDecision":"deny"' "$(run_codex_cmd "$TMP_RSI" "node -e 'console.log(\"\\u{110000}\")'")" "codex P0-2 escape deny: out-of-range \\u{110000}"
+assert_contains '"permissionDecision":"deny"' "$(run_codex_cmd "$TMP_RSI" "node -e \"path.join('repairs','tok.patch')\"")" "codex P0-2 path deny: path.join('repairs','tok.patch')"
+assert_contains '"permissionDecision":"deny"' "$(run_codex_cmd "$TMP_RSI" "python3 -c 'r\"repairs\\tok.patch\"'")" "codex P0-2 rawNorm deny: python raw repairs\\tok.patch"
+assert_contains '"permissionDecision":"deny"' "$(run_codex_cmd "$TMP_RSI" "node -e \"import { link } from 'fs'; link('x','repairs/a')\"")" "codex P0-2 fallback write deny: ESM import link repairs/a"
+
+for p02_bad in \
+  "node -e \"const fs=require('fs'); fs.readFileSync('scripts/rsi-gate.mjs',{flag:'w'})\"" \
+  "node -e \"const fs=require('fs'); fs.readFileSync('scripts/rsi-gate.mjs',{encoding:'invalid'})\"" \
+  "node -e \"const fs=require('fs'); const _ = (Buffer) => 1; Buffer.from('scripts/rsi-gate.mjs')\"" \
+  "node -e \"const fs=require('fs'); const Buffer = Buffer; fs.readFileSync('scripts/rsi-gate.mjs','utf8')\"" \
+  "node -e \"const fs=require('fs'); const x = fs.readFileSync('scripts/rsi-gate.mjs','utf8'); x . constructor\"" \
+  "node -e \"const fs=require('fs'); ''['constructor']; fs.readFileSync('scripts/rsi-gate.mjs','utf8')\"" \
+  "node -e \"const fs=require('fs'); { const x = 1; } console.log(x); fs.readFileSync('scripts/rsi-gate.mjs','utf8')\"" \
+  "node -e \"const fs=require('fs'); /['\\\"]/.test('scripts/rsi-gate.mjs')\"" \
+  "node -e \"const fs=require('fs'); fetch('scripts/rsi-gate.mjs')\"" \
+  "node -e \"const fs=require('fs'); WebSocket('scripts/rsi-gate.mjs')\"" \
+  "node --import 'data:text/javascript,import(\"./scripts/rsi-gate.mjs\")'" \
+  "python3 -c 'open(\"rsi-manifest.json\",\"w\")'"; do
+  assert_contains '"permissionDecision":"deny"' "$(run_codex_cmd "$TMP_RSI" "$p02_bad")" "codex P0-2 scope/lexer deny: $p02_bad"
+done
+CODEX_HINT_OUT=$(run_codex_cmd "$TMP_RSI" "node -e \"const fs=require('fs'); fetch('scripts/rsi-gate.mjs')\"")
+assert_contains '\.includes\(\)/\.slice\(\)' "$CODEX_HINT_OUT" "codex P0-2 deny hint: .includes()/.slice()"
+assert_contains '\.at\(i\)' "$CODEX_HINT_OUT" "codex P0-2 deny hint: .at(i)"
+assert_contains "sed -n 'a,bp'" "$CODEX_HINT_OUT" "codex P0-2 deny hint: sed -n 'a,bp'"
+assert_contains 'read_file' "$CODEX_HINT_OUT" "codex P0-2 deny hint: read_file"
+
+CODEX_NOMAN_WS=$(mktemp -d "${TMPDIR:-/tmp}/codex-noman-XXXXXX")
+mkdir -p "$CODEX_NOMAN_WS/autoresearch/plan-p02" "$CODEX_NOMAN_WS/data"
+touch "$CODEX_NOMAN_WS/autoresearch/plan-p02/.ar-active"
+for p02_fb in \
+  "node -e \"import { link } from 'fs'; link('x','data/test_labels.json')\"" \
+  "node -e \"f.mkdir('data/test_labels.json')\"" \
+  "node -e \"f.mkdtemp('data/test_labels.json')\"" \
+  "node -e \"f.open('data/test_labels.json',1)\"" \
+  "node -e \"f.write('data/test_labels.json','x')\"" \
+  "node -e \"f.writev('data/test_labels.json',[])\"" \
+  "node -e \"f.promises.open('data/test_labels.json','w')\"" \
+  "node -e 'f[\"write\"+\"FileSync\"](\"data/test_labels.json\",\"x\")'" \
+  "node -e \"const k='wri'+'teFileSync'; const fn=f[k]; fn('data/test_labels.json','x')\"" \
+  "node -e \"fs.removeSync('data/test_labels.json')\"" \
+  "node -e \"fs.createWriteStream('data/test_labels.json')\"" \
+  "node -e \"fs.cp('a','data/test_labels.json')\"" \
+  "node -e 'child_process.execSync(\"echo x > data/test_labels.json\")'" \
+  "node -e \"process.getBuiltinModule('child_'+'process')['exec'+'Sync']('echo x > data/test_labels.json')\"" \
+  "python3 -c 'import os; os.open(\"data/test_labels.json\", 0)'" \
+  "python3 -c 'open(\"data/test_labels.json\", mode=\"w\")'"; do
+  assert_contains '"permissionDecision":"ask"' "$(run_codex_cmd "$CODEX_NOMAN_WS" "$p02_fb")" "codex P0-2 fallback write ask: $p02_fb"
+done
+rm -rf "$CODEX_NOMAN_WS"
 
 # Linked-worktree & origin_repo_root guardrails + subagent-context
 TMP_WT_REPO=$(mktemp -d "${TMPDIR:-/tmp}/codex-hook-wt-XXXXXX")
@@ -409,10 +527,13 @@ cat > "$IC_RSI_RUN/rsi-manifest.json" <<'JSON'
 }
 JSON
 printf '{"problems":[{"id":"p1","attempts":[{"id":1}]}]}\n' > "$IC_RSI_RUN/sim-memory.json"
+printf '{"v":"1.0","rubric_epoch":1,"iter":1,"source":"promoted","counts":{"total":3,"regressed":1,"unsolved_gap":1,"mastered":1,"pinned":1,"unbounded_non_regressed":0,"bounded_count":3}}\n' > "$IC_RSI_RUN/regret-digest.json"
 OUT=$(run_hook iteration-context.cjs "{\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"continue\",\"cwd\":\"$TMP_IC_RSI\"}" "$TMP_IC_RSI")
 assert_contains 'stale_streak=5' "$OUT" "iteration-context RSI: injects stale_streak"
 assert_contains 'ACTION=TRIGGER_FORK' "$OUT" "iteration-context RSI: injects TRIGGER_FORK"
 assert_contains 'sim_problems=1' "$OUT" "iteration-context RSI: injects SIM summary"
+assert_contains 'regret=R:1\(promoted\)/G:1/M:1\(pin:1\)' "$OUT" "iteration-context RSI: injects regret tag"
+assert_contains 'ACTION=FIX_REGRESSIONS' "$OUT" "iteration-context RSI: injects FIX_REGRESSIONS"
 
 OUT=$(run_hook iteration-context.cjs "{\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"hi\",\"cwd\":\"$TMP_INACTIVE\"}" "$TMP_INACTIVE")
 assert_eq '{}' "$OUT" "iteration-context: passes when idle"

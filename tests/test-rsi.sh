@@ -2848,5 +2848,1057 @@ printf 'candidate stray\n' > "$R_COLLAT/candidate_temp.txt"
   && pass "direct rollback deletes candidate_temp.txt while preserving sibling run files and holdout-ledger.json" \
   || fail "direct rollback collateral preservation failed"
 
+# 21. blind-judge.mjs provenance verification (--votes-dir, --expected-judges, --require-provenance)
+printf '\n--- 21. blind-judge.mjs provenance & anti-fabrication gates ---\n'
+BJ_PROV_DIR="$TMP_ROOT/bj_prov"
+mkdir -p "$BJ_PROV_DIR"
+printf '# Cand A\nAlpha\n' > "$BJ_PROV_DIR/a.md"
+printf '# Cand B\nBeta\n' > "$BJ_PROV_DIR/b.md"
+printf '# Cand AB\nGamma\n' > "$BJ_PROV_DIR/ab.md"
+BJ_P_OUT=$(node "$REPO_ROOT/scripts/blind-judge.mjs" prepare \
+  --cand "Candidate-A=$BJ_PROV_DIR/a.md" \
+  --cand "Candidate-B=$BJ_PROV_DIR/b.md" \
+  --cand "Candidate-AB=$BJ_PROV_DIR/ab.md" \
+  --out-mapping "$BJ_PROV_DIR/r2-mapping.json" \
+  --out-packet "$BJ_PROV_DIR/r2-packet.md" --seed 19)
+node -e '
+const fs = require("fs");
+const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+if (!m.prepared_at || !m.packet_sha256 || m.packet_sha256.length !== 64) process.exit(1);
+const nowIso = new Date().toISOString();
+for (const j of [1, 2, 3]) {
+  fs.writeFileSync(`${process.argv[2]}/r2-judge-${j}.json`, JSON.stringify({
+    judge: j,
+    winner: "Label-X",
+    ranking: ["Label-X", "Label-Y", "Label-Z"],
+    scores: { "Label-X": 93, "Label-Y": 85, "Label-Z": 80 },
+    margin_class: "decisive",
+    recorded_at: nowIso,
+    packet_sha256: m.packet_sha256,
+    conversation_id: `conv-j-${j}`,
+  }));
+}
+' "$BJ_PROV_DIR/r2-mapping.json" "$BJ_PROV_DIR" \
+  && pass "blind-judge.mjs prepare stamps prepared_at and 64-char packet_sha256" \
+  || fail "blind-judge.mjs prepare provenance metadata missing"
+
+BJ_PROV_OK=$(node "$REPO_ROOT/scripts/blind-judge.mjs" tally "$BJ_PROV_DIR/r2-mapping.json" \
+  --votes-dir "$BJ_PROV_DIR" --round 2 --expected-judges 3 --require-provenance)
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.provenance_verified !== true || d.resolved_votes.length !== 3) process.exit(1);
+' "$BJ_PROV_OK" && pass "blind-judge.mjs tally --votes-dir --expected-judges 3 --require-provenance passes valid files" || fail "blind-judge provenance pass failed ($BJ_PROV_OK)"
+
+# Missing judge (expected 4, only 3 files) -> fail closed
+BJ_MISS_RC=0
+BJ_MISS_OUT=$(node "$REPO_ROOT/scripts/blind-judge.mjs" tally "$BJ_PROV_DIR/r2-mapping.json" \
+  --votes-dir "$BJ_PROV_DIR" --round 2 --expected-judges 4 --require-provenance 2>&1) || BJ_MISS_RC=$?
+[[ "$BJ_MISS_RC" -ne 0 ]] && assert_contains 'provenance-check-failed' "$BJ_MISS_OUT" "blind-judge.mjs rejects missing judge under --expected-judges" || fail "missing judge should fail"
+
+# Mismatched packet_sha256 -> fail closed
+node -e '
+const fs = require("fs");
+const p = process.argv[1];
+const v = JSON.parse(fs.readFileSync(p, "utf8"));
+v.packet_sha256 = "0".repeat(64);
+fs.writeFileSync(p, JSON.stringify(v));
+' "$BJ_PROV_DIR/r2-judge-1.json"
+BJ_SHA_RC=0
+BJ_SHA_OUT=$(node "$REPO_ROOT/scripts/blind-judge.mjs" tally "$BJ_PROV_DIR/r2-mapping.json" \
+  --votes-dir "$BJ_PROV_DIR" --round 2 --expected-judges 3 --require-provenance 2>&1) || BJ_SHA_RC=$?
+[[ "$BJ_SHA_RC" -ne 0 ]] && assert_contains 'packet_sha256 mismatch' "$BJ_SHA_OUT" "blind-judge.mjs rejects mismatched packet_sha256" || fail "packet_sha256 mismatch should fail"
+
+# Future timestamp -> fail closed
+node -e '
+const fs = require("fs");
+const m = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const p = process.argv[1];
+const v = JSON.parse(fs.readFileSync(p, "utf8"));
+v.packet_sha256 = m.packet_sha256;
+v.recorded_at = new Date(Date.now() + 3600_000).toISOString();
+fs.writeFileSync(p, JSON.stringify(v));
+' "$BJ_PROV_DIR/r2-judge-1.json" "$BJ_PROV_DIR/r2-mapping.json"
+BJ_FUT_RC=0
+BJ_FUT_OUT=$(node "$REPO_ROOT/scripts/blind-judge.mjs" tally "$BJ_PROV_DIR/r2-mapping.json" \
+  --votes-dir "$BJ_PROV_DIR" --round 2 --expected-judges 3 --require-provenance 2>&1) || BJ_FUT_RC=$?
+[[ "$BJ_FUT_RC" -ne 0 ]] && assert_contains 'future recorded_at' "$BJ_FUT_OUT" "blind-judge.mjs rejects fabricated future recorded_at" || fail "future recorded_at should fail"
+
+# 22. Unified holdout ledger across discover (--strict) and staged research (stage complete --holdout-id)
+printf '\n--- 22. Unified holdout ledger across discover & staged research ---\n'
+R_HL22="$TMP_ROOT/repo_hl22"
+init_test_repo "$R_HL22"
+
+# discover first open succeeds with SINGLE_SHOT_SEALED
+HL_D1=$(cd "$R_HL22" && node "$RSI_GATE" holdout record --holdout-id full9 --run-dir autoresearch/discover-r1 --source discover --metric 0.24 --ok true --strict)
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (!d.ok || d.opens_count !== 1 || d.degraded !== false || d.seal_status !== "SINGLE_SHOT_SEALED") process.exit(1);
+if (d.entry.history[0].source !== "discover") process.exit(2);
+' "$HL_D1" && pass "holdout record --source discover --strict succeeds on 1st open as SINGLE_SHOT_SEALED" || fail "discover 1st holdout record failed ($HL_D1)"
+
+# discover second open with --strict fails closed without --ack-degraded-holdout
+HL_D2_RC=0
+HL_D2_OUT=$(cd "$R_HL22" && node "$RSI_GATE" holdout record --holdout-id full9 --run-dir autoresearch/discover-r2 --source discover --metric 0.25 --ok true --strict 2>&1) || HL_D2_RC=$?
+[[ "$HL_D2_RC" -ne 0 ]] && assert_contains 'holdout_budget_exhausted' "$HL_D2_OUT" "holdout record --strict blocks silent 2nd open without --ack-degraded-holdout" || fail "discover 2nd strict open should fail"
+
+# staged research G2 stage complete with --holdout-id core20: Track 1 succeeds, Track 2 blocks without --ack-degraded-holdout, Track 2 with --ack succeeds as DEGRADED_REUSED
+for trk in s1 s2; do
+  (cd "$R_HL22" && node "$RSI_GATE" stage register --run-dir "autoresearch/research-$trk" --stage-id G0_prep --hypothesis "g0" --axis data --pass-criteria "ok" --kill-criteria "bad" >/dev/null)
+  (cd "$R_HL22" && node "$RSI_GATE" stage complete --run-dir "autoresearch/research-$trk" --stage-id G0_prep --outcome PASS --evidence "ok" >/dev/null)
+  (cd "$R_HL22" && node "$RSI_GATE" stage register --run-dir "autoresearch/research-$trk" --stage-id G1_dev --hypothesis "g1" --axis model --pass-criteria "ok" --kill-criteria "bad" >/dev/null)
+  (cd "$R_HL22" && node "$RSI_GATE" stage complete --run-dir "autoresearch/research-$trk" --stage-id G1_dev --outcome PASS --evidence "ok" >/dev/null)
+  (cd "$R_HL22" && node "$RSI_GATE" stage register --run-dir "autoresearch/research-$trk" --stage-id G2_holdout --hypothesis "g2" --axis model --pass-criteria "ok" --kill-criteria "bad" >/dev/null)
+done
+
+STG_G2_1=$(cd "$R_HL22" && node "$RSI_GATE" stage complete --run-dir autoresearch/research-s1 --stage-id G2_holdout --outcome PASS --evidence "core20=0.42" --holdout-id core20 --holdout-metric 0.42)
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (!d.ok || d.holdout_ledger?.opens_count !== 1 || d.holdout_ledger?.seal_status !== "SINGLE_SHOT_SEALED") process.exit(1);
+' "$STG_G2_1" && pass "stage complete G2 --holdout-id records 1st open atomically as SINGLE_SHOT_SEALED" || fail "stage G2 1st holdout failed ($STG_G2_1)"
+
+STG_G2_2_RC=0
+STG_G2_2_OUT=$(cd "$R_HL22" && node "$RSI_GATE" stage complete --run-dir autoresearch/research-s2 --stage-id G2_holdout --outcome PASS --evidence "core20=0.40" --holdout-id core20 --holdout-metric 0.40 2>&1) || STG_G2_2_RC=$?
+[[ "$STG_G2_2_RC" -ne 0 ]] && assert_contains 'Holdout budget exhausted' "$STG_G2_2_OUT" "stage complete G2 --holdout-id blocks silent 2nd track open" || fail "stage G2 2nd open should block"
+
+STG_G2_2_ACK=$(cd "$R_HL22" && node "$RSI_GATE" stage complete --run-dir autoresearch/research-s2 --stage-id G2_holdout --outcome PASS --evidence "core20=0.40" --holdout-id core20 --holdout-metric 0.40 --ack-degraded-holdout)
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (!d.ok || d.holdout_ledger?.opens_count !== 2 || d.holdout_ledger?.degraded !== true || d.holdout_ledger?.seal_status !== "DEGRADED_REUSED") process.exit(1);
+if (!Array.isArray(d.warnings) || !d.warnings.some(w => w.includes("adaptive_holdout_reuse"))) process.exit(2);
+' "$STG_G2_2_ACK" && pass "stage complete G2 --ack-degraded-holdout records DEGRADED_REUSED and emits adaptive_holdout_reuse warning" || fail "stage G2 ack failed ($STG_G2_2_ACK)"
+
+# 23. GUARD Batch 1: Soft-HURT gate, Directional Regret routing, Streaks, amend epoch reset & pending_items_tx
+printf '\n--- 23. GUARD Batch 1: Soft-HURT, Regret Routing, Streaks & Whole-Tx Recovery ---\n'
+
+R_G23="$TMP_ROOT/repo_guard23"
+init_test_repo "$R_G23"
+mkdir -p "$R_G23/src" "$R_G23/eval"
+cat > "$R_G23/src/cfg.json" <<'JSON'
+{"mode":"base"}
+JSON
+cat > "$R_G23/eval/verify.mjs" <<'JS'
+import fs from 'node:fs';
+const cfg = JSON.parse(fs.readFileSync('src/cfg.json', 'utf8'));
+const cases = {
+  base:        { m: 0.50, items: [
+    { id: 'c1', cluster_id: 'a', score: 0.5, passed: false },
+    { id: 'c2', cluster_id: 'a', score: 0.5, passed: false },
+    { id: 'c3', cluster_id: 'b', score: 1.0, passed: true },
+    { id: 'c4', cluster_id: 'b', score: 0.8, passed: true },
+  ]},
+  good_gain:   { m: 0.70, items: [
+    { id: 'c1', cluster_id: 'a', score: 0.9, passed: true },
+    { id: 'c2', cluster_id: 'a', score: 0.9, passed: true },
+    { id: 'c3', cluster_id: 'b', score: 1.0, passed: true },
+    { id: 'c4', cluster_id: 'b', score: 0.6, passed: false },
+  ]},
+  one_for_one: { m: 0.55, items: [
+    { id: 'c1', cluster_id: 'a', score: 0.8, passed: true },
+    { id: 'c2', cluster_id: 'a', score: 0.5, passed: false },
+    { id: 'c3', cluster_id: 'b', score: 1.0, passed: true },
+    { id: 'c4', cluster_id: 'b', score: 0.5, passed: false },
+  ]},
+  exact_two_to_one: { m: 0.60, items: [
+    { id: 'c1', cluster_id: 'a', score: 0.7, passed: true },
+    { id: 'c2', cluster_id: 'a', score: 0.7, passed: true },
+    { id: 'c3', cluster_id: 'b', score: 1.0, passed: true },
+    { id: 'c4', cluster_id: 'b', score: 0.6, passed: false },
+  ]},
+  hc_zero_hurt: { m: 0.55, items: [
+    { id: 'c1', cluster_id: 'a', score: 0.6, passed: true },
+    { id: 'c2', cluster_id: 'a', score: 0.5, passed: false },
+    { id: 'c3', cluster_id: 'b', score: 1.0, passed: true, high_cost_error: true },
+    { id: 'c4', cluster_id: 'b', score: 0.8, passed: true },
+  ]},
+  contra_noise: { m: 0.65, items: [
+    { id: 'c1', cluster_id: 'a', score: 0.9, passed: true },
+    { id: 'c2', cluster_id: 'a', score: 0.55, passed: false },
+    { id: 'c3', cluster_id: 'b', score: 1.2, passed: false },
+    { id: 'c4', cluster_id: 'b', score: 0.6, passed: true },
+  ]},
+  mastered_2:  { m: 0.75, items: [
+    { id: 'c1', cluster_id: 'a', score: 1.0, passed: true },
+    { id: 'c2', cluster_id: 'a', score: 1.0, passed: true },
+    { id: 'c3', cluster_id: 'b', score: 1.0, passed: true },
+    { id: 'c4', cluster_id: 'b', score: 0.7, passed: true },
+  ]},
+  mastered_3:  { m: 0.80, items: [
+    { id: 'c1', cluster_id: 'a', score: 1.0, passed: true },
+    { id: 'c2', cluster_id: 'a', score: 1.0, passed: true },
+    { id: 'c3', cluster_id: 'b', score: 1.0, passed: true },
+    { id: 'c4', cluster_id: 'b', score: 1.0, passed: true },
+  ]},
+  missing_items: { m: 0.99, items: null },
+  empty_items:   { m: 0.99, items: [] },
+  unscoreable:   { m: 0.99, items: [
+    { id: 'c1', score: null, passed: null },
+    { id: 'c2', score: 0.5, passed: false },
+    { id: 'c3', score: 0.8, passed: true },
+    { id: 'c4', score: 0.8, passed: true },
+  ]},
+  over_cap: { m: 0.99, items: Array.from({ length: 10001 }, (_, i) => ({ id: 'x_' + i, score: 1, passed: true })) },
+};
+const row = cases[cfg.mode] || cases.base;
+const out = { metric: row.m, guard_passed: true };
+if (row.items !== null) out.diagnostics = { item_scores: row.items };
+console.log(JSON.stringify(out));
+JS
+(cd "$R_G23" && git add -A && git commit -qm "add guard23 fixtures")
+
+# 23a. Reject --soft-hurt-mode off combined with Soft-HURT --guard-metric (exit 64)
+SH_OFF_RC=0
+SH_OFF_OUT=$(cd "$R_G23" && node "$RSI_GATE" init --run-dir autoresearch/rsi-bad-off --goal "g" --scope "src/**" --metric m --verify "node eval/verify.mjs" --soft-hurt-mode off --guard-metric "verify.hurt_count <= 1" 2>&1) || SH_OFF_RC=$?
+[[ "$SH_OFF_RC" -eq 64 ]] && pass "init rejects --soft-hurt-mode off + Soft-HURT guard-metric (exit 64)" || fail "init off+guard should exit 64 (rc=$SH_OFF_RC out=$SH_OFF_OUT)"
+
+# 23b. Reject override flags on evaluate (exit 64)
+(cd "$R_G23" && node "$RSI_GATE" init --run-dir autoresearch/rsi-sh --goal "soft-hurt enforce test" --scope "src/**" --metric m --verify "node eval/verify.mjs" --soft-hurt-mode enforce --soft-hurt-repair-max 0 --soft-hurt-scale "0,1" --guard-metric "verify.hurt_count <= 2" --no-fork >/dev/null)
+SH_OV_RC=0
+(cd "$R_G23" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-sh/rsi-manifest.json --iteration 1 --soft-hurt-mode off >/dev/null 2>&1) || SH_OV_RC=$?
+[[ "$SH_OV_RC" -eq 64 ]] && pass "evaluate rejects --soft-hurt-mode override flag (exit 64)" || fail "evaluate override should exit 64 (rc=$SH_OV_RC)"
+
+# 23c. Baseline zero-seeds all 7 verify.* Soft-HURT metrics and pins rubric_epoch=1 + regret-streaks.json
+SH_BASE=$(cd "$R_G23" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-sh/rsi-manifest.json --baseline)
+node -e '
+const d = JSON.parse(process.argv[1]);
+const gm = d.guard_metrics || {};
+for (const k of ["hurt_count","gain_count","flip_only_hurt_count","contradictory_flip_count","soft_hurt_penalty","soft_hurt_gross_gain","soft_hurt_net_gain"]) {
+  if (gm["verify." + k] !== 0) throw new Error("missing baseline zero seed: verify." + k + "=" + gm["verify." + k]);
+}
+' "$SH_BASE" && pass "baseline zero-seeds all 7 verify.* Soft-HURT metrics" || fail "baseline zero-seed failed ($SH_BASE)"
+
+# 23d. 1-for-1 trade-off rejected as soft-hurt-fail; rejected regret digest exposes hurt item without mutating streaks
+printf '{"mode":"one_for_one"}\n' > "$R_G23/src/cfg.json"
+SH_11=$(cd "$R_G23" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-sh/rsi-manifest.json --iteration 1 --description "1-for-1")
+node -e '
+const fs = require("fs");
+const d = JSON.parse(process.argv[1]);
+if (d.status !== "soft-hurt-fail" || d.stage !== "soft-hurt-gate" || d.reason !== "soft-hurt-net-gain") process.exit(1);
+if (d.guard_metrics["verify.hurt_count"] !== 1 || d.guard_metrics["verify.gain_count"] !== 1) process.exit(2);
+const m = JSON.parse(fs.readFileSync(process.argv[2] + "/autoresearch/rsi-sh/rsi-manifest.json", "utf8"));
+if (!m.last_rejected_items_sha || !m.last_rejected_base_sha) process.exit(3);
+const rd = JSON.parse(fs.readFileSync(process.argv[2] + "/autoresearch/rsi-sh/regret-digest.json", "utf8"));
+if (rd.source !== "rejected" || rd.counts.regressed !== 1 || rd.regressed[0].id !== "c4" || rd.regressed[0].h !== 1) process.exit(4);
+const st = JSON.parse(fs.readFileSync(process.argv[2] + "/autoresearch/rsi-sh/regret-streaks.json", "utf8"));
+if (st.items.c3.streak !== 1 || st.items.c3.pinned !== false) process.exit(5);
+' "$SH_11" "$R_G23" && pass "enforce rejects 1-for-1 as soft-hurt-fail, sets rejected flipDown h=1, and leaves streaks untouched" || fail "1-for-1 failed ($SH_11)"
+
+# 23e. Exact 2-for-1 tie blocked by strict GrossGain > 2*Hurt + EPS
+printf '{"mode":"exact_two_to_one"}\n' > "$R_G23/src/cfg.json"
+SH_21=$(cd "$R_G23" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-sh/rsi-manifest.json --iteration 2 --description "exact 2:1 tie")
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.status !== "soft-hurt-fail" || d.reason !== "soft-hurt-net-gain") process.exit(1);
+const dec = d.soft_hurt.decomposition;
+if (Math.abs(dec.gross_gain - 2 * dec.hurt) > 1e-9) process.exit(2);
+' "$SH_21" && pass "enforce blocks exact 2-for-1 tie via strict GrossGain > 2*Hurt + EPS" || fail "2-for-1 tie failed ($SH_21)"
+
+# 23f. Unconditional high_cost_flip_count === 0 even when |Q-| === 0 (or non-repairable guard-fail)
+printf '{"mode":"hc_zero_hurt"}\n' > "$R_G23/src/cfg.json"
+SH_HC=$(cd "$R_G23" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-sh/rsi-manifest.json --iteration 3 --description "high-cost flip")
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.status !== "guard-fail" || d.stage !== "soft-hurt-gate" || d.reason !== "high-cost-flip") process.exit(1);
+' "$SH_HC" && pass "enforce rejects high_cost_flip as non-repairable guard-fail" || fail "hc_zero_hurt failed ($SH_HC)"
+
+# 23g. Item cap exceeded (>10000) fails closed in enforce
+printf '{"mode":"over_cap"}\n' > "$R_G23/src/cfg.json"
+SH_CAP=$(cd "$R_G23" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-sh/rsi-manifest.json --iteration 4 --description "over cap")
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (d.status !== "guard-fail" || d.reason !== "item-cap-exceeded") process.exit(1);
+' "$SH_CAP" && pass "enforce fails closed on >10000 items with item-cap-exceeded" || fail "over_cap failed ($SH_CAP)"
+
+# 23h. High-gain low-hurt passes Soft-HURT (GrossGain = 0.20 > 2*0.05 = 0.10), promotes & shifts prev_incumbent_items
+printf '{"mode":"good_gain"}\n' > "$R_G23/src/cfg.json"
+SH_GOOD=$(cd "$R_G23" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-sh/rsi-manifest.json --iteration 5 --description "good gain")
+node -e '
+const fs = require("fs");
+const d = JSON.parse(process.argv[1]);
+if (d.status !== "keep") process.exit(1);
+const dec = d.soft_hurt.decomposition;
+const recon = dec.gross_gain - dec.hurt + dec.noise_net + dec.contra_net;
+if (Math.abs(recon - dec.net_gain) > 1e-9) process.exit(2);
+const m = JSON.parse(fs.readFileSync(process.argv[2] + "/autoresearch/rsi-sh/rsi-manifest.json", "utf8"));
+if (!m.prev_incumbent_items_sha || m.last_rejected_base_sha !== null) process.exit(3);
+const st = JSON.parse(fs.readFileSync(process.argv[2] + "/autoresearch/rsi-sh/regret-streaks.json", "utf8"));
+if (st.items.c3.streak !== 2 || st.items.c3.pinned !== true) process.exit(4);
+' "$SH_GOOD" "$R_G23" && pass "high-gain low-hurt keeps, satisfies 4-way identity, and shifts prev_incumbent_items_sha" || fail "good_gain failed ($SH_GOOD)"
+
+# 23i. Consecutive keep promotions pin Mastered items (streak >= 2)
+printf '{"mode":"mastered_2"}\n' > "$R_G23/src/cfg.json"
+SH_M2=$(cd "$R_G23" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-sh/rsi-manifest.json --iteration 6 --description "m2")
+printf '{"mode":"mastered_3"}\n' > "$R_G23/src/cfg.json"
+SH_M3=$(cd "$R_G23" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-sh/rsi-manifest.json --iteration 7 --description "m3")
+node -e '
+const fs = require("fs");
+const d2 = JSON.parse(process.argv[1]);
+const d3 = JSON.parse(process.argv[2]);
+if (d2.status !== "keep" || d3.status !== "keep") process.exit(1);
+const st = JSON.parse(fs.readFileSync(process.argv[3] + "/autoresearch/rsi-sh/regret-streaks.json", "utf8"));
+if (st.items.c1.streak !== 2 || st.items.c1.pinned !== true) process.exit(2);
+if (st.items.c4.streak !== 1 || st.items.c4.pinned !== false) process.exit(3);
+const rd = JSON.parse(fs.readFileSync(process.argv[3] + "/autoresearch/rsi-sh/regret-digest.json", "utf8"));
+if (rd.counts.mastered !== 4 || rd.counts.pinned < 3) process.exit(4);
+' "$SH_M2" "$SH_M3" "$R_G23" && pass "keep-only streaks pin items at streak >= 2" || fail "mastered streaks failed ($SH_M2 | $SH_M3)"
+
+# 23j. regret show + critic-packet regret_summary
+REG_MD=$(cd "$R_G23" && node "$RSI_GATE" regret show --manifest autoresearch/rsi-sh/rsi-manifest.json --format md)
+assert_contains 'Mastered' "$REG_MD" "regret show --format md renders Mastered partition"
+CP_G23=$(cd "$R_G23" && node "$RSI_GATE" critic-packet --manifest autoresearch/rsi-sh/rsi-manifest.json)
+node -e '
+const d = JSON.parse(process.argv[1]);
+if (!d.regret_summary || d.regret_summary.counts.mastered !== 4) process.exit(1);
+if (JSON.stringify(d.regret_summary).length > 800) process.exit(2);
+' "$CP_G23" && pass "critic-packet includes bounded regret_summary (<= 800 chars)" || fail "critic-packet regret_summary failed ($CP_G23)"
+
+# 23k. Enforce baseline rejects missing / empty / unscoreable items
+(cd "$R_G23" && node "$RSI_GATE" init --run-dir autoresearch/rsi-sh-badbase --goal "bad base" --scope "src/**" --metric m --verify "node eval/verify.mjs" --soft-hurt-mode enforce --no-fork >/dev/null)
+printf '{"mode":"unscoreable"}\n' > "$R_G23/src/cfg.json"
+SH_BB_RC=0
+SH_BB=$(cd "$R_G23" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-sh-badbase/rsi-manifest.json --baseline 2>&1) || SH_BB_RC=$?
+[[ "$SH_BB_RC" -ne 0 ]] && assert_contains 'soft-hurt-baseline-unpinned' "$SH_BB" "enforce baseline rejects unscoreable items" || fail "unscoreable baseline should fail ($SH_BB)"
+rm -rf "$R_G23/autoresearch/rsi-sh-badbase"
+(cd "$R_G23" && git checkout -- src/cfg.json)
+
+# 23l. Pure 4-way identity with noise_floor > 0 + contradictory flip (contra_noise vs base)
+R_G23_N="$TMP_ROOT/repo_guard23_noise"
+init_test_repo "$R_G23_N"
+mkdir -p "$R_G23_N/src" "$R_G23_N/eval"
+cp "$R_G23/eval/verify.mjs" "$R_G23_N/eval/verify.mjs"
+printf '{"mode":"base"}\n' > "$R_G23_N/src/cfg.json"
+(cd "$R_G23_N" && git add -A && git commit -qm "noise fixture")
+(cd "$R_G23_N" && node "$RSI_GATE" init --run-dir autoresearch/rsi-nf --goal "noise floor" --scope "src/**" --metric m --verify "node eval/verify.mjs" --soft-hurt-mode observe --soft-hurt-noise-floor 0.1 --no-fork >/dev/null)
+(cd "$R_G23_N" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-nf/rsi-manifest.json --baseline >/dev/null)
+printf '{"mode":"contra_noise"}\n' > "$R_G23_N/src/cfg.json"
+SH_NF=$(cd "$R_G23_N" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-nf/rsi-manifest.json --iteration 1 --description "contra+noise")
+node -e '
+const d = JSON.parse(process.argv[1]);
+const dec = d.soft_hurt.decomposition;
+const gm = d.guard_metrics;
+if (gm["verify.flip_only_hurt_count"] < 1 || gm["verify.contradictory_flip_count"] < 1) process.exit(1);
+if (dec.contra_net <= 0 || dec.noise_net === 0) process.exit(2);
+const recon = dec.gross_gain - dec.hurt + dec.noise_net + dec.contra_net;
+if (Math.abs(recon - dec.net_gain) > 1e-9) process.exit(3);
+' "$SH_NF" && pass "4-way Soft-HURT decomposition identity holds with noise_floor > 0 and contradictory flips" || fail "contra_noise failed ($SH_NF)"
+
+# 23m. Unbounded continuous item_scores (0.95 -> 0.50, both passed:true) yields obey=null (never Mastered/Unsolved Gap)
+R_G23_U="$TMP_ROOT/repo_guard23_unb"
+init_test_repo "$R_G23_U"
+mkdir -p "$R_G23_U/src" "$R_G23_U/eval"
+printf '{"v":1}\n' > "$R_G23_U/src/cfg.json"
+cat > "$R_G23_U/eval/verify.mjs" <<'JS'
+import fs from 'node:fs';
+const v = JSON.parse(fs.readFileSync('src/cfg.json', 'utf8')).v;
+if (v === 1) {
+  console.log(JSON.stringify({ metric: 1.0, guard_passed: true, diagnostics: { item_scores: [
+    { id: 'u1', score: 0.95, passed: true },
+    { id: 'u2', score: 2.0, passed: true },
+  ]}}));
+} else {
+  console.log(JSON.stringify({ metric: 1.2, guard_passed: true, diagnostics: { item_scores: [
+    { id: 'u1', score: 0.50, passed: true },
+    { id: 'u2', score: 3.0, passed: true },
+  ]}}));
+}
+JS
+(cd "$R_G23_U" && git add -A && git commit -qm "unbounded fixture")
+(cd "$R_G23_U" && node "$RSI_GATE" init --run-dir autoresearch/rsi-unb --goal "unbounded" --scope "src/**" --metric m --verify "node eval/verify.mjs" --soft-hurt-mode observe --no-fork >/dev/null)
+(cd "$R_G23_U" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-unb/rsi-manifest.json --baseline >/dev/null)
+printf '{"v":2}\n' > "$R_G23_U/src/cfg.json"
+(cd "$R_G23_U" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-unb/rsi-manifest.json --iteration 1 --description "unbounded step" >/dev/null)
+node -e '
+const fs = require("fs");
+const rd = JSON.parse(fs.readFileSync(process.argv[1] + "/autoresearch/rsi-unb/regret-digest.json", "utf8"));
+if (rd.counts.mastered !== 0 || rd.counts.unsolved_gap !== 0) process.exit(1);
+if (rd.counts.regressed !== 1 || rd.regressed[0].id !== "u1") process.exit(2);
+if (rd.counts.unbounded_non_regressed !== 1) process.exit(3);
+' "$R_G23_U" && pass "unbounded continuous 0.95->0.50 (both passed:true) routes to Regressed, never Mastered or Unsolved Gap" || fail "unbounded continuous regret failed"
+
+# 23n. 1000-item regret-digest stays <= 1280 chars (<= 320 tok)
+R_G23_K="$TMP_ROOT/repo_guard23_1k"
+init_test_repo "$R_G23_K"
+mkdir -p "$R_G23_K/src" "$R_G23_K/eval"
+printf '{"v":1}\n' > "$R_G23_K/src/cfg.json"
+cat > "$R_G23_K/eval/verify.mjs" <<'JS'
+const items = Array.from({ length: 1000 }, (_, i) => ({
+  id: `suite_very_long_test_identifier_prefix_${i % 20}_${String(i).padStart(4, '0')}`,
+  passed: i % 3 === 0,
+  score: i % 3 === 0 ? 1 : 0,
+}));
+console.log(JSON.stringify({ metric: 0.33, guard_passed: true, diagnostics: { item_scores: items } }));
+JS
+(cd "$R_G23_K" && git add -A && git commit -qm "1k fixture")
+(cd "$R_G23_K" && node "$RSI_GATE" init --run-dir autoresearch/rsi-1k --goal "1k budget" --scope "src/**" --metric m --verify "node eval/verify.mjs" --soft-hurt-scale "0,1" --no-fork >/dev/null)
+(cd "$R_G23_K" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-1k/rsi-manifest.json --baseline >/dev/null)
+node -e '
+const fs = require("fs");
+const raw = fs.readFileSync(process.argv[1] + "/autoresearch/rsi-1k/regret-digest.json", "utf8").trim();
+if (raw.length > 1280) throw new Error("digest too large: " + raw.length);
+const d = JSON.parse(raw);
+if (d.counts.total !== 1000) throw new Error("unexpected total: " + d.counts.total);
+' "$R_G23_K" && pass "1000-item regret-digest.json stays within <= 1280 chars (<= 320 tok)" || fail "1000-item digest exceeded budget"
+
+# 23o. cmdAmend fails closed under enforce when verifier drops items (without verify.hurt_count guard shadowing); valid amend bumps rubric_epoch & clears stale snapshots
+R_G23_AM="$TMP_ROOT/repo_guard23_amend"
+init_test_repo "$R_G23_AM"
+mkdir -p "$R_G23_AM/src" "$R_G23_AM/eval"
+printf '{"mode":"base"}\n' > "$R_G23_AM/src/cfg.json"
+cp "$R_G23/eval/verify.mjs" "$R_G23_AM/eval/verify.mjs"
+(cd "$R_G23_AM" && git add -A && git commit -qm "amend unpinned fixture")
+(cd "$R_G23_AM" && node "$RSI_GATE" init --run-dir autoresearch/rsi-sh-amend-unp --goal "amend unpinned" --scope "src/**" --metric m --verify "node eval/verify.mjs" --soft-hurt-mode enforce --soft-hurt-scale "0,1" --no-fork >/dev/null)
+(cd "$R_G23_AM" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-sh-amend-unp/rsi-manifest.json --baseline >/dev/null)
+(cd "$R_G23_AM" && node "$RSI_GATE" amend request --manifest autoresearch/rsi-sh-amend-unp/rsi-manifest.json --target eval/verify.mjs --evidence "drop items test" --impact "test" >/dev/null)
+node -e '
+const fs = require("fs");
+const fp = process.argv[1] + "/eval/verify.mjs";
+fs.writeFileSync(fp, "console.log(JSON.stringify({metric:0.9,guard_passed:true}));\n");
+' "$R_G23_AM"
+AM_UNP_RC=0
+AM_UNP=$(cd "$R_G23_AM" && node "$RSI_GATE" amend apply --manifest autoresearch/rsi-sh-amend-unp/rsi-manifest.json --id A-001 --reason "drop items" 2>&1) || AM_UNP_RC=$?
+[[ "$AM_UNP_RC" -ne 0 ]] && assert_contains 'amend-soft-hurt-unpinned' "$AM_UNP" "amend apply fails closed when enforce loses item_scores" || fail "amend unpinned should fail ($AM_UNP)"
+(cd "$R_G23" && node "$RSI_GATE" amend request --manifest autoresearch/rsi-sh/rsi-manifest.json --target eval/verify.mjs --evidence "calibrate" --impact "test" >/dev/null)
+node -e '
+const fs = require("fs");
+const fp = process.argv[1] + "/eval/verify.mjs";
+fs.writeFileSync(fp, fs.readFileSync(fp, "utf8") + "\n// calibrated\n");
+' "$R_G23"
+AM_OK=$(cd "$R_G23" && node "$RSI_GATE" amend apply --manifest autoresearch/rsi-sh/rsi-manifest.json --id A-001 --reason "calibrated")
+node -e '
+const fs = require("fs");
+const d = JSON.parse(process.argv[1]);
+if (!d.ok || d.amendment.rubric_epoch !== 2) process.exit(1);
+const rd = process.argv[2] + "/autoresearch/rsi-sh";
+const m = JSON.parse(fs.readFileSync(rd + "/rsi-manifest.json", "utf8"));
+if (m.rubric_epoch !== 2 || m.prev_incumbent_items_sha !== null || m.last_rejected_items_sha !== null) process.exit(2);
+if (fs.existsSync(rd + "/prev_incumbent_items.json") || fs.existsSync(rd + "/last_rejected_items.json")) process.exit(3);
+const dg = JSON.parse(fs.readFileSync(rd + "/regret-digest.json", "utf8"));
+if (dg.rubric_epoch !== 2 || dg.note !== "reset-after-amend") process.exit(4);
+' "$AM_OK" "$R_G23" && pass "valid amend apply bumps rubric_epoch=2, clears prev/rejected snapshots, and resets regret digest" || fail "amend epoch reset failed ($AM_OK)"
+
+# 23p. pending_items_tx recovery: verifyManifestHashes flags unrecovered tx, recover rolls back all-PREV, rolls forward partial-NEXT, handles UNCHANGED, and fails closed on TAMPERED
+node -e '
+const fs = require("fs");
+const path = require("path");
+const crypto = require("crypto");
+const sha = (s) => crypto.createHash("sha256").update(s).digest("hex");
+const rd = process.argv[1] + "/autoresearch/rsi-sh";
+const mp = rd + "/rsi-manifest.json";
+const m = JSON.parse(fs.readFileSync(mp, "utf8"));
+const incPath = rd + "/incumbent_items.json";
+const strPath = rd + "/regret-streaks.json";
+const origInc = fs.readFileSync(incPath);
+const origStr = fs.readFileSync(strPath);
+const newInc = Buffer.from(JSON.stringify([{ id: "c1", score: 1, passed: true }]) + "\n");
+fs.writeFileSync(incPath + ".next", newInc);
+m.pending_items_tx = { created_at: new Date().toISOString(), files: {
+  incumbent_items_sha: { rel: m.run_dir + "/incumbent_items.json", prev_sha: m.incumbent_items_sha, next_sha: sha(newInc) },
+  regret_streaks_sha: { rel: m.run_dir + "/regret-streaks.json", prev_sha: m.regret_streaks_sha, next_sha: m.regret_streaks_sha },
+}};
+fs.writeFileSync(mp, JSON.stringify(m, null, 2) + "\n");
+' "$R_G23"
+CP_TX=$(cd "$R_G23" && node "$RSI_GATE" critic-packet --manifest autoresearch/rsi-sh/rsi-manifest.json)
+assert_contains 'pending-tx-unrecovered' "$CP_TX" "verifyManifestHashes flags unrecovered pending_items_tx"
+# Trigger rollback via worktree-clean (actually any recovering subcmd like worktree-sync --all or finalize)
+(cd "$R_G23" && node "$RSI_GATE" worktree-sync --manifest autoresearch/rsi-sh/rsi-manifest.json --all >/dev/null)
+node -e '
+const fs = require("fs");
+const rd = process.argv[1] + "/autoresearch/rsi-sh";
+const m = JSON.parse(fs.readFileSync(rd + "/rsi-manifest.json", "utf8"));
+if (m.pending_items_tx !== null || fs.existsSync(rd + "/incumbent_items.json.next")) process.exit(1);
+' "$R_G23" && pass "recoverPendingItemsTx rolls back all-PREV tx (with UNCHANGED entry) cleanly" || fail "tx rollback failed"
+
+# Partial-NEXT roll-forward test
+node -e '
+const fs = require("fs");
+const crypto = require("crypto");
+const sha = (s) => crypto.createHash("sha256").update(s).digest("hex");
+const rd = process.argv[1] + "/autoresearch/rsi-sh";
+const mp = rd + "/rsi-manifest.json";
+const m = JSON.parse(fs.readFileSync(mp, "utf8"));
+const incPath = rd + "/incumbent_items.json";
+const prevPath = rd + "/prev_incumbent_items.json";
+const oldInc = fs.readFileSync(incPath);
+const newInc = Buffer.from(oldInc.toString("utf8").trim() + "\n");
+const newPrev = oldInc;
+fs.writeFileSync(prevPath + ".next", newPrev);
+// simulate step 4 having already renamed incumbent_items.json.next (same bytes -> different trailing space so distinct SHA)
+const newInc2 = Buffer.from(" " + oldInc.toString("utf8"));
+fs.writeFileSync(incPath, newInc2);
+m.pending_items_tx = { created_at: new Date().toISOString(), files: {
+  incumbent_items_sha: { rel: m.run_dir + "/incumbent_items.json", prev_sha: m.incumbent_items_sha, next_sha: sha(newInc2) },
+  prev_incumbent_items_sha: { rel: m.run_dir + "/prev_incumbent_items.json", prev_sha: null, next_sha: sha(newPrev) },
+}};
+fs.writeFileSync(mp, JSON.stringify(m, null, 2) + "\n");
+' "$R_G23"
+(cd "$R_G23" && node "$RSI_GATE" worktree-sync --manifest autoresearch/rsi-sh/rsi-manifest.json --all >/dev/null)
+node -e '
+const fs = require("fs");
+const rd = process.argv[1] + "/autoresearch/rsi-sh";
+const m = JSON.parse(fs.readFileSync(rd + "/rsi-manifest.json", "utf8"));
+if (m.pending_items_tx !== null || !m.prev_incumbent_items_sha || !fs.existsSync(rd + "/prev_incumbent_items.json")) process.exit(1);
+' "$R_G23" && pass "recoverPendingItemsTx rolls forward partial-NEXT tx atomically" || fail "tx roll-forward failed"
+
+# TAMPERED tx fails closed
+node -e '
+const fs = require("fs");
+const rd = process.argv[1] + "/autoresearch/rsi-sh";
+const mp = rd + "/rsi-manifest.json";
+const m = JSON.parse(fs.readFileSync(mp, "utf8"));
+m.pending_items_tx = { created_at: new Date().toISOString(), files: {
+  incumbent_items_sha: { rel: m.run_dir + "/incumbent_items.json", prev_sha: "dead", next_sha: "beef" },
+}};
+fs.writeFileSync(mp, JSON.stringify(m, null, 2) + "\n");
+' "$R_G23"
+TX_BAD_RC=0
+TX_BAD=$(cd "$R_G23" && node "$RSI_GATE" worktree-sync --manifest autoresearch/rsi-sh/rsi-manifest.json --all 2>&1) || TX_BAD_RC=$?
+[[ "$TX_BAD_RC" -ne 0 ]] && assert_contains 'tx-tampered' "$TX_BAD" "recoverPendingItemsTx fails closed on TAMPERED entry" || fail "tampered tx should fail ($TX_BAD)"
+
+# ============================================================================
+# Section 24: Batch 2 — 1-shot scoped Soft-HURT repair, CAS, worktree/amend/finalize guards
+# ============================================================================
+printf '\n--- Section 24: Batch 2 Scoped Repair & Locking ---\n'
+
+R_G24="$TMP_ROOT/repo_guard24"
+init_test_repo "$R_G24"
+mkdir -p "$R_G24/src" "$R_G24/eval"
+cat > "$R_G24/eval/verify.mjs" <<'EOF'
+import fs from 'node:fs';
+import path from 'node:path';
+const cfg = JSON.parse(fs.readFileSync('src/cfg.json', 'utf8'));
+const mode = cfg.mode || 'base';
+const scores = {
+  base:     { c1: 0.2, c2: 0.8, c3: 0.8, c4: 0.8 },
+  loc_hurt: { c1: 0.8, c2: 0.6, c3: 0.8, c4: 0.8 },
+  win_all:  { c1: 0.9, c2: 0.9, c3: 0.8, c4: 0.8 },
+};
+// Optional side-effect hook for CAS lease-lost test (runs only when trigger file exists)
+const trigPath = path.resolve('autoresearch/rsi-r24/cas-trigger.json');
+if (fs.existsSync(trigPath)) {
+  const trig = JSON.parse(fs.readFileSync(trigPath, 'utf8'));
+  fs.unlinkSync(trigPath);
+  if (trig.action === 'invalidate_token') {
+    const tp = path.resolve('autoresearch/rsi-r24/repairs', trig.token + '.json');
+    const td = JSON.parse(fs.readFileSync(tp, 'utf8'));
+    td.status = 'invalidated_amend';
+    fs.writeFileSync(tp, JSON.stringify(td, null, 2) + '\n');
+  }
+}
+const s = scores[mode] || scores.base;
+const vals = Object.values(s);
+const metric = Number((vals.reduce((a, b) => a + b, 0) / vals.length).toFixed(6));
+const item_scores = Object.entries(s).map(([id, score]) => ({ id, score, passed: score >= 0.7 }));
+console.log(JSON.stringify({ metric, guard_passed: true, diagnostics: { mode, tag: cfg.note || 'default', item_scores } }));
+EOF
+printf '{"mode":"base"}\n' > "$R_G24/src/cfg.json"
+printf 'keep-or-delete\n' > "$R_G24/src/delme.txt"
+(cd "$R_G24" && git add -A && git commit -qm "section 24 fixture")
+(cd "$R_G24" && node "$RSI_GATE" init --run-dir autoresearch/rsi-r24 --goal "repair test" --scope "src/**" --metric m --direction higher_is_better --verify "node eval/verify.mjs" --soft-hurt-mode enforce --soft-hurt-max-count 2 --soft-hurt-margin 0.12 --soft-hurt-repair-max 2 --soft-hurt-scale 0,1 --no-fork >/dev/null)
+(cd "$R_G24" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r24/rsi-manifest.json --baseline >/dev/null)
+
+# 24a. Localized Soft-HURT with untracked + binary + deleted scoped files -> repair-requested
+printf '{"mode":"loc_hurt"}\n' > "$R_G24/src/cfg.json"
+printf 'hello-untracked\n' > "$R_G24/src/new_untracked.txt"
+node -e 'require("fs").writeFileSync(process.argv[1], Buffer.from([0x00, 0x01, 0x02, 0xff, 0x41, 0x00]))' "$R_G24/src/blob.bin"
+rm -f "$R_G24/src/delme.txt"
+SIM_BEFORE=$(cat "$R_G24/autoresearch/rsi-r24/sim-memory.json")
+STR_BEFORE=$(cat "$R_G24/autoresearch/rsi-r24/regret-streaks.json")
+REP1_JSON=$(cd "$R_G24" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r24/rsi-manifest.json --iteration 1 --description "loc hurt")
+REP1_TOK=$(node -e '
+const fs = require("fs");
+const d = JSON.parse(process.argv[1]);
+if (d.status !== "repair-requested" || !d.repair_token) process.exit(1);
+if (!Array.isArray(d.hurt_items) || d.hurt_items.length !== 1) process.exit(2);
+const r = process.argv[2];
+if (fs.existsSync(r + "/src/new_untracked.txt") || fs.existsSync(r + "/src/blob.bin") || !fs.existsSync(r + "/src/delme.txt")) process.exit(3);
+const tok = JSON.parse(fs.readFileSync(r + "/autoresearch/rsi-r24/repairs/" + d.repair_token + ".json", "utf8"));
+if (tok.status !== "pending" || tok.attempts_left !== 1) process.exit(4);
+for (const f of ["src/cfg.json", "src/new_untracked.txt", "src/blob.bin", "src/delme.txt"]) {
+  if (!tok.changed_files.includes(f)) process.exit(5);
+}
+console.log(d.repair_token);
+' "$REP1_JSON" "$R_G24") && pass "24a: localized Soft-HURT emits repair-requested (untracked+binary+deleted) and rolls back" || fail "24a failed ($REP1_JSON)"
+[[ "$SIM_BEFORE" == "$(cat "$R_G24/autoresearch/rsi-r24/sim-memory.json")" && "$STR_BEFORE" == "$(cat "$R_G24/autoresearch/rsi-r24/regret-streaks.json")" ]] \
+  && grep -q 'repair-requested' "$R_G24/autoresearch/rsi-r24/rsi-results.tsv" \
+  && pass "24a: repair-requested writes TSV row and leaves sim-memory & regret-streaks unchanged" \
+  || fail "24a: sim/streaks or TSV mismatch"
+
+# 24b. repair-checkout reapplies untracked + binary + deleted cleanly and flips attempts_left -> 0
+RC1_JSON=$(cd "$R_G24" && node "$RSI_GATE" repair-checkout --manifest autoresearch/rsi-r24/rsi-manifest.json --token "$REP1_TOK")
+node -e '
+const fs = require("fs");
+const d = JSON.parse(process.argv[1]);
+const r = process.argv[2];
+const tok = process.argv[3];
+if (!d.ok || d.status !== "checked_out") process.exit(1);
+if (!fs.existsSync(r + "/src/new_untracked.txt") || fs.existsSync(r + "/src/delme.txt")) process.exit(2);
+const b = fs.readFileSync(r + "/src/blob.bin");
+const exp = Buffer.from([0x00, 0x01, 0x02, 0xff, 0x41, 0x00]);
+if (!b.equals(exp)) process.exit(3);
+const td = JSON.parse(fs.readFileSync(r + "/autoresearch/rsi-r24/repairs/" + tok + ".json", "utf8"));
+if (td.status !== "checked_out" || td.attempts_left !== 0) process.exit(4);
+' "$RC1_JSON" "$R_G24" "$REP1_TOK" && pass "24b: repair-checkout restores untracked+binary+deleted and consumes attempts_left" || fail "24b failed ($RC1_JSON)"
+
+# 24c. evaluate --repair-of with no edits returns repair-unchanged BEFORE seen-hashes.json, settles exhausted, bumps loop_control
+UNCH_JSON=$(cd "$R_G24" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r24/rsi-manifest.json --iteration 2 --repair-of "$REP1_TOK" --description "no edit")
+node -e '
+const fs = require("fs");
+const d = JSON.parse(process.argv[1]);
+const r = process.argv[2];
+const tok = process.argv[3];
+if (d.status !== "soft-hurt-fail" || d.reason !== "repair-unchanged") process.exit(1);
+const td = JSON.parse(fs.readFileSync(r + "/autoresearch/rsi-r24/repairs/" + tok + ".json", "utf8"));
+if (td.status !== "exhausted" || td.settle_reason !== "repair-unchanged") process.exit(2);
+const m = JSON.parse(fs.readFileSync(r + "/autoresearch/rsi-r24/rsi-manifest.json", "utf8"));
+if ((m.loop_control?.consecutive_non_keep || 0) < 1) process.exit(3);
+' "$UNCH_JSON" "$R_G24" "$REP1_TOK" && pass "24c: repair-unchanged fires before seen-hashes, settles exhausted, bumps loop_control" || fail "24c failed ($UNCH_JSON)"
+
+# 24d. Expanded-file edit during --repair-of keeps strict margin -> soft-hurt-fail (NO second repair token)
+printf '{"mode":"loc_hurt","note":"r2"}\n' > "$R_G24/src/cfg.json"
+REP2_JSON=$(cd "$R_G24" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r24/rsi-manifest.json --iteration 3 --description "loc hurt 2")
+REP2_TOK=$(node -e 'const d = JSON.parse(process.argv[1]); if (d.status !== "repair-requested") process.exit(1); console.log(d.repair_token);' "$REP2_JSON")
+(cd "$R_G24" && node "$RSI_GATE" repair-checkout --manifest autoresearch/rsi-r24/rsi-manifest.json --token "$REP2_TOK" >/dev/null)
+printf 'extra\n' > "$R_G24/src/extra.txt"
+EXP_JSON=$(cd "$R_G24" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r24/rsi-manifest.json --iteration 4 --repair-of "$REP2_TOK" --description "expanded edit")
+node -e '
+const fs = require("fs");
+const d = JSON.parse(process.argv[1]);
+const r = process.argv[2];
+const tok = process.argv[3];
+if (d.status !== "soft-hurt-fail" || d.repair_token) process.exit(1);
+const td = JSON.parse(fs.readFileSync(r + "/autoresearch/rsi-r24/repairs/" + tok + ".json", "utf8"));
+if (td.status !== "exhausted") process.exit(2);
+' "$EXP_JSON" "$R_G24" "$REP2_TOK" && pass "24d: expanded-file repair keeps strict margin and emits no second repair token" || fail "24d failed ($EXP_JSON)"
+
+# 24e. --no-rollback skips repair emission
+printf '{"mode":"loc_hurt","note":"norb"}\n' > "$R_G24/src/cfg.json"
+NORB_JSON=$(cd "$R_G24" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r24/rsi-manifest.json --iteration 5 --no-rollback --description "no rollback")
+node -e 'const d = JSON.parse(process.argv[1]); if (d.status !== "soft-hurt-fail" || d.repair_token) process.exit(1);' "$NORB_JSON" \
+  && pass "24e: --no-rollback skips repair token emission" || fail "24e failed ($NORB_JSON)"
+(cd "$R_G24" && git checkout -- src/cfg.json)
+
+# 24f. Subset edit relaxes margin -> 0 and promotes (keep, token promoted)
+printf '{"mode":"loc_hurt","note":"subseed"}\n' > "$R_G24/src/cfg.json"
+REP3_JSON=$(cd "$R_G24" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r24/rsi-manifest.json --iteration 6 --description "loc hurt 3")
+REP3_TOK=$(node -e 'const d = JSON.parse(process.argv[1]); if (d.status !== "repair-requested") process.exit(1); console.log(d.repair_token);' "$REP3_JSON")
+(cd "$R_G24" && node "$RSI_GATE" repair-checkout --manifest autoresearch/rsi-r24/rsi-manifest.json --token "$REP3_TOK" >/dev/null)
+printf '{"mode":"loc_hurt","note":"subset_fix"}\n' > "$R_G24/src/cfg.json"
+SUB_JSON=$(cd "$R_G24" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r24/rsi-manifest.json --iteration 7 --repair-of "$REP3_TOK" --description "subset edit")
+node -e '
+const fs = require("fs");
+const d = JSON.parse(process.argv[1]);
+const r = process.argv[2];
+const tok = process.argv[3];
+if (d.status !== "keep") process.exit(1);
+const td = JSON.parse(fs.readFileSync(r + "/autoresearch/rsi-r24/repairs/" + tok + ".json", "utf8"));
+if (td.status !== "promoted") process.exit(2);
+' "$SUB_JSON" "$R_G24" "$REP3_TOK" && pass "24f: subset edit relaxes margin=0, promotes keep, and settles token promoted" || fail "24f failed ($SUB_JSON)"
+
+# 24g. --soft-hurt-repair-max 0 disables repair emission
+R_G24_ZERO="$TMP_ROOT/repo_guard24_zero"
+init_test_repo "$R_G24_ZERO"
+mkdir -p "$R_G24_ZERO/src" "$R_G24_ZERO/eval"
+cp "$R_G24/eval/verify.mjs" "$R_G24_ZERO/eval/verify.mjs"
+printf '{"mode":"base"}\n' > "$R_G24_ZERO/src/cfg.json"
+(cd "$R_G24_ZERO" && git add -A && git commit -qm "zero fixture")
+(cd "$R_G24_ZERO" && node "$RSI_GATE" init --run-dir autoresearch/rsi-r24z --goal "zero repair" --scope "src/**" --metric m --direction higher_is_better --verify "node eval/verify.mjs" --soft-hurt-mode enforce --soft-hurt-max-count 2 --soft-hurt-margin 0.12 --soft-hurt-repair-max 0 --soft-hurt-scale 0,1 --no-fork >/dev/null)
+(cd "$R_G24_ZERO" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r24z/rsi-manifest.json --baseline >/dev/null)
+printf '{"mode":"loc_hurt"}\n' > "$R_G24_ZERO/src/cfg.json"
+ZERO_JSON=$(cd "$R_G24_ZERO" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r24z/rsi-manifest.json --iteration 1 --description "zero max")
+node -e 'const d = JSON.parse(process.argv[1]); if (d.status !== "soft-hurt-fail" || d.repair_token) process.exit(1);' "$ZERO_JSON" \
+  && pass "24g: --soft-hurt-repair-max 0 disables repair emission" || fail "24g failed ($ZERO_JSON)"
+
+# 24h. Serial repair-abandon settles abandoned, bumps consecutive_non_keep, and is idempotent
+R_G24_MISC="$TMP_ROOT/repo_guard24_misc"
+init_test_repo "$R_G24_MISC"
+mkdir -p "$R_G24_MISC/src" "$R_G24_MISC/eval"
+cp "$R_G24/eval/verify.mjs" "$R_G24_MISC/eval/verify.mjs"
+printf '{"mode":"base"}\n' > "$R_G24_MISC/src/cfg.json"
+(cd "$R_G24_MISC" && git add -A && git commit -qm "misc fixture")
+(cd "$R_G24_MISC" && node "$RSI_GATE" init --run-dir autoresearch/rsi-r24 --goal "misc repair" --scope "src/**" --metric m --direction higher_is_better --verify "node eval/verify.mjs" --soft-hurt-mode enforce --soft-hurt-max-count 2 --soft-hurt-margin 0.12 --soft-hurt-repair-max 2 --soft-hurt-scale 0,1 --no-fork >/dev/null)
+(cd "$R_G24_MISC" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r24/rsi-manifest.json --baseline >/dev/null)
+printf '{"mode":"loc_hurt"}\n' > "$R_G24_MISC/src/cfg.json"
+M_REP1=$(cd "$R_G24_MISC" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r24/rsi-manifest.json --iteration 1 --description "abandon seed")
+M_TOK1=$(node -e 'console.log(JSON.parse(process.argv[1]).repair_token || "")' "$M_REP1")
+AB1=$(cd "$R_G24_MISC" && node "$RSI_GATE" repair-abandon --manifest autoresearch/rsi-r24/rsi-manifest.json --token "$M_TOK1" --reason "manual")
+NCK1=$(node -e 'const m=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(m.loop_control?.consecutive_non_keep||0)' "$R_G24_MISC/autoresearch/rsi-r24/rsi-manifest.json")
+AB2=$(cd "$R_G24_MISC" && node "$RSI_GATE" repair-abandon --manifest autoresearch/rsi-r24/rsi-manifest.json --token "$M_TOK1" --reason "manual2")
+NCK2=$(node -e 'const m=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(m.loop_control?.consecutive_non_keep||0)' "$R_G24_MISC/autoresearch/rsi-r24/rsi-manifest.json")
+node -e '
+const a1 = JSON.parse(process.argv[1]); const a2 = JSON.parse(process.argv[2]);
+if (!a1.ok || a1.status !== "abandoned" || a1.was_open !== true) process.exit(1);
+if (!a2.ok || a2.status !== "abandoned" || a2.was_open !== false) process.exit(2);
+if (Number(process.argv[3]) !== 1 || Number(process.argv[4]) !== 1) process.exit(3);
+' "$AB1" "$AB2" "$NCK1" "$NCK2" && pass "24h: serial repair-abandon bumps consecutive_non_keep once and is idempotent" || fail "24h failed ($AB1 | $AB2 | $NCK1 -> $NCK2)"
+
+# 24i. Stage 4 CAS repair-lease-lost leaves HEAD and last_diagnostics.json untouched
+printf '{"mode":"loc_hurt","note":"cas"}\n' > "$R_G24_MISC/src/cfg.json"
+M_REP2=$(cd "$R_G24_MISC" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r24/rsi-manifest.json --iteration 2 --description "cas seed")
+M_TOK2=$(node -e 'console.log(JSON.parse(process.argv[1]).repair_token || "")' "$M_REP2")
+(cd "$R_G24_MISC" && node "$RSI_GATE" repair-checkout --manifest autoresearch/rsi-r24/rsi-manifest.json --token "$M_TOK2" >/dev/null)
+HEAD_BEFORE=$(cd "$R_G24_MISC" && git rev-parse HEAD)
+DIAG_BEFORE=$(cat "$R_G24_MISC/autoresearch/rsi-r24/last_diagnostics.json")
+printf '{"action":"invalidate_token","token":"%s"}\n' "$M_TOK2" > "$R_G24_MISC/autoresearch/rsi-r24/cas-trigger.json"
+printf '{"mode":"win_all","note":"cas_fix"}\n' > "$R_G24_MISC/src/cfg.json"
+CAS_JSON=$(cd "$R_G24_MISC" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r24/rsi-manifest.json --iteration 3 --repair-of "$M_TOK2" --description "cas lost")
+HEAD_AFTER=$(cd "$R_G24_MISC" && git rev-parse HEAD)
+DIAG_AFTER=$(cat "$R_G24_MISC/autoresearch/rsi-r24/last_diagnostics.json")
+node -e 'const d = JSON.parse(process.argv[1]); if (d.status !== "repair-lease-lost") process.exit(1);' "$CAS_JSON" \
+  && [[ "$HEAD_BEFORE" == "$HEAD_AFTER" && "$DIAG_BEFORE" == "$DIAG_AFTER" ]] \
+  && pass "24i: Stage 4 CAS repair-lease-lost leaves HEAD and last_diagnostics.json untouched" || fail "24i failed ($CAS_JSON)"
+
+# 24j. hook-blocked during --repair-of settles token exhausted
+printf '{"mode":"loc_hurt","note":"hb"}\n' > "$R_G24_MISC/src/cfg.json"
+M_REP3=$(cd "$R_G24_MISC" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r24/rsi-manifest.json --iteration 4 --description "hb seed")
+M_TOK3=$(node -e 'console.log(JSON.parse(process.argv[1]).repair_token || "")' "$M_REP3")
+(cd "$R_G24_MISC" && node "$RSI_GATE" repair-checkout --manifest autoresearch/rsi-r24/rsi-manifest.json --token "$M_TOK3" >/dev/null)
+printf '#!/bin/sh\nexit 1\n' > "$R_G24_MISC/.git/hooks/pre-commit"
+chmod +x "$R_G24_MISC/.git/hooks/pre-commit"
+printf '{"mode":"win_all","note":"hb_fix"}\n' > "$R_G24_MISC/src/cfg.json"
+HB_JSON=$(cd "$R_G24_MISC" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r24/rsi-manifest.json --iteration 5 --repair-of "$M_TOK3" --description "hb eval")
+rm -f "$R_G24_MISC/.git/hooks/pre-commit"
+node -e '
+const fs = require("fs");
+const d = JSON.parse(process.argv[1]);
+const td = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+if (d.status !== "hook-blocked" || td.status !== "exhausted" || td.settle_reason !== "hook-blocked") process.exit(1);
+' "$HB_JSON" "$R_G24_MISC/autoresearch/rsi-r24/repairs/$M_TOK3.json" \
+  && pass "24j: hook-blocked during --repair-of settles token exhausted" || fail "24j failed ($HB_JSON)"
+
+# 24k. worktree-sync --all skips live claimed repair worktree unless --force
+(cd "$R_G24_MISC" && node "$RSI_GATE" worktree-prep --manifest autoresearch/rsi-r24/rsi-manifest.json --name wrep1 >/dev/null)
+WT_SHA0=$(cd "$R_G24_MISC/.autoresearch-worktrees/rsi-r24/wrep1" && git rev-parse HEAD)
+printf '{"mode":"loc_hurt","note":"wtsync"}\n' > "$R_G24_MISC/src/cfg.json"
+M_REP4=$(cd "$R_G24_MISC" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r24/rsi-manifest.json --iteration 6 --description "wt seed")
+M_TOK4=$(node -e 'console.log(JSON.parse(process.argv[1]).repair_token || "")' "$M_REP4")
+(cd "$R_G24_MISC" && node "$RSI_GATE" repair-checkout --manifest autoresearch/rsi-r24/rsi-manifest.json --token "$M_TOK4" --worktree wrep1 >/dev/null)
+# Make a commit on main repo so target SHA differs from wrep1
+OLD_MAIN_SHA=$(cd "$R_G24_MISC" && git rev-parse HEAD)
+(cd "$R_G24_MISC" && printf 'note\n' > README.md && git add README.md && git commit -qm "advance")
+NEW_MAIN_SHA=$(cd "$R_G24_MISC" && git rev-parse HEAD)
+WS_SKIP=$(cd "$R_G24_MISC" && node "$RSI_GATE" worktree-sync --manifest autoresearch/rsi-r24/rsi-manifest.json --all --base-sha "$NEW_MAIN_SHA")
+WT_AFTER_SKIP=$(cd "$R_G24_MISC/.autoresearch-worktrees/rsi-r24/wrep1" && git rev-parse HEAD)
+WS_FORCE=$(cd "$R_G24_MISC" && node "$RSI_GATE" worktree-sync --manifest autoresearch/rsi-r24/rsi-manifest.json --all --base-sha "$NEW_MAIN_SHA" --force)
+WT_AFTER_FORCE=$(cd "$R_G24_MISC/.autoresearch-worktrees/rsi-r24/wrep1" && git rev-parse HEAD)
+(cd "$R_G24_MISC" && git reset -q --hard "$OLD_MAIN_SHA")
+[[ "$WT_AFTER_SKIP" == "$WT_SHA0" && "$WT_AFTER_FORCE" == "$NEW_MAIN_SHA" ]] \
+  && pass "24k: worktree-sync --all skips live claimed repair worktree unless --force" || fail "24k failed ($WT_AFTER_SKIP vs $WT_AFTER_FORCE)"
+
+# 24l. cmdAmend apply refuses live evaluating token, and invalidates open tokens otherwise
+(cd "$R_G24_MISC" && node "$RSI_GATE" amend request --manifest autoresearch/rsi-r24/rsi-manifest.json --target eval/verify.mjs --evidence "c1" --impact "1" >/dev/null)
+printf '\n// amended\n' >> "$R_G24_MISC/eval/verify.mjs"
+node -e '
+const fs = require("fs");
+const p = process.argv[1];
+const tok = process.argv[2];
+fs.writeFileSync(p, JSON.stringify({
+  token: tok, base_sha: process.argv[3], status: "evaluating", attempts_left: 0, rubric_epoch: 1,
+  eval_pid: process.ppid, eval_host: require("os").hostname(),
+  eval_started_at: new Date().toISOString(),
+  eval_expires_at: new Date(Date.now() + 600000).toISOString(),
+  expires_at: new Date(Date.now() + 600000).toISOString(),
+}, null, 2) + "\n");
+' "$R_G24_MISC/autoresearch/rsi-r24/repairs/R-99-liveeval.json" "R-99-liveeval" "$OLD_MAIN_SHA"
+AM_EVAL_RC=0
+AM_EVAL=$(cd "$R_G24_MISC" && node "$RSI_GATE" amend apply --manifest autoresearch/rsi-r24/rsi-manifest.json --id A-001 --reason "blocked by live eval" 2>&1) || AM_EVAL_RC=$?
+assert_contains 'amend-repair-evaluating' "$AM_EVAL" "24l: amend apply refuses live evaluating repair token"
+
+# 24m. cmdFinalize refuses live evaluating token unless --force, then marks open tokens invalidated_finalize
+FIN_EVAL_RC=0
+FIN_EVAL=$(cd "$R_G24_MISC" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-r24/rsi-manifest.json 2>&1) || FIN_EVAL_RC=$?
+[[ "$FIN_EVAL_RC" -ne 0 ]] && pass "24m: finalize refuses live evaluating repair token without --force" || fail "24m should refuse finalize ($FIN_EVAL)"
+
+# Remove live evaluating token, add pending token, verify amend apply marks it invalidated_amend
+rm -f "$R_G24_MISC/autoresearch/rsi-r24/repairs/R-99-liveeval.json"
+node -e '
+const fs = require("fs");
+const p = process.argv[1];
+fs.writeFileSync(p, JSON.stringify({
+  token: "R-98-openpend", base_sha: process.argv[2], status: "pending", attempts_left: 1, rubric_epoch: 1,
+  expires_at: new Date(Date.now() + 600000).toISOString(),
+}, null, 2) + "\n");
+' "$R_G24_MISC/autoresearch/rsi-r24/repairs/R-98-openpend.json" "$OLD_MAIN_SHA"
+(cd "$R_G24_MISC" && node "$RSI_GATE" amend apply --manifest autoresearch/rsi-r24/rsi-manifest.json --id A-001 --reason "ok now" >/dev/null)
+node -e '
+const fs = require("fs");
+const td = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+if (td.status !== "invalidated_amend") process.exit(1);
+' "$R_G24_MISC/autoresearch/rsi-r24/repairs/R-98-openpend.json" && pass "24l: amend apply marks open token invalidated_amend" || fail "24l: amend apply did not invalidate open token"
+
+# Verify finalize marks open token invalidated_finalize
+POST_AMEND_SHA=$(cd "$R_G24_MISC" && git rev-parse HEAD)
+node -e '
+const fs = require("fs");
+fs.writeFileSync(process.argv[1], JSON.stringify({
+  token: "R-97-openfin", base_sha: process.argv[2], status: "pending", attempts_left: 1, rubric_epoch: 2,
+  expires_at: new Date(Date.now() + 600000).toISOString(),
+}, null, 2) + "\n");
+' "$R_G24_MISC/autoresearch/rsi-r24/repairs/R-97-openfin.json" "$POST_AMEND_SHA"
+(cd "$R_G24_MISC" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-r24/rsi-manifest.json >/dev/null)
+node -e '
+const fs = require("fs");
+const td = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+if (td.status !== "invalidated_finalize") process.exit(1);
+' "$R_G24_MISC/autoresearch/rsi-r24/repairs/R-97-openfin.json" && pass "24m: finalize marks open token invalidated_finalize" || fail "24m: finalize did not invalidate open token"
+
+# 24n. Swarm submit --repair-of (parent DISCARDED + superseded_by) survives reclaimExpiredRepairTokens
+R_G24_SW="$TMP_ROOT/repo_guard24_sw"
+init_test_repo "$R_G24_SW"
+mkdir -p "$R_G24_SW/src" "$R_G24_SW/eval"
+cp "$R_G24/eval/verify.mjs" "$R_G24_SW/eval/verify.mjs"
+printf '{"mode":"base"}\n' > "$R_G24_SW/src/cfg.json"
+(cd "$R_G24_SW" && git add -A && git commit -qm "sw fixture")
+(cd "$R_G24_SW" && node "$RSI_GATE" init --run-dir autoresearch/rsi-r24sw --goal "sw repair" --scope "src/**" --metric m --direction higher_is_better --verify "node eval/verify.mjs" --soft-hurt-mode enforce --soft-hurt-max-count 2 --soft-hurt-margin 0.12 --soft-hurt-repair-max 2 --soft-hurt-scale 0,1 --no-fork >/dev/null)
+(cd "$R_G24_SW" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-r24sw/rsi-manifest.json --baseline >/dev/null)
+SW_BASE=$(cd "$R_G24_SW" && git rev-parse HEAD)
+SW_CTL="$REPO_ROOT/scripts/swarm-ctl.mjs"
+(cd "$R_G24_SW" && node "$SW_CTL" init --run-dir autoresearch/rsi-r24sw --mode experiment --incumbent-sha "$SW_BASE" --incumbent-metric 0.65 --budget 5 >/dev/null)
+(cd "$R_G24_SW" && node "$SW_CTL" propose --state autoresearch/rsi-r24sw/swarm-state.json --worker w1 --channel wildcard --problem-id P-1 --hypothesis "h" --write-scopes "src/cfg.json" --base-sha "$SW_BASE" >/dev/null)
+(cd "$R_G24_SW" && node "$SW_CTL" submit --state autoresearch/rsi-r24sw/swarm-state.json --proposal P-001 --worker w1 --sha swcand1 --base-sha "$SW_BASE" --fast-metric 0.70 >/dev/null)
+(cd "$R_G24_SW" && node "$SW_CTL" next-eval --state autoresearch/rsi-r24sw/swarm-state.json --slim >/dev/null)
+SW_EXP=$(node -e 'console.log(new Date(Date.now() + 600000).toISOString())')
+mkdir -p "$R_G24_SW/autoresearch/rsi-r24sw/repairs"
+node -e '
+const fs = require("fs");
+fs.writeFileSync(process.argv[1], JSON.stringify({
+  token: "R-1-swsurvive", base_sha: process.argv[2], candidate_sha: "swcand1",
+  status: "pending", attempts_left: 1, rubric_epoch: 1, expires_at: process.argv[3],
+}, null, 2) + "\n");
+' "$R_G24_SW/autoresearch/rsi-r24sw/repairs/R-1-swsurvive.json" "$SW_BASE" "$SW_EXP"
+(cd "$R_G24_SW" && node "$SW_CTL" resolve --state autoresearch/rsi-r24sw/swarm-state.json --candidate C-001 --outcome repair_requested --repair-token R-1-swsurvive --repair-expires-at "$SW_EXP" >/dev/null)
+(cd "$R_G24_SW" && node "$SW_CTL" submit --state autoresearch/rsi-r24sw/swarm-state.json --proposal P-001 --worker w1 --sha swcand1_fix --base-sha "$SW_BASE" --fast-metric 0.72 --repair-of R-1-swsurvive >/dev/null)
+# Trigger reclaimExpiredRepairTokens via worktree-sync --all
+(cd "$R_G24_SW" && node "$RSI_GATE" worktree-sync --manifest autoresearch/rsi-r24sw/rsi-manifest.json --all >/dev/null)
+node -e '
+const fs = require("fs");
+const td = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+if (td.status !== "pending") process.exit(1);
+' "$R_G24_SW/autoresearch/rsi-r24sw/repairs/R-1-swsurvive.json" && pass "24n: active repair token survives reclaimExpiredRepairTokens after parent supersession" || fail "24n: repair token wrongly reclaimed"
+
+# 25a. P1-3 blind-judge.mjs --require-provenance guards (manual fallback, synthetic workflow-judge-N)
+BJ_P13_DIR="$TMP_ROOT/bj_p13"
+mkdir -p "$BJ_P13_DIR"
+printf '# A\nProposal A\n' > "$BJ_P13_DIR/a.md"
+printf '# B\nProposal B\n' > "$BJ_P13_DIR/b.md"
+BJ_P13_SCRIPT="$REPO_ROOT/scripts/blind-judge.mjs"
+BJ_P13_PREP=$(node "$BJ_P13_SCRIPT" prepare --cand "Candidate-A=$BJ_P13_DIR/a.md" --cand "Candidate-B=$BJ_P13_DIR/b.md" --out-mapping "$BJ_P13_DIR/map.json" --out-packet "$BJ_P13_DIR/pkt.md" --seed 17)
+BJ_P13_SHA=$(node -e 'console.log(JSON.parse(process.argv[1]).packet_sha256)' "$BJ_P13_PREP")
+BJ_P13_TS=$(node -e 'console.log(new Date(Date.now() + 1000).toISOString())')
+BJ_P13_LABELS=$(node -e 'console.log(Object.keys(JSON.parse(process.argv[1]).mapping).join(","))' "$BJ_P13_PREP")
+BJ_L1="${BJ_P13_LABELS%%,*}"
+BJ_L2="${BJ_P13_LABELS#*,}"
+
+write_p13_vote() {
+  local out="$1" jsrc="$2" conv_json="$3"
+  node -e '
+    const fs = require("fs");
+    fs.writeFileSync(process.argv[1], JSON.stringify({
+      judge: 1,
+      winner: process.argv[2],
+      ranking: [process.argv[2], process.argv[3]],
+      scores: { [process.argv[2]]: 88, [process.argv[3]]: 76 },
+      margin_class: "decisive",
+      justification: "grounded",
+      recorded_at: process.argv[4],
+      packet_sha256: process.argv[5],
+      judge_source: process.argv[6],
+      conversation_id: JSON.parse(process.argv[7]),
+    }, null, 2) + "\n");
+  ' "$out" "$BJ_L1" "$BJ_L2" "$BJ_P13_TS" "$BJ_P13_SHA" "$jsrc" "$conv_json"
+}
+
+write_p13_vote "$BJ_P13_DIR/v_null.json" "manual-subagent-fallback" "null"
+RC_VNULL=0
+OUT_VNULL=$(node "$BJ_P13_SCRIPT" tally "$BJ_P13_DIR/map.json" --vote-file "$BJ_P13_DIR/v_null.json" --require-provenance 2>&1) || RC_VNULL=$?
+[[ "$RC_VNULL" -ne 0 ]] && assert_contains 'manual-subagent-fallback' "$OUT_VNULL" "25a: rejects manual-subagent-fallback with null conversation_id" || fail "25a: null fallback accepted ($OUT_VNULL)"
+
+write_p13_vote "$BJ_P13_DIR/v_empty.json" "manual-subagent-fallback" '""'
+RC_VEMPTY=0
+OUT_VEMPTY=$(node "$BJ_P13_SCRIPT" tally "$BJ_P13_DIR/map.json" --vote-file "$BJ_P13_DIR/v_empty.json" --require-provenance 2>&1) || RC_VEMPTY=$?
+[[ "$RC_VEMPTY" -ne 0 ]] && assert_contains 'manual-subagent-fallback' "$OUT_VEMPTY" "25a: rejects manual-subagent-fallback with empty conversation_id" || fail "25a: empty fallback accepted ($OUT_VEMPTY)"
+
+write_p13_vote "$BJ_P13_DIR/v_num.json" "manual-subagent-fallback" '123'
+RC_VNUM=0
+OUT_VNUM=$(node "$BJ_P13_SCRIPT" tally "$BJ_P13_DIR/map.json" --vote-file "$BJ_P13_DIR/v_num.json" --require-provenance 2>&1) || RC_VNUM=$?
+[[ "$RC_VNUM" -ne 0 ]] && assert_contains 'manual-subagent-fallback' "$OUT_VNUM" "25a: rejects manual-subagent-fallback with non-string conversation_id" || fail "25a: non-string fallback accepted ($OUT_VNUM)"
+
+write_p13_vote "$BJ_P13_DIR/v_synth.json" "antigravity-run-workflow" '"workflow-judge-1"'
+RC_VSYN=0
+OUT_VSYN=$(node "$BJ_P13_SCRIPT" tally "$BJ_P13_DIR/map.json" --vote-file "$BJ_P13_DIR/v_synth.json" --require-provenance 2>&1) || RC_VSYN=$?
+[[ "$RC_VSYN" -ne 0 ]] && assert_contains 'workflow-judge-1' "$OUT_VSYN" "25a: rejects synthetic workflow-judge-1 conversation_id" || fail "25a: synthetic id accepted ($OUT_VSYN)"
+
+write_p13_vote "$BJ_P13_DIR/v_fb_ok.json" "manual-subagent-fallback" '"conv-real-abc123"'
+OUT_VFB=$(node "$BJ_P13_SCRIPT" tally "$BJ_P13_DIR/map.json" --vote-file "$BJ_P13_DIR/v_fb_ok.json" --require-provenance)
+assert_contains '"provenance_verified":true' "$OUT_VFB" "25a: accepts manual-subagent-fallback with real non-empty conversation_id"
+
+write_p13_vote "$BJ_P13_DIR/v_wf_null.json" "antigravity-run-workflow" "null"
+OUT_VWF=$(node "$BJ_P13_SCRIPT" tally "$BJ_P13_DIR/map.json" --vote-file "$BJ_P13_DIR/v_wf_null.json" --require-provenance)
+assert_contains '"provenance_verified":true' "$OUT_VWF" "25a: accepts antigravity-run-workflow with null conversation_id"
+
+# 25b. P2-5 finalize distillation_hint (Carry-SIM filter, DEAD_END statuses, corrupt SIM, suppression, lower_is_better, holdout_degraded)
+R_P25="$TMP_ROOT/repo_p25"
+init_test_repo "$R_P25"
+mkdir -p "$R_P25/src" "$R_P25/eval"
+cat > "$R_P25/eval/verify_p25.mjs" <<'EOF'
+import fs from 'node:fs';
+const cfg = JSON.parse(fs.readFileSync('src/mod.json', 'utf8'));
+console.log(JSON.stringify({ metric: cfg.score, guard_ok: true }));
+EOF
+cat > "$R_P25/eval/holdout_fail.mjs" <<'EOF'
+console.error('holdout failed');
+process.exit(1);
+EOF
+cat > "$R_P25/eval/holdout_regr.mjs" <<'EOF'
+import fs from 'node:fs';
+const cfg = JSON.parse(fs.readFileSync('src/mod.json', 'utf8'));
+// Baseline scores 0.90, improved incumbent regresses on holdout to 0.70
+console.log(JSON.stringify({ metric: cfg.holdout_score ?? 0.90, guard_ok: true }));
+EOF
+cat > "$R_P25/eval/holdout_ok.mjs" <<'EOF'
+console.log(JSON.stringify({ metric: 0.92, guard_ok: true }));
+EOF
+printf '{"score":0.60,"holdout_score":0.90}\n' > "$R_P25/src/mod.json"
+(cd "$R_P25" && git add -A && git commit -qm "p25 fixture")
+
+# Helper: write a SIM JSON file for a run
+write_p25_sim() {
+  local sim_path="$1" json_body="$2"
+  printf '%s\n' "$json_body" > "$sim_path"
+}
+
+# 25b-1: Carry-SIM run_dir filter + soft-hurt-fail DEAD_END + existing keys intact
+(cd "$R_P25" && node "$RSI_GATE" init --run-dir autoresearch/rsi-p25-a --goal "p25 carry" --scope "src/**" --metric m --direction higher_is_better --verify "node eval/verify_p25.mjs" --no-fork >/dev/null)
+(cd "$R_P25" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-p25-a/rsi-manifest.json --baseline >/dev/null)
+write_p25_sim "$R_P25/autoresearch/rsi-p25-a/sim-memory.json" '{
+  "version": "1.0.0", "module": "src", "next_id": 5, "problems": [
+    {"id": "P1", "name": "Old prior winner", "attempts": [
+      {"round": 1, "run_dir": "autoresearch/rsi-old", "status": "keep", "accepted": true, "delta": 0.99, "what": "should not leak", "timestamp": "2026-12-01T00:00:00Z"},
+      {"round": 2, "run_dir": "autoresearch/rsi-old", "status": "discard", "accepted": false, "what": "old d1", "timestamp": "2026-12-01T00:01:00Z"},
+      {"round": 3, "run_dir": "autoresearch/rsi-old", "status": "discard", "accepted": false, "what": "old d2", "timestamp": "2026-12-01T00:02:00Z"}
+    ]},
+    {"id": "P2", "name": "Current winner", "attempts": [
+      {"round": 1, "run_dir": "./autoresearch/rsi-p25-a/", "status": "keep", "accepted": true, "delta": 0.05, "what": "cur win", "commit": "abc1234", "timestamp": "2026-12-19T10:00:00Z"}
+    ]},
+    {"id": "P3", "name": "Soft hurt dead end", "attempts": [
+      {"round": 2, "run_dir": "autoresearch/rsi-p25-a", "status": "soft-hurt-fail", "accepted": false, "what": "sh1", "timestamp": "2026-12-19T10:01:00Z"},
+      {"round": 3, "run_dir": "autoresearch/rsi-p25-a", "status": "soft-hurt-fail", "accepted": false, "what": "sh2", "timestamp": "2026-12-19T10:02:00Z"}
+    ]},
+    {"id": "P4", "name": "Verified no change", "attempts": [
+      {"round": 4, "run_dir": "autoresearch/rsi-p25-a", "status": "verified-no-change", "accepted": false, "what": "vnc1", "timestamp": "2026-12-19T10:03:00Z"},
+      {"round": 5, "run_dir": "autoresearch/rsi-p25-a", "status": "verified-no-change", "accepted": false, "what": "vnc2", "timestamp": "2026-12-19T10:04:00Z"},
+      {"round": 6, "run_dir": "autoresearch/rsi-p25-a", "status": "verified-no-change", "accepted": false, "what": "vnc3", "timestamp": "2026-12-19T10:05:00Z"}
+    ]}
+  ]
+}'
+FIN_P25A=$(cd "$R_P25" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-p25-a/rsi-manifest.json --skip-holdout)
+node -e '
+const f = JSON.parse(process.argv[1]);
+const h = f.distillation_hint;
+if (!f.ok || f.status !== "closed") process.exit(1);
+if (h.human_gated !== true || !String(h.note).includes("<=2 LEARNINGS.md") || !String(h.learnings_cmd).includes("learnings.mjs append") || !String(h.playbook_cmd).includes("learnings.mjs playbook")) process.exit(2);
+if (h.holdout_degraded !== false) process.exit(3);
+const s = h.suggested_entries;
+if (!Array.isArray(s) || s.length !== 2) process.exit(4);
+if (s[0].type !== "VALIDATED" || s[0].problem_id !== "P2" || s[0].delta !== 0.05) process.exit(5);
+if (s[1].type !== "DEAD_END" || s[1].problem_id !== "P3" || s[1].latest_status !== "soft-hurt-fail" || s[1].attempts_count !== 2) process.exit(6);
+' "$FIN_P25A" && pass "25b: distillation_hint filters Carry-SIM, emits VALIDATED + soft-hurt-fail DEAD_END, ignores verified-no-change, preserves keys" || fail "25b-1 failed ($FIN_P25A)"
+
+# 25b-2: discard-noise & discard-local yield DEAD_END (count >= 1 when no VALIDATED)
+(cd "$R_P25" && node "$RSI_GATE" init --run-dir autoresearch/rsi-p25-dn --goal "p25 dn" --scope "src/**" --metric m --direction higher_is_better --verify "node eval/verify_p25.mjs" --no-fork >/dev/null)
+(cd "$R_P25" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-p25-dn/rsi-manifest.json --baseline >/dev/null)
+write_p25_sim "$R_P25/autoresearch/rsi-p25-dn/sim-memory.json" '{"version":"1.0.0","module":"src","next_id":2,"problems":[{"id":"P1","name":"Noisy arm","attempts":[{"round":1,"run_dir":"autoresearch/rsi-p25-dn","status":"discard-noise","accepted":false,"what":"noise1","timestamp":"2026-12-19T10:10:00Z"}]}]}'
+FIN_P25DN=$(cd "$R_P25" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-p25-dn/rsi-manifest.json --skip-holdout)
+(cd "$R_P25" && node "$RSI_GATE" init --run-dir autoresearch/rsi-p25-dl --goal "p25 dl" --scope "src/**" --metric m --direction higher_is_better --verify "node eval/verify_p25.mjs" --no-fork >/dev/null)
+(cd "$R_P25" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-p25-dl/rsi-manifest.json --baseline >/dev/null)
+write_p25_sim "$R_P25/autoresearch/rsi-p25-dl/sim-memory.json" '{"version":"1.0.0","module":"src","next_id":2,"problems":[{"id":"P1","name":"Local probe","attempts":[{"round":1,"run_dir":"autoresearch/rsi-p25-dl","status":"discard-local","accepted":false,"what":"loc1","timestamp":"2026-12-19T10:11:00Z"}]}]}'
+FIN_P25DL=$(cd "$R_P25" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-p25-dl/rsi-manifest.json --skip-holdout)
+node -e '
+const dn = JSON.parse(process.argv[1]).distillation_hint.suggested_entries;
+const dl = JSON.parse(process.argv[2]).distillation_hint.suggested_entries;
+if (dn.length !== 1 || dn[0].type !== "DEAD_END" || dn[0].latest_status !== "discard-noise") process.exit(1);
+if (dl.length !== 1 || dl[0].type !== "DEAD_END" || dl[0].latest_status !== "discard-local") process.exit(2);
+' "$FIN_P25DN" "$FIN_P25DL" && pass "25b: discard-noise and discard-local emit DEAD_END" || fail "25b-2 failed ($FIN_P25DN | $FIN_P25DL)"
+
+# 25b-3: corrupt sim-memory.json returns ok:true, status:closed, suggested_entries:[], sim_read_error
+(cd "$R_P25" && node "$RSI_GATE" init --run-dir autoresearch/rsi-p25-corrupt --goal "p25 corrupt" --scope "src/**" --metric m --direction higher_is_better --verify "node eval/verify_p25.mjs" --no-fork >/dev/null)
+(cd "$R_P25" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-p25-corrupt/rsi-manifest.json --baseline >/dev/null)
+printf '{not-valid-json\n' > "$R_P25/autoresearch/rsi-p25-corrupt/sim-memory.json"
+FIN_P25COR=$(cd "$R_P25" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-p25-corrupt/rsi-manifest.json --skip-holdout)
+node -e '
+const f = JSON.parse(process.argv[1]);
+const h = f.distillation_hint;
+if (!f.ok || f.status !== "closed" || !Array.isArray(h.suggested_entries) || h.suggested_entries.length !== 0 || h.sim_read_error !== "unreadable-or-corrupt-sim") process.exit(1);
+' "$FIN_P25COR" && pass "25b: corrupt sim-memory.json does not abort finalize and emits sim_read_error" || fail "25b-3 failed ($FIN_P25COR)"
+
+# 25b-4: discard -> discard -> keep on same problem is NOT [DEAD_END]
+(cd "$R_P25" && node "$RSI_GATE" init --run-dir autoresearch/rsi-p25-ddk --goal "p25 ddk" --scope "src/**" --metric m --direction higher_is_better --verify "node eval/verify_p25.mjs" --no-fork >/dev/null)
+(cd "$R_P25" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-p25-ddk/rsi-manifest.json --baseline >/dev/null)
+write_p25_sim "$R_P25/autoresearch/rsi-p25-ddk/sim-memory.json" '{"version":"1.0.0","module":"src","next_id":2,"problems":[{"id":"P1","name":"Solved after retry","attempts":[{"round":1,"run_dir":"autoresearch/rsi-p25-ddk","status":"discard","accepted":false,"what":"try1","timestamp":"2026-12-19T10:12:00Z"},{"round":2,"run_dir":"autoresearch/rsi-p25-ddk","status":"discard","accepted":false,"what":"try2","timestamp":"2026-12-19T10:13:00Z"},{"round":3,"run_dir":"autoresearch/rsi-p25-ddk","status":"keep","accepted":true,"delta":0.08,"what":"solved3","timestamp":"2026-12-19T10:14:00Z"}]}]}'
+FIN_P25DDK=$(cd "$R_P25" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-p25-ddk/rsi-manifest.json --skip-holdout)
+node -e '
+const s = JSON.parse(process.argv[1]).distillation_hint.suggested_entries;
+if (s.length !== 1 || s[0].type !== "VALIDATED" || s[0].problem_id !== "P1") process.exit(1);
+' "$FIN_P25DDK" && pass "25b: discard -> discard -> keep emits only VALIDATED (not DEAD_END)" || fail "25b-4 failed ($FIN_P25DDK)"
+
+# 25b-5: REJECT_CHEAT suppresses VALIDATED
+(cd "$R_P25" && node "$RSI_GATE" init --run-dir autoresearch/rsi-p25-cheat --goal "p25 cheat" --scope "src/**" --metric m --direction higher_is_better --verify "node eval/verify_p25.mjs" --no-fork >/dev/null)
+(cd "$R_P25" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-p25-cheat/rsi-manifest.json --baseline >/dev/null)
+printf '{"verdict":"REJECT_CHEAT","summary":"gamed"}\n' > "$R_P25/autoresearch/rsi-p25-cheat/critic-report.json"
+write_p25_sim "$R_P25/autoresearch/rsi-p25-cheat/sim-memory.json" '{"version":"1.0.0","module":"src","next_id":2,"problems":[{"id":"P1","name":"Cheated win","attempts":[{"round":1,"run_dir":"autoresearch/rsi-p25-cheat","status":"keep","accepted":true,"delta":0.30,"what":"cheat","timestamp":"2026-12-19T10:15:00Z"}]}]}'
+FIN_P25CH=$(cd "$R_P25" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-p25-cheat/rsi-manifest.json --skip-holdout)
+node -e '
+const h = JSON.parse(process.argv[1]).distillation_hint;
+if (h.validated_suppressed_reason !== "critic-reject-cheat" || h.suggested_entries.length !== 0) process.exit(1);
+' "$FIN_P25CH" && pass "25b: REJECT_CHEAT suppresses VALIDATED with critic-reject-cheat" || fail "25b-5 failed ($FIN_P25CH)"
+
+# 25b-6: failed holdout suppresses VALIDATED
+(cd "$R_P25" && node "$RSI_GATE" init --run-dir autoresearch/rsi-p25-hfail --goal "p25 hfail" --scope "src/**" --metric m --direction higher_is_better --verify "node eval/verify_p25.mjs" --holdout-cmd "node eval/holdout_fail.mjs" --no-fork >/dev/null)
+(cd "$R_P25" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-p25-hfail/rsi-manifest.json --baseline >/dev/null)
+write_p25_sim "$R_P25/autoresearch/rsi-p25-hfail/sim-memory.json" '{"version":"1.0.0","module":"src","next_id":2,"problems":[{"id":"P1","name":"Fail win","attempts":[{"round":1,"run_dir":"autoresearch/rsi-p25-hfail","status":"keep","accepted":true,"delta":0.12,"what":"hfail","timestamp":"2026-12-19T10:16:00Z"}]}]}'
+FIN_P25HF=$(cd "$R_P25" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-p25-hfail/rsi-manifest.json --holdout-id p25-hfail)
+node -e '
+const h = JSON.parse(process.argv[1]).distillation_hint;
+if (h.validated_suppressed_reason !== "holdout-failed" || h.suggested_entries.length !== 0) process.exit(1);
+' "$FIN_P25HF" && pass "25b: failed holdout suppresses VALIDATED with holdout-failed" || fail "25b-6 failed ($FIN_P25HF)"
+
+# 25b-7: holdout regression suppresses VALIDATED
+R_P25_REG="$TMP_ROOT/repo_p25_reg"
+init_test_repo "$R_P25_REG"
+mkdir -p "$R_P25_REG/src" "$R_P25_REG/eval"
+cp "$R_P25/eval/verify_p25.mjs" "$R_P25/eval/holdout_regr.mjs" "$R_P25_REG/eval/"
+printf '{"score":0.60,"holdout_score":0.90}\n' > "$R_P25_REG/src/mod.json"
+(cd "$R_P25_REG" && git add -A && git commit -qm "p25 reg fixture")
+(cd "$R_P25_REG" && node "$RSI_GATE" init --run-dir autoresearch/rsi-p25-hreg --goal "p25 hreg" --scope "src/**" --metric m --direction higher_is_better --verify "node eval/verify_p25.mjs" --holdout-cmd "node eval/holdout_regr.mjs" --no-fork >/dev/null)
+(cd "$R_P25_REG" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-p25-hreg/rsi-manifest.json --baseline >/dev/null)
+printf '{"score":0.80,"holdout_score":0.70}\n' > "$R_P25_REG/src/mod.json"
+(cd "$R_P25_REG" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-p25-hreg/rsi-manifest.json --iteration 1 --problem-name "Overfit" --description "overfit change" >/dev/null)
+FIN_P25HR=$(cd "$R_P25_REG" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-p25-hreg/rsi-manifest.json --holdout-id p25-hreg)
+node -e '
+const f = JSON.parse(process.argv[1]);
+const h = f.distillation_hint;
+if (f.holdout_result?.regression !== true || h.validated_suppressed_reason !== "holdout-regression" || h.suggested_entries.length !== 0) process.exit(1);
+' "$FIN_P25HR" && pass "25b: holdout regression suppresses VALIDATED with holdout-regression" || fail "25b-7 failed ($FIN_P25HR)"
+
+# 25b-8: lower_is_better positive delta yields VALIDATED + holdout_degraded:true on second open
+R_P25_LIB="$TMP_ROOT/repo_p25_lib"
+init_test_repo "$R_P25_LIB"
+mkdir -p "$R_P25_LIB/src" "$R_P25_LIB/eval"
+cp "$R_P25/eval/verify_p25.mjs" "$R_P25/eval/holdout_ok.mjs" "$R_P25_LIB/eval/"
+printf '{"score":0.50}\n' > "$R_P25_LIB/src/mod.json"
+(cd "$R_P25_LIB" && git add -A && git commit -qm "p25 lib fixture")
+(cd "$R_P25_LIB" && node "$RSI_GATE" init --run-dir autoresearch/rsi-p25-lib1 --goal "p25 lib" --scope "src/**" --metric loss --direction lower_is_better --verify "node eval/verify_p25.mjs" --holdout-cmd "node eval/holdout_ok.mjs" --no-fork >/dev/null)
+(cd "$R_P25_LIB" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-p25-lib1/rsi-manifest.json --baseline >/dev/null)
+printf '{"score":0.30}\n' > "$R_P25_LIB/src/mod.json"
+(cd "$R_P25_LIB" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-p25-lib1/rsi-manifest.json --iteration 1 --problem-name "Reduce loss" --description "lowered loss" >/dev/null)
+FIN_P25LIB1=$(cd "$R_P25_LIB" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-p25-lib1/rsi-manifest.json --holdout-id p25-shared-holdout)
+(cd "$R_P25_LIB" && node "$RSI_GATE" init --run-dir autoresearch/rsi-p25-lib2 --goal "p25 lib2" --scope "src/**" --metric loss --direction lower_is_better --verify "node eval/verify_p25.mjs" --holdout-cmd "node eval/holdout_ok.mjs" --no-fork >/dev/null)
+(cd "$R_P25_LIB" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-p25-lib2/rsi-manifest.json --baseline >/dev/null)
+FIN_P25LIB2=$(cd "$R_P25_LIB" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-p25-lib2/rsi-manifest.json --holdout-id p25-shared-holdout --ack-degraded-holdout)
+node -e '
+const h1 = JSON.parse(process.argv[1]).distillation_hint;
+const h2 = JSON.parse(process.argv[2]).distillation_hint;
+if (h1.holdout_degraded !== false || h1.suggested_entries.length !== 1 || h1.suggested_entries[0].type !== "VALIDATED" || Math.abs(h1.suggested_entries[0].delta - 0.2) > 1e-6) process.exit(1);
+if (h2.holdout_degraded !== true || !h2.holdout_reuse_warning || h2.suggested_entries.length !== 0) process.exit(2);
+' "$FIN_P25LIB1" "$FIN_P25LIB2" && pass "25b: lower_is_better positive delta emits VALIDATED and reused holdout emits holdout_degraded:true" || fail "25b-8 failed ($FIN_P25LIB1 | $FIN_P25LIB2)"
+
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

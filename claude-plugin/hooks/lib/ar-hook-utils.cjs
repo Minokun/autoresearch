@@ -192,7 +192,15 @@ function tokenizeShell(command) {
       continue;
     }
     if (char === '\\' && quote !== "'") {
-      if (i + 1 < command.length) token += command[++i];
+      if (i + 1 < command.length) {
+        const next = command[i + 1];
+        if (quote === '"') {
+          if (next === '\n') { i += 1; continue; }
+          if (next === '$' || next === '`' || next === '"' || next === '\\') { token += next; i += 1; continue; }
+          token += '\\'; continue; // preserve literal '\' per POSIX §2.2.3
+        }
+        token += next; i += 1;
+      }
       continue;
     }
     if ((char === "'" || char === '"')) {

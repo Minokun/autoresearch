@@ -22,13 +22,13 @@ Before forming hypotheses or running Phase 1:
 ## 2. End-of-Run Distillation (收尾精选沉淀)
 
 When a run completes (or reaches `CONVERGED` / `COMPLETE` / `SATURATED`):
-1. Distill **at most 3 high-signal entries** (`<= 3` per run — never dump raw per-iteration noise):
+1. Distill **at most 2 high-signal entries** (`<= 2` per run — never dump raw per-iteration noise):
    - `[VALIDATED]` — confirmed improvement (with metric delta & root cause)
    - `[DEAD_END]` — thoroughly falsified approach/hypothesis (why it failed so future runs skip it)
    - `[DECISION]` — key product/architecture choice or `DECISION NEEDED` resolution
    - `[CORRECTION]` — user correction or post-mortem invariant that overrides a prior assumption
 2. **Human Confirmation Gate**:
-   - Present the proposed 1–3 entries to the user and ask for confirmation via `question` before writing — **unless** `--persist-memory` was explicitly passed.
+   - Present the proposed 1–2 entries to the user and ask for confirmation via `question` before writing — **unless** `--persist-memory` was explicitly passed.
 3. **Persist (Coordinator Closeout & Locking)**:
    - Write approved entries via:
      `node <skill_dir>/scripts/learnings.mjs append autoresearch/LEARNINGS.md --type <VALIDATED|DEAD_END|DECISION|CORRECTION> [--scope "<glob>"] --source <run-dir> --summary "<concise lesson>" [--resolve-origin]`

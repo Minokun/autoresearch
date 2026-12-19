@@ -130,7 +130,7 @@ Unless `--no-fork`, defer loading `references/fork-and-flush.md` until a schedul
 ## Summary (after loop ends)
 
 Print: total iterations, kept/discarded counts, starting metric → best metric reached in any lineage, improvement %, top 3 most effective changes, fork rounds run and which ones moved the incumbent, and fork wins by kind (random vs guided). If `--evals`, write `evals-summary.md`.
-Follow `references/knowledge-loop.md` to recall prior `autoresearch/LEARNINGS.md` before Phase 1 and distill up to 3 `[VALIDATED]`/`[DEAD_END]` lessons (with user confirmation unless `--persist-memory`) after the loop ends.
+Follow `references/knowledge-loop.md` to recall prior `autoresearch/LEARNINGS.md` before Phase 1 and distill at most `<= 2` `[VALIDATED]`/`[DEAD_END]` lessons (with user confirmation unless `--persist-memory`) after the loop ends.
 
 ## Chain Handoff
 

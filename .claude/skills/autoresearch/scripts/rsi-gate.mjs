@@ -20,6 +20,7 @@
 //   rsi-gate.mjs finalize --manifest <path> [--holdout-cmd <cmd>] [--skip-holdout] [--skip-baseline-holdout] [--publish-sim] [--sync-to <dir>] [--force]
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -466,9 +467,777 @@ function evaluateGuardRules(rules, metricsMap) {
 
 // --- A3 Pure Helpers: Item Scores, Flip Metrics & Clustered Paired Bootstrap ---
 const MAX_ITEM_SCORES = 10000;
+const SOFT_HURT_EPS = 1e-12;
+const SOFT_HURT_GUARD_KEYS_RE = /\b(?:verify\.)?(?:pass_to_fail_count|pass_to_fail_rate|high_cost_flip_count|hurt_count|gain_count|flip_only_hurt_count|contradictory_flip_count|soft_hurt_penalty|soft_hurt_gross_gain|soft_hurt_net_gain)\b/;
+const SOFT_HURT_ONLY_KEYS_RE = /\b(?:verify\.)?(?:hurt_count|gain_count|flip_only_hurt_count|contradictory_flip_count|soft_hurt_penalty|soft_hurt_gross_gain|soft_hurt_net_gain)\b/;
+const SOFT_HURT_ZERO_METRICS = Object.freeze({
+  hurt_count: 0,
+  gain_count: 0,
+  flip_only_hurt_count: 0,
+  contradictory_flip_count: 0,
+  soft_hurt_penalty: 0,
+  soft_hurt_gross_gain: 0,
+  soft_hurt_net_gain: 0,
+});
+const REGRET_DIGEST_MAX_CHARS = 1280; // <= 320 tok at Math.ceil(chars / 4)
+const REGRET_CRITIC_MAX_CHARS = 800;  // <= 200 tok at Math.ceil(chars / 4)
+const REGRET_ID_MAX_CHARS = 40;
+const DEFAULT_MANIFEST_LOCK_LEASE_SEC = 60;
+const DEFAULT_REPAIR_LOCK_LEASE_SEC = 60;
+const DEFAULT_REPAIR_TTL_SEC = 1800;
+const MAX_REPAIR_PATCH_BYTES = 2 * 1024 * 1024;
+const MIN_CROSS_HOST_STALE_LOCK_SEC = 300;
+const TERMINAL_REPAIR_STATUSES = new Set([
+  'promoted',
+  'exhausted',
+  'expired',
+  'abandoned',
+  'invalidated_amend',
+  'invalidated_finalize',
+  'rollback_failed',
+]);
+const REPAIR_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const SNAPSHOT_TX_SPECS = Object.freeze([
+  { shaKey: 'incumbent_items_sha', file: 'incumbent_items.json' },
+  { shaKey: 'prev_incumbent_items_sha', file: 'prev_incumbent_items.json' },
+  { shaKey: 'last_rejected_items_sha', file: 'last_rejected_items.json' },
+  { shaKey: 'regret_streaks_sha', file: 'regret-streaks.json' },
+]);
 
 function incumbentItemsPathForRun(runDirAbs) {
   return path.join(runDirAbs, 'incumbent_items.json');
+}
+
+function prevIncumbentItemsPathForRun(runDirAbs) {
+  return path.join(runDirAbs, 'prev_incumbent_items.json');
+}
+
+function lastRejectedItemsPathForRun(runDirAbs) {
+  return path.join(runDirAbs, 'last_rejected_items.json');
+}
+
+function regretStreaksPathForRun(runDirAbs) {
+  return path.join(runDirAbs, 'regret-streaks.json');
+}
+
+function regretDigestPathForRun(runDirAbs) {
+  return path.join(runDirAbs, 'regret-digest.json');
+}
+
+function manifestLockPathForRun(runDirAbs) {
+  return path.join(runDirAbs, '.manifest.lock');
+}
+
+function repairsDirForRun(runDirAbs) {
+  return path.join(runDirAbs, 'repairs');
+}
+
+function repairLockPathForRun(runDirAbs) {
+  return path.join(runDirAbs, '.repair.lock');
+}
+
+function repairTokenPaths(runDirAbs, token) {
+  const dir = repairsDirForRun(runDirAbs);
+  return {
+    dir,
+    jsonPath: path.join(dir, `${token}.json`),
+    patchPath: path.join(dir, `${token}.patch`),
+  };
+}
+
+function isIsoExpired(iso, nowMs = Date.now()) {
+  if (typeof iso !== 'string' || iso.trim() === '') return false;
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return false;
+  return ms <= nowMs;
+}
+
+function computeEvalLeaseSec(manifest) {
+  const baseTimeout = Number(manifest?.timeout_sec || 300);
+  const confirmTimeout = Number(manifest?.confirm_timeout_sec || baseTimeout);
+  const seedCount = Array.isArray(manifest?.confirm_seeds) ? manifest.confirm_seeds.length : 0;
+  const confirmTotal = manifest?.confirm_cmd ? confirmTimeout * Math.max(1, seedCount) : 0;
+  const guardTotal = manifest?.guard_cmd ? baseTimeout : 0;
+  return Math.max(baseTimeout + confirmTotal + guardTotal + 120, 300);
+}
+
+function acquireNamedLock(lockPath, leaseSec = DEFAULT_REPAIR_LOCK_LEASE_SEC, waitTimeoutMs = 15000) {
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const token = crypto.randomUUID();
+  const hostname = os.hostname();
+  const deadline = Date.now() + Math.max(1000, waitTimeoutMs);
+  let acquired = false;
+
+  while (!acquired) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx');
+      try {
+        const payload = JSON.stringify({
+          pid: process.pid,
+          host: hostname,
+          token,
+          acquired_at: new Date().toISOString(),
+          lease_sec: Math.max(5, leaseSec),
+        }) + '\n';
+        fs.writeFileSync(fd, payload, 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      acquired = true;
+      break;
+    } catch (err) {
+      if (!err || err.code !== 'EEXIST') throw err;
+      let canReclaim = false;
+      try {
+        const raw = fs.readFileSync(lockPath, 'utf8');
+        const holder = JSON.parse(raw);
+        const holderHost = String(holder?.host || '');
+        const holderPid = Number(holder?.pid);
+        const holderLease = Math.max(1, Number(holder?.lease_sec ?? leaseSec));
+        const acquiredMs = Date.parse(String(holder?.acquired_at || ''));
+        const ageSec = Number.isFinite(acquiredMs) ? (Date.now() - acquiredMs) / 1000 : Infinity;
+        if (holderHost === hostname) {
+          if (!isPidAliveSameHost(holderPid)) canReclaim = true;
+        } else if (ageSec >= Math.max(MIN_CROSS_HOST_STALE_LOCK_SEC, holderLease)) {
+          canReclaim = true;
+        }
+      } catch {
+        try {
+          const st = fs.statSync(lockPath);
+          if ((Date.now() - st.mtimeMs) / 1000 >= MIN_CROSS_HOST_STALE_LOCK_SEC) {
+            canReclaim = true;
+          }
+        } catch {
+          continue;
+        }
+      }
+      if (canReclaim) {
+        try { fs.rmSync(lockPath, { force: true }); } catch { /* retry */ }
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        die(`Timed out waiting for lock: ${lockPath}`);
+      }
+      sleepSyncMs(25);
+    }
+  }
+
+  let released = false;
+  return function release() {
+    if (released) return;
+    released = true;
+    try {
+      const current = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      if (current?.token === token) {
+        fs.rmSync(lockPath, { force: true });
+      }
+    } catch {
+      // already removed
+    }
+  };
+}
+
+function withRepairLock(runDirAbs, fn, opts = {}) {
+  const release = acquireNamedLock(
+    repairLockPathForRun(runDirAbs),
+    Number(opts.leaseSec ?? DEFAULT_REPAIR_LOCK_LEASE_SEC),
+    Number(opts.waitTimeoutMs ?? 15000)
+  );
+  try {
+    return fn();
+  } finally {
+    release();
+  }
+}
+
+function readRepairTokenDoc(runDirAbs, token) {
+  if (!token || !REPAIR_TOKEN_RE.test(token)) return null;
+  const { jsonPath } = repairTokenPaths(runDirAbs, token);
+  return readJsonFileOrNull(jsonPath);
+}
+
+function writeRepairTokenDoc(runDirAbs, doc) {
+  const { jsonPath } = repairTokenPaths(runDirAbs, doc.token);
+  writeFileAtomic(jsonPath, JSON.stringify(doc, null, 2) + '\n');
+}
+
+function listAllRepairTokenDocs(runDirAbs) {
+  const dir = repairsDirForRun(runDirAbs);
+  if (!fs.existsSync(dir)) return [];
+  const docs = [];
+  for (const name of fs.readdirSync(dir)) {
+    if (!name.endsWith('.json')) continue;
+    const fp = path.join(dir, name);
+    try {
+      const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'));
+      if (parsed && typeof parsed.token === 'string') {
+        docs.push(parsed);
+      }
+    } catch {
+      // ignore corrupt token file
+    }
+  }
+  return docs;
+}
+
+function reclaimExpiredRepairTokens(manifest, runDirAbs, nowMs = Date.now()) {
+  const docs = listAllRepairTokenDocs(runDirAbs);
+  const hostname = os.hostname();
+  const swarmState = readJsonFileOrNull(path.join(runDirAbs, 'swarm-state.json'));
+  const nowIso = new Date(nowMs).toISOString();
+  const reclaimed = [];
+
+  for (const doc of docs) {
+    if (TERMINAL_REPAIR_STATUSES.has(doc.status)) continue;
+    let nextStatus = null;
+    let settleReason = null;
+
+    if (doc.status === 'staging') {
+      const createdMs = Date.parse(String(doc.created_at || ''));
+      if (!Number.isFinite(createdMs) || nowMs - createdMs >= 60 * 1000) {
+        nextStatus = 'exhausted';
+        settleReason = 'staging-abandoned';
+      }
+    } else if (doc.status === 'evaluating') {
+      const leaseExpired = isIsoExpired(doc.eval_expires_at, nowMs);
+      const ownerDead = doc.eval_host === hostname && !isPidAliveSameHost(Number(doc.eval_pid));
+      if (leaseExpired || ownerDead) {
+        nextStatus = 'exhausted';
+        settleReason = leaseExpired ? 'eval-lease-expired' : 'eval-owner-dead';
+      }
+    } else if (doc.status === 'pending' || doc.status === 'checked_out') {
+      const ttlMs = Math.max(1, Number(doc.repair_ttl_sec || DEFAULT_REPAIR_TTL_SEC)) * 1000;
+      const createdMs = Date.parse(String(doc.created_at || ''));
+      const effectiveDeadline = (typeof doc.expires_at === 'string' && Number.isFinite(Date.parse(doc.expires_at)))
+        ? doc.expires_at
+        : (Number.isFinite(createdMs) ? new Date(createdMs + ttlMs).toISOString() : null);
+      if (effectiveDeadline && isIsoExpired(effectiveDeadline, nowMs)) {
+        nextStatus = 'expired';
+        settleReason = 'repair-ttl-expired';
+      } else if (swarmState && typeof swarmState === 'object') {
+        if (swarmState.status === 'closed' || (swarmState.incumbent_sha && swarmState.incumbent_sha !== doc.base_sha)) {
+          nextStatus = 'exhausted';
+          settleReason = 'swarm-state-healed';
+        } else {
+          const candidates = Array.isArray(swarmState.candidates) ? swarmState.candidates : [];
+          const repairCand = candidates.find((c) => c && c.repair_of_token === doc.token);
+          if (repairCand) {
+            if (['STALE_BASE', 'DISCARDED', 'DISCARDED_NOISE', 'REJECTED_CHEAT'].includes(repairCand.state)) {
+              nextStatus = 'exhausted';
+              settleReason = `swarm-repair-${repairCand.state.toLowerCase()}`;
+            }
+          } else {
+            const parentCand = candidates.find((c) => c && c.repair_token === doc.token);
+            if (parentCand && (parentCand.superseded_by || parentCand.state !== 'REPAIR_REQUESTED')) {
+              nextStatus = 'exhausted';
+              settleReason = 'swarm-parent-closed';
+            }
+          }
+        }
+      }
+    }
+
+    if (nextStatus) {
+      doc.status = nextStatus;
+      doc.attempts_left = 0;
+      doc.settle_reason = settleReason;
+      doc.settled_at = nowIso;
+      writeRepairTokenDoc(runDirAbs, doc);
+      reclaimed.push({ token: doc.token, status: nextStatus, reason: settleReason });
+    }
+  }
+  return reclaimed;
+}
+
+function listLiveClaimedTokens(runDirAbs) {
+  return listAllRepairTokenDocs(runDirAbs).filter((d) => d.status === 'checked_out' || d.status === 'evaluating');
+}
+
+function hasLiveEvaluatingToken(runDirAbs) {
+  return listAllRepairTokenDocs(runDirAbs).some((d) => d.status === 'evaluating');
+}
+
+function captureTempIndexPatch(repoRoot, changedFiles) {
+  if (!Array.isArray(changedFiles) || changedFiles.length === 0) {
+    return { ok: false, reason: 'patch-capture-failed' };
+  }
+  const tmpIdx = path.join(os.tmpdir(), `ar-ridx-${process.pid}-${crypto.randomBytes(6).toString('hex')}`);
+  const env = { ...process.env, GIT_INDEX_FILE: tmpIdx };
+  try {
+    const rt = spawnSync('git', ['read-tree', 'HEAD'], { cwd: repoRoot, env, encoding: 'utf8' });
+    if (rt.status !== 0) return { ok: false, reason: 'patch-capture-failed', detail: (rt.stderr || '').trim() };
+    const add = spawnSync('git', ['--literal-pathspecs', 'add', '-A', '--', ...changedFiles], { cwd: repoRoot, env, encoding: 'utf8' });
+    if (add.status !== 0) return { ok: false, reason: 'patch-capture-failed', detail: (add.stderr || '').trim() };
+    const diff = spawnSync(
+      'git',
+      [
+        '-c', 'diff.noprefix=false',
+        '-c', 'diff.mnemonicPrefix=false',
+        '-c', 'core.autocrlf=false',
+        '--literal-pathspecs',
+        'diff', '--cached', '--binary', '--no-ext-diff', '--no-textconv', 'HEAD', '--', ...changedFiles,
+      ],
+      { cwd: repoRoot, env, encoding: 'buffer', maxBuffer: MAX_REPAIR_PATCH_BYTES * 2 }
+    );
+    if (diff.status !== 0 || !diff.stdout || diff.stdout.length === 0) {
+      return { ok: false, reason: 'patch-capture-failed', detail: (diff.stderr || Buffer.alloc(0)).toString('utf8').trim() };
+    }
+    if (diff.stdout.length > MAX_REPAIR_PATCH_BYTES) {
+      return { ok: false, reason: 'patch-too-large', bytes: diff.stdout.length };
+    }
+    return { ok: true, buffer: diff.stdout, sha256: sha256Buffer(diff.stdout) };
+  } finally {
+    try { fs.rmSync(tmpIdx, { force: true }); } catch { /* ignore */ }
+  }
+}
+
+function parsePatchPaths(patchBuf) {
+  const text = (Buffer.isBuffer(patchBuf) ? patchBuf.toString('utf8') : String(patchBuf || ''));
+  const paths = new Set();
+  for (const line of text.split(/\r?\n/)) {
+    const m = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
+    if (m) {
+      paths.add(m[1]);
+      paths.add(m[2]);
+    } else if (line.startsWith('--- a/')) {
+      paths.add(line.slice(6).trim());
+    } else if (line.startsWith('+++ b/')) {
+      paths.add(line.slice(6).trim());
+    } else if (line.startsWith('rename from ')) {
+      paths.add(line.slice(12).trim());
+    } else if (line.startsWith('rename to ')) {
+      paths.add(line.slice(10).trim());
+    }
+  }
+  return Array.from(paths);
+}
+
+function validatePatchPathsForManifest(manifest, patchBuf) {
+  const paths = parsePatchPaths(patchBuf);
+  if (paths.length === 0) return { ok: false, reason: 'empty-patch-paths' };
+  const prot = manifest.protected_hashes || {};
+  for (const rawP of paths) {
+    if (rawP === '/dev/null') continue;
+    if (path.isAbsolute(rawP)) return { ok: false, reason: `absolute-patch-path:${rawP}` };
+    const norm = toPosix(rawP);
+    if (!norm || norm === '..' || norm.startsWith('../') || norm.includes('/../')) {
+      return { ok: false, reason: `traversal-patch-path:${rawP}` };
+    }
+    if (Object.prototype.hasOwnProperty.call(prot, norm)) {
+      return { ok: false, reason: `protected-patch-path:${norm}` };
+    }
+    if (matchesHoldout(norm, manifest.holdout_patterns)) {
+      return { ok: false, reason: `holdout-patch-path:${norm}` };
+    }
+    if (!matchesAnyGlob(norm, manifest.scope)) {
+      return { ok: false, reason: `out-of-scope-patch-path:${norm}` };
+    }
+  }
+  return { ok: true, paths };
+}
+
+function writeFileAtomic(fp, data) {
+  const dir = path.dirname(fp);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${fp}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+  const buf = Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'utf8');
+  let fd = null;
+  try {
+    fd = fs.openSync(tmpPath, 'w');
+    let written = 0;
+    while (written < buf.length) {
+      written += fs.writeSync(fd, buf, written, buf.length - written);
+    }
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmpPath, fp);
+    try {
+      const dfd = fs.openSync(dir, 'r');
+      try {
+        fs.fsyncSync(dfd);
+      } finally {
+        fs.closeSync(dfd);
+      }
+    } catch {
+      // best-effort directory fsync
+    }
+  } catch (err) {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+    try { fs.rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+    throw err;
+  }
+}
+
+function sha256NullableFile(absPath) {
+  if (!absPath || !fs.existsSync(absPath)) return null;
+  return sha256File(absPath);
+}
+
+function sha256Buffer(data) {
+  const buf = Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'utf8');
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function isPidAliveSameHost(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    if (err && err.code === 'ESRCH') return false;
+    // EPERM (or other non-ESRCH) means process exists
+    return true;
+  }
+}
+
+function sleepSyncMs(ms) {
+  const waitMs = Math.max(1, Number(ms) || 1);
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs);
+  } catch {
+    const until = Date.now() + waitMs;
+    while (Date.now() < until) { /* fallback busy wait */ }
+  }
+}
+
+function withManifestLock(runDirAbs, fn, opts = {}) {
+  const lockPath = manifestLockPathForRun(runDirAbs);
+  fs.mkdirSync(runDirAbs, { recursive: true });
+  const leaseSec = Math.max(5, Number(opts.leaseSec ?? DEFAULT_MANIFEST_LOCK_LEASE_SEC));
+  const waitTimeoutMs = Math.max(1000, Number(opts.waitTimeoutMs ?? 15000));
+  const token = crypto.randomUUID();
+  const hostname = os.hostname();
+  const deadline = Date.now() + waitTimeoutMs;
+  let acquired = false;
+
+  while (!acquired) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx');
+      try {
+        const payload = JSON.stringify({
+          pid: process.pid,
+          host: hostname,
+          token,
+          acquired_at: new Date().toISOString(),
+          lease_sec: leaseSec,
+        }) + '\n';
+        fs.writeFileSync(fd, payload, 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      acquired = true;
+      break;
+    } catch (err) {
+      if (!err || err.code !== 'EEXIST') throw err;
+      let canReclaim = false;
+      try {
+        const raw = fs.readFileSync(lockPath, 'utf8');
+        const holder = JSON.parse(raw);
+        const holderHost = String(holder?.host || '');
+        const holderPid = Number(holder?.pid);
+        const holderLease = Math.max(1, Number(holder?.lease_sec ?? DEFAULT_MANIFEST_LOCK_LEASE_SEC));
+        const acquiredMs = Date.parse(String(holder?.acquired_at || ''));
+        const ageSec = Number.isFinite(acquiredMs) ? (Date.now() - acquiredMs) / 1000 : Infinity;
+        if (holderHost === hostname) {
+          if (!isPidAliveSameHost(holderPid)) {
+            canReclaim = true;
+          }
+        } else if (ageSec >= Math.max(MIN_CROSS_HOST_STALE_LOCK_SEC, holderLease)) {
+          canReclaim = true;
+        }
+      } catch {
+        // Corrupt or disappearing lock file: reclaim only if mtime is old enough to avoid racing a fresh wx
+        try {
+          const st = fs.statSync(lockPath);
+          if ((Date.now() - st.mtimeMs) / 1000 >= MIN_CROSS_HOST_STALE_LOCK_SEC) {
+            canReclaim = true;
+          }
+        } catch {
+          continue;
+        }
+      }
+      if (canReclaim) {
+        try { fs.rmSync(lockPath, { force: true }); } catch { /* retry */ }
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        die(`Timed out waiting for manifest lock: ${lockPath}`);
+      }
+      sleepSyncMs(25);
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    try {
+      const current = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      if (current?.token === token) {
+        fs.rmSync(lockPath, { force: true });
+      }
+    } catch {
+      // lock already removed or unreadable
+    }
+  }
+}
+
+function updateManifestAtomic(manifestPath, mutator) {
+  const abs = path.resolve(manifestPath);
+  const runDirAbs = path.dirname(abs);
+  return withManifestLock(runDirAbs, () => {
+    const fresh = JSON.parse(fs.readFileSync(abs, 'utf8'));
+    if (mutator) mutator(fresh);
+    writeFileAtomic(abs, JSON.stringify(fresh, null, 2) + '\n');
+    return fresh;
+  });
+}
+
+function readJsonFileOrNull(fp) {
+  if (!fp || !fs.existsSync(fp)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(fp, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function recoverPendingItemsTx(manifestPath) {
+  const abs = path.resolve(manifestPath);
+  const runDirAbs = path.dirname(abs);
+  return withManifestLock(runDirAbs, () => {
+    const fresh = JSON.parse(fs.readFileSync(abs, 'utf8'));
+    const tx = fresh.pending_items_tx;
+    if (!tx || typeof tx !== 'object' || !tx.files || typeof tx.files !== 'object') {
+      return { recovered: false, manifest: fresh };
+    }
+    const repoRoot = fresh.repo_root;
+    const entries = Object.entries(tx.files);
+    const classified = [];
+    let nextCount = 0;
+    let tamperedMsg = null;
+
+    for (const [shaKey, spec] of entries) {
+      if (!spec || typeof spec !== 'object' || !spec.rel) {
+        tamperedMsg = `Malformed pending_items_tx entry for ${shaKey}`;
+        break;
+      }
+      const liveAbs = path.resolve(repoRoot, spec.rel);
+      const nextAbs = `${liveAbs}.next`;
+      const prevSha = spec.prev_sha ?? null;
+      const nextSha = spec.next_sha ?? null;
+      const liveSha = sha256NullableFile(liveAbs);
+
+      if (prevSha === nextSha) {
+        if (liveSha !== nextSha) {
+          tamperedMsg = `pending_items_tx UNCHANGED mismatch for ${spec.rel} (expected=${nextSha}, actual=${liveSha})`;
+          break;
+        }
+        classified.push({ shaKey, spec, liveAbs, nextAbs, prevSha, nextSha, liveSha, state: 'UNCHANGED' });
+      } else if (liveSha === nextSha) {
+        nextCount += 1;
+        classified.push({ shaKey, spec, liveAbs, nextAbs, prevSha, nextSha, liveSha, state: 'NEXT' });
+      } else if (liveSha === prevSha) {
+        classified.push({ shaKey, spec, liveAbs, nextAbs, prevSha, nextSha, liveSha, state: 'PREV' });
+      } else {
+        tamperedMsg = `pending_items_tx TAMPERED for ${spec.rel} (prev=${prevSha}, next=${nextSha}, actual=${liveSha})`;
+        break;
+      }
+    }
+
+    if (tamperedMsg) {
+      die(`tx-tampered: ${tamperedMsg}`);
+    }
+
+    if (nextCount === 0) {
+      // All non-unchanged entries are still at PREV: roll back cleanly
+      for (const item of classified) {
+        try { fs.rmSync(item.nextAbs, { force: true }); } catch { /* ignore */ }
+      }
+      fresh.pending_items_tx = null;
+      writeFileAtomic(abs, JSON.stringify(fresh, null, 2) + '\n');
+      return { recovered: true, action: 'rollback', manifest: fresh };
+    }
+
+    // Any NEXT: verify every remaining PREV with next_sha !== null has intact .next
+    for (const item of classified) {
+      if (item.state === 'PREV' && item.nextSha !== null) {
+        const stagedSha = sha256NullableFile(item.nextAbs);
+        if (stagedSha !== item.nextSha) {
+          die(`tx-incomplete-tampered: missing or corrupt ${item.spec.rel}.next (expected=${item.nextSha}, actual=${stagedSha})`);
+        }
+      }
+    }
+    for (const item of classified) {
+      if (item.state === 'PREV') {
+        if (item.nextSha !== null) {
+          fs.renameSync(item.nextAbs, item.liveAbs);
+        } else {
+          fs.rmSync(item.liveAbs, { force: true });
+        }
+      } else {
+        try { fs.rmSync(item.nextAbs, { force: true }); } catch { /* ignore */ }
+      }
+      fresh[item.shaKey] = item.nextSha;
+    }
+    try {
+      const dfd = fs.openSync(runDirAbs, 'r');
+      try { fs.fsyncSync(dfd); } finally { fs.closeSync(dfd); }
+    } catch { /* best-effort */ }
+    fresh.pending_items_tx = null;
+    writeFileAtomic(abs, JSON.stringify(fresh, null, 2) + '\n');
+    return { recovered: true, action: 'roll-forward', manifest: fresh };
+  });
+}
+
+function commitItemsTx(manifestPath, runDirAbs, stagedEntries, extraMutator) {
+  const abs = path.resolve(manifestPath);
+  const currentManifest = JSON.parse(fs.readFileSync(abs, 'utf8'));
+  const repoRoot = currentManifest.repo_root;
+  const runDirRel = toPosix(currentManifest.run_dir);
+  const txFiles = {};
+  const ops = [];
+
+  for (const entry of stagedEntries || []) {
+    const { shaKey, file, content } = entry;
+    const rel = toPosix(path.join(runDirRel, file));
+    const liveAbs = path.resolve(repoRoot, rel);
+    const nextAbs = `${liveAbs}.next`;
+    const prevSha = currentManifest[shaKey] ?? null;
+    const dataBuf = content === null || content === undefined
+      ? null
+      : (Buffer.isBuffer(content) ? content : Buffer.from(String(content), 'utf8'));
+    const nextSha = dataBuf === null ? null : sha256Buffer(dataBuf);
+    if (prevSha === nextSha) continue;
+    txFiles[shaKey] = { rel, prev_sha: prevSha, next_sha: nextSha };
+    ops.push({ shaKey, rel, liveAbs, nextAbs, dataBuf, prevSha, nextSha });
+  }
+
+  if (ops.length === 0) {
+    if (extraMutator) {
+      return updateManifestAtomic(abs, extraMutator);
+    }
+    return currentManifest;
+  }
+
+  // Stage all .next files atomically before recording tx intent
+  for (const op of ops) {
+    if (op.dataBuf !== null) {
+      writeFileAtomic(op.nextAbs, op.dataBuf);
+    }
+  }
+
+  try {
+    withManifestLock(runDirAbs, () => {
+      const fresh = JSON.parse(fs.readFileSync(abs, 'utf8'));
+      if (fresh.pending_items_tx != null) {
+        die('pending-tx-in-flight: unrecovered pending_items_tx already present in rsi-manifest.json');
+      }
+      fresh.pending_items_tx = {
+        created_at: new Date().toISOString(),
+        files: txFiles,
+      };
+      writeFileAtomic(abs, JSON.stringify(fresh, null, 2) + '\n');
+    });
+
+    // Apply all renames / deletions
+    for (const op of ops) {
+      if (op.dataBuf !== null) {
+        fs.renameSync(op.nextAbs, op.liveAbs);
+      } else {
+        fs.rmSync(op.liveAbs, { force: true });
+      }
+    }
+    try {
+      const dfd = fs.openSync(runDirAbs, 'r');
+      try { fs.fsyncSync(dfd); } finally { fs.closeSync(dfd); }
+    } catch { /* best-effort */ }
+
+    return withManifestLock(runDirAbs, () => {
+      const fresh = JSON.parse(fs.readFileSync(abs, 'utf8'));
+      for (const op of ops) {
+        fresh[op.shaKey] = op.nextSha;
+      }
+      if (extraMutator) extraMutator(fresh);
+      fresh.pending_items_tx = null;
+      writeFileAtomic(abs, JSON.stringify(fresh, null, 2) + '\n');
+      return fresh;
+    });
+  } catch (err) {
+    // Only unlink .next if tx was not persisted yet (otherwise leave intact for recoverPendingItemsTx)
+    try {
+      const check = readJsonFileOrNull(abs);
+      if (!check || check.pending_items_tx == null) {
+        for (const op of ops) {
+          try { fs.rmSync(op.nextAbs, { force: true }); } catch { /* ignore */ }
+        }
+      }
+    } catch { /* ignore */ }
+    throw err;
+  }
+}
+
+function getSoftHurtConfig(manifest) {
+  const raw = manifest && typeof manifest.soft_hurt === 'object' && manifest.soft_hurt !== null
+    ? manifest.soft_hurt
+    : null;
+  if (!raw) {
+    return {
+      mode: 'observe',
+      max_count: null,
+      margin: 0,
+      noise_floor: 0,
+      repair_max: 3,
+      scale: null,
+      norm_scale_0: null,
+    };
+  }
+  const mode = ['off', 'observe', 'enforce'].includes(raw.mode) ? raw.mode : 'observe';
+  const maxCount = Number.isInteger(raw.max_count) && raw.max_count >= 0 ? raw.max_count : null;
+  const margin = typeof raw.margin === 'number' && Number.isFinite(raw.margin) && raw.margin >= 0 ? raw.margin : 0;
+  const noiseFloor = typeof raw.noise_floor === 'number' && Number.isFinite(raw.noise_floor) && raw.noise_floor >= 0 ? raw.noise_floor : 0;
+  const repairMax = Number.isInteger(raw.repair_max) && raw.repair_max >= 0 ? raw.repair_max : 3;
+  const scale = raw.scale && Number.isFinite(raw.scale.min) && Number.isFinite(raw.scale.max) && raw.scale.max > raw.scale.min
+    ? { min: Number(raw.scale.min), max: Number(raw.scale.max) }
+    : null;
+  const normScale0 = typeof raw.norm_scale_0 === 'number' && Number.isFinite(raw.norm_scale_0) && raw.norm_scale_0 > 0
+    ? raw.norm_scale_0
+    : null;
+  return {
+    mode,
+    max_count: maxCount,
+    margin,
+    noise_floor: noiseFloor,
+    repair_max: repairMax,
+    scale,
+    norm_scale_0: normScale0,
+  };
+}
+
+function parseSoftHurtScale(rawVal) {
+  const s = String(rawVal ?? '').trim();
+  const parts = s.split(',').map((p) => p.trim());
+  if (parts.length !== 2 || parts[0] === '' || parts[1] === '') {
+    die(`Invalid --soft-hurt-scale: ${rawVal} (expected <min,max> with finite max > min)`, 64);
+  }
+  const minVal = Number(parts[0]);
+  const maxVal = Number(parts[1]);
+  if (!Number.isFinite(minVal) || !Number.isFinite(maxVal) || maxVal <= minVal) {
+    die(`Invalid --soft-hurt-scale: ${rawVal} (expected finite numbers with max > min)`, 64);
+  }
+  return { min: minVal, max: maxVal };
+}
+
+function mergeVerifyOnlySoftHurtMetrics(target, metricsObj) {
+  if (!metricsObj || typeof metricsObj !== 'object') return;
+  for (const [k, v] of Object.entries(metricsObj)) {
+    target[`verify.${k}`] = v;
+    if (!Object.prototype.hasOwnProperty.call(target, k)) {
+      target[k] = v;
+    }
+  }
 }
 
 function normalizeOptionalPassFlag(raw) {
@@ -543,18 +1312,590 @@ function shouldPinIncumbentItems(manifest, itemInfo) {
   if (!itemInfo || !itemInfo.present || itemInfo.exceededCap || itemInfo.items.length === 0) {
     return false;
   }
-  if (itemInfo.source === 'item_scores' || Boolean(manifest.bootstrap_ci)) {
+  if (
+    itemInfo.source === 'item_scores' ||
+    Boolean(manifest.bootstrap_ci) ||
+    getSoftHurtConfig(manifest).mode === 'enforce'
+  ) {
     return true;
   }
   return (manifest.guard_metric_rules || []).some((r) =>
-    /\b(?:verify\.)?(?:pass_to_fail_count|pass_to_fail_rate|high_cost_flip_count)\b/.test(String(r || ''))
+    SOFT_HURT_GUARD_KEYS_RE.test(String(r || ''))
   );
 }
 
 function writeIncumbentItemsSnapshot(runDirAbs, items) {
   const fp = incumbentItemsPathForRun(runDirAbs);
-  fs.writeFileSync(fp, JSON.stringify(items) + '\n', 'utf8');
+  writeFileAtomic(fp, JSON.stringify(items) + '\n');
   return sha256File(fp);
+}
+
+function numericScoreForSoftHurt(item) {
+  if (item && typeof item.score === 'number' && Number.isFinite(item.score)) {
+    return item.score;
+  }
+  if (item && typeof item.passed === 'boolean') {
+    return item.passed ? 1 : 0;
+  }
+  return null;
+}
+
+function hasUnscoreableItems(items) {
+  return (items || []).some((item) => numericScoreForSoftHurt(item) === null);
+}
+
+function computeSoftHurtMetrics(matchedPairs, direction, softHurtCfg, highCostFlipCount = 0) {
+  const cfg = softHurtCfg || getSoftHurtConfig(null);
+  const deltaFloor = Number.isFinite(cfg.noise_floor) && cfg.noise_floor >= 0 ? cfg.noise_floor : 0;
+  const margin = Number.isFinite(cfg.margin) && cfg.margin >= 0 ? cfg.margin : 0;
+  const scoreable = [];
+  let invalidItemCount = 0;
+
+  for (const pair of matchedPairs || []) {
+    const sInc = numericScoreForSoftHurt(pair?.inc);
+    const sCand = numericScoreForSoftHurt(pair?.cand);
+    if (sInc === null || sCand === null) {
+      invalidItemCount += 1;
+      continue;
+    }
+    scoreable.push({ inc: pair.inc, cand: pair.cand, sInc, sCand });
+  }
+
+  if (cfg.mode === 'enforce' && invalidItemCount > 0) {
+    return {
+      ok: false,
+      passed: false,
+      reason: 'invalid-item-score',
+      hard_guard_fail: true,
+      invalid_item_count: invalidItemCount,
+      metrics: null,
+    };
+  }
+  if (scoreable.length === 0) {
+    return {
+      ok: true,
+      passed: true,
+      skipped: 'invalid-item-score',
+      invalid_item_count: invalidItemCount,
+      metrics: null,
+    };
+  }
+
+  const N = scoreable.length;
+  let hurtCount = 0;
+  let gainCount = 0;
+  let flipOnlyHurtCount = 0;
+  let contradictoryFlipCount = 0;
+  let hurtSum = 0;
+  let grossGainSum = 0;
+  let contraNetSum = 0;
+  let noiseNetSum = 0;
+  let netGainSum = 0;
+  const hurtItems = [];
+  const gainItems = [];
+
+  for (const { inc, cand, sInc, sCand } of scoreable) {
+    const d = direction === 'lower_is_better' ? (sInc - sCand) : (sCand - sInc);
+    const flipDown = inc.passed === true && cand.passed === false;
+    const flipUp = inc.passed === false && cand.passed === true;
+    const inHurt = d < -deltaFloor || flipDown;
+    const inGain = !inHurt && (d > deltaFloor || flipUp);
+
+    if (inHurt) {
+      hurtCount += 1;
+      if (hurtItems.length < 20) {
+        hurtItems.push({
+          id: String(cand.id || inc.id),
+          inc_score: sInc,
+          cand_score: sCand,
+          inc_passed: inc.passed,
+          cand_passed: cand.passed,
+          delta: Number(d.toFixed(6)),
+        });
+      }
+    }
+    if (inGain) {
+      gainCount += 1;
+      if (gainItems.length < 20) gainItems.push(String(cand.id || inc.id));
+    }
+    if (flipDown && d >= -deltaFloor) flipOnlyHurtCount += 1;
+    if ((flipDown && d > deltaFloor) || (flipUp && d < -deltaFloor)) {
+      contradictoryFlipCount += 1;
+    }
+
+    if (d < -deltaFloor) {
+      hurtSum += -d;
+    } else if (d > deltaFloor) {
+      if (inHurt) contraNetSum += d;
+      else grossGainSum += d;
+    } else {
+      noiseNetSum += d;
+    }
+    netGainSum += d;
+  }
+
+  const hurt = Number((hurtSum / N).toFixed(12));
+  const grossGain = Number((grossGainSum / N).toFixed(12));
+  const contraNet = Number((contraNetSum / N).toFixed(12));
+  const noiseNet = Number((noiseNetSum / N).toFixed(12));
+  const netGain = Number((netGainSum / N).toFixed(12));
+  const hMax = cfg.max_count !== null && cfg.max_count !== undefined
+    ? cfg.max_count
+    : Math.max(2, Math.floor(0.10 * N));
+
+  let passed = true;
+  let reason = null;
+  let hardGuardFail = false;
+
+  if (highCostFlipCount > 0) {
+    passed = false;
+    reason = 'high-cost-flip';
+    hardGuardFail = true;
+  } else if (hurtCount > hMax) {
+    passed = false;
+    reason = 'soft-hurt-max-count';
+  } else if (
+    hurtCount > 0 &&
+    !(
+      gainCount >= 1 &&
+      grossGain > 2 * hurt + SOFT_HURT_EPS &&
+      netGain > Math.max(hurt, margin) + SOFT_HURT_EPS
+    )
+  ) {
+    passed = false;
+    reason = 'soft-hurt-net-gain';
+  } else if (flipOnlyHurtCount > 0 && !(gainCount > hurtCount)) {
+    passed = false;
+    reason = 'soft-hurt-flip-only';
+  }
+
+  return {
+    ok: true,
+    passed,
+    reason,
+    hard_guard_fail: hardGuardFail,
+    invalid_item_count: invalidItemCount,
+    scope: 'per_item_proxy',
+    pair_count: N,
+    h_max: hMax,
+    margin,
+    noise_floor: deltaFloor,
+    decomposition: {
+      hurt,
+      gross_gain: grossGain,
+      noise_net: noiseNet,
+      contra_net: contraNet,
+      net_gain: netGain,
+    },
+    metrics: {
+      hurt_count: hurtCount,
+      gain_count: gainCount,
+      flip_only_hurt_count: flipOnlyHurtCount,
+      contradictory_flip_count: contradictoryFlipCount,
+      soft_hurt_penalty: hurt,
+      soft_hurt_gross_gain: grossGain,
+      soft_hurt_net_gain: netGain,
+    },
+    hurt_items: hurtItems,
+    gain_items: gainItems,
+  };
+}
+
+function computeNormScale0(items) {
+  const absVals = [];
+  let maxAbs = 0;
+  for (const item of items || []) {
+    if (typeof item?.score === 'number' && Number.isFinite(item.score)) {
+      const a = Math.abs(item.score);
+      absVals.push(a);
+      if (a > maxAbs) maxAbs = a;
+    }
+  }
+  if (absVals.length === 0) return null;
+  absVals.sort((a, b) => a - b);
+  const mid = Math.floor(absVals.length / 2);
+  const median = absVals.length % 2 === 1
+    ? absVals[mid]
+    : (absVals[mid - 1] + absVals[mid]) / 2;
+  return median > 1e-9 ? Number(median.toFixed(12)) : Number(Math.max(maxAbs, 1.0).toFixed(12));
+}
+
+function computeItemObey(item, direction, scale, itemsSource) {
+  if (!item || typeof item !== 'object') return null;
+  const hasFiniteScore = typeof item.score === 'number' && Number.isFinite(item.score);
+  if (scale && Number.isFinite(scale.min) && Number.isFinite(scale.max) && scale.max > scale.min) {
+    if (hasFiniteScore) {
+      const span = scale.max - scale.min;
+      const raw = direction === 'lower_is_better'
+        ? (scale.max - item.score) / span
+        : (item.score - scale.min) / span;
+      return Math.max(0, Math.min(1, raw));
+    }
+    if (typeof item.passed === 'boolean') return item.passed ? 1 : 0;
+    return null;
+  }
+  if (itemsSource === 'case_outcomes' || (!hasFiniteScore && typeof item.passed === 'boolean')) {
+    return typeof item.passed === 'boolean' ? (item.passed ? 1 : 0) : null;
+  }
+  // Unbounded continuous score without explicit scale: never fall back to passed boolean
+  return null;
+}
+
+function truncateIdForDigest(id, maxLen = REGRET_ID_MAX_CHARS) {
+  const s = String(id ?? '').trim();
+  if (s.length <= maxLen) return s;
+  return `${s.slice(0, Math.max(1, maxLen - 3))}...`;
+}
+
+function buildClusterPrefixCounts(allItems) {
+  const counts = new Map();
+  for (const item of allItems || []) {
+    if (item && String(item.cluster_id || '').trim()) continue;
+    const prefix = rawIdPrefix(item?.id);
+    if (!prefix) continue;
+    counts.set(prefix, (counts.get(prefix) || 0) + 1);
+  }
+  return counts;
+}
+
+function rawIdPrefix(id) {
+  const s = String(id ?? '').trim();
+  if (!s) return '';
+  const colonIdx = s.indexOf(':');
+  if (colonIdx > 0) return s.slice(0, colonIdx);
+  const slashIdx = s.indexOf('/');
+  if (slashIdx > 0) return s.slice(0, slashIdx);
+  const m = s.match(/^(.+)_\d+$/);
+  if (m && m[1]) return m[1];
+  return '';
+}
+
+function deriveDigestCluster(item, prefixCounts) {
+  const explicit = String(item?.cluster_id || '').trim();
+  if (explicit) return truncateIdForDigest(explicit, 32);
+  const prefix = rawIdPrefix(item?.id);
+  if (prefix && (prefixCounts.get(prefix) || 0) >= 2) {
+    return truncateIdForDigest(prefix, 32);
+  }
+  return 'unclustered';
+}
+
+function computeRegretEntry(curr, anchor, other, direction, scale, itemsSource, s0, noiseFloor) {
+  const obeyCurr = computeItemObey(curr, direction, scale, itemsSource);
+  const deltaGap = obeyCurr !== null ? Number((1 - obeyCurr).toFixed(6)) : null;
+  let deltaHurt = 0;
+
+  if (anchor && other) {
+    const flipDown = anchor.passed === true && other.passed === false;
+    if (flipDown) {
+      deltaHurt = 1.0;
+    } else {
+      const obeyAnchor = computeItemObey(anchor, direction, scale, itemsSource);
+      const obeyOther = computeItemObey(other, direction, scale, itemsSource);
+      if (obeyAnchor !== null && obeyOther !== null) {
+        deltaHurt = Math.max(0, obeyAnchor - obeyOther);
+      } else if (
+        typeof anchor.score === 'number' && Number.isFinite(anchor.score) &&
+        typeof other.score === 'number' && Number.isFinite(other.score)
+      ) {
+        const d = direction === 'lower_is_better'
+          ? (anchor.score - other.score)
+          : (other.score - anchor.score);
+        deltaHurt = d < -noiseFloor ? Math.min(1, Math.abs(d) / s0) : 0;
+      }
+    }
+  }
+  deltaHurt = Number(deltaHurt.toFixed(6));
+  const priority = Number((deltaHurt + (deltaGap ?? 0)).toFixed(6));
+  return { obeyCurr, deltaGap, deltaHurt, priority };
+}
+
+function updateRegretStreaks(prevStreaks, incItems, prevIncItems, manifest, iteration, isBaseline) {
+  const cfg = getSoftHurtConfig(manifest);
+  const direction = manifest.direction || 'higher_is_better';
+  const itemsSource = manifest.incumbent_items_source || null;
+  const rubricEpoch = Number(manifest.rubric_epoch ?? 1);
+  const noiseFloor = Number.isFinite(cfg.noise_floor) && cfg.noise_floor >= 0 ? cfg.noise_floor : 0;
+  const s0 = (Number.isFinite(cfg.norm_scale_0) && cfg.norm_scale_0 > 0)
+    ? cfg.norm_scale_0
+    : (computeNormScale0(incItems) ?? 1.0);
+  const prevMap = new Map();
+  for (const it of prevIncItems || []) {
+    if (it && it.id) prevMap.set(String(it.id), it);
+  }
+  const prevEntries = (prevStreaks && Number(prevStreaks.rubric_epoch ?? 1) === rubricEpoch && prevStreaks.items && typeof prevStreaks.items === 'object')
+    ? prevStreaks.items
+    : {};
+  const nextItems = {};
+
+  for (const curr of incItems || []) {
+    const id = String(curr?.id || '').trim();
+    if (!id) continue;
+    const prevItem = isBaseline ? null : (prevMap.get(id) || null);
+    const { obeyCurr, deltaHurt } = computeRegretEntry(
+      curr,
+      prevItem,
+      prevItem ? curr : null,
+      direction,
+      cfg.scale,
+      itemsSource,
+      s0,
+      noiseFloor
+    );
+    if (isBaseline) {
+      nextItems[id] = {
+        streak: obeyCurr === 1 ? 1 : 0,
+        pinned: false,
+        last_iter: 0,
+      };
+    } else if (obeyCurr === 1 && deltaHurt === 0) {
+      const prevStreak = Number(prevEntries[id]?.streak || 0);
+      const streak = prevStreak + 1;
+      nextItems[id] = {
+        streak,
+        pinned: streak >= 2,
+        last_iter: iteration,
+      };
+    } else {
+      nextItems[id] = {
+        streak: 0,
+        pinned: false,
+        last_iter: iteration,
+      };
+    }
+  }
+
+  return {
+    version: '1.0.0',
+    rubric_epoch: rubricEpoch,
+    last_keep_iter: isBaseline ? 0 : iteration,
+    items: nextItems,
+  };
+}
+
+function buildRegretDigest({
+  incItems,
+  compareItems = null,
+  compareMode = 'baseline',
+  streaksDoc = null,
+  manifest,
+  iteration = 0,
+  lastRejectedSource = 'none',
+  itemsSourceOverride = undefined,
+  note = null,
+}) {
+  const cfg = getSoftHurtConfig(manifest);
+  const direction = manifest.direction || 'higher_is_better';
+  const itemsSource = itemsSourceOverride !== undefined ? itemsSourceOverride : (manifest.incumbent_items_source || null);
+  const rubricEpoch = Number(manifest.rubric_epoch ?? 1);
+  const noiseFloor = Number.isFinite(cfg.noise_floor) && cfg.noise_floor >= 0 ? cfg.noise_floor : 0;
+  const s0 = (Number.isFinite(cfg.norm_scale_0) && cfg.norm_scale_0 > 0)
+    ? cfg.norm_scale_0
+    : (computeNormScale0(incItems) ?? 1.0);
+
+  const cmpMap = new Map();
+  for (const it of compareItems || []) {
+    if (it && it.id) cmpMap.set(String(it.id), it);
+  }
+  const streakItems = (streaksDoc && Number(streaksDoc.rubric_epoch ?? 1) === rubricEpoch && streaksDoc.items && typeof streaksDoc.items === 'object')
+    ? streaksDoc.items
+    : {};
+  const prefixCounts = buildClusterPrefixCounts(incItems);
+
+  const regressed = [];
+  const gapClusters = new Map();
+  const masteredClusters = new Map();
+  let unsolvedGapCount = 0;
+  let masteredCount = 0;
+  let pinnedCount = 0;
+  let unboundedNonRegressedCount = 0;
+  let boundedCount = 0;
+
+  for (const curr of incItems || []) {
+    const id = String(curr?.id || '').trim();
+    if (!id) continue;
+    const cmpItem = cmpMap.get(id) || null;
+    const anchor = compareMode === 'promoted' ? cmpItem : (compareMode === 'rejected' ? curr : null);
+    const other = compareMode === 'promoted' ? curr : (compareMode === 'rejected' ? cmpItem : null);
+    const { obeyCurr, deltaGap, deltaHurt, priority } = computeRegretEntry(
+      curr, anchor, other, direction, cfg.scale, itemsSource, s0, noiseFloor
+    );
+    const cluster = deriveDigestCluster(curr, prefixCounts);
+    if (obeyCurr !== null) boundedCount += 1;
+
+    if (deltaHurt > 0) {
+      regressed.push({
+        id: truncateIdForDigest(id),
+        p: priority,
+        h: deltaHurt,
+        ...(cluster !== 'unclustered' ? { c: cluster } : {}),
+      });
+    } else if (obeyCurr !== null && deltaGap > 0) {
+      unsolvedGapCount += 1;
+      let bucket = gapClusters.get(cluster);
+      if (!bucket) {
+        bucket = { cluster, count: 0, max_p: 0, samples: [] };
+        gapClusters.set(cluster, bucket);
+      }
+      bucket.count += 1;
+      if (priority > bucket.max_p) bucket.max_p = priority;
+      if (bucket.samples.length < 2) bucket.samples.push(truncateIdForDigest(id));
+    } else if (obeyCurr === 1) {
+      masteredCount += 1;
+      if (streakItems[id]?.pinned) pinnedCount += 1;
+      masteredClusters.set(cluster, (masteredClusters.get(cluster) || 0) + 1);
+    } else {
+      unboundedNonRegressedCount += 1;
+    }
+  }
+
+  regressed.sort((a, b) => (b.p - a.p) || (b.h - a.h) || a.id.localeCompare(b.id));
+  const gapArr = Array.from(gapClusters.values())
+    .sort((a, b) => (b.count - a.count) || (b.max_p - a.max_p) || a.cluster.localeCompare(b.cluster))
+    .slice(0, 5)
+    .map((g) => ({ c: g.cluster, n: g.count, s: g.samples }));
+  const masteredArr = Array.from(masteredClusters.entries())
+    .sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]))
+    .slice(0, 5)
+    .map(([c, n]) => ({ c, n }));
+
+  const digest = {
+    v: '1.0',
+    rubric_epoch: rubricEpoch,
+    iter: iteration,
+    source: compareMode,
+    last_rejected_source: lastRejectedSource,
+    ...(note ? { note } : {}),
+    counts: {
+      total: (incItems || []).length,
+      regressed: regressed.length,
+      unsolved_gap: unsolvedGapCount,
+      mastered: masteredCount,
+      pinned: pinnedCount,
+      unbounded_non_regressed: unboundedNonRegressedCount,
+      bounded_count: boundedCount,
+    },
+    regressed: regressed.slice(0, 8),
+    unsolved_gap: gapArr,
+    mastered: masteredArr,
+  };
+
+  // Enforce hard <= 1280 chars (<= 320 tok at Math.ceil(chars / 4))
+  let serialized = JSON.stringify(digest);
+  while (serialized.length > REGRET_DIGEST_MAX_CHARS && digest.unsolved_gap.some((g) => g.s.length > 0)) {
+    const lastWithSample = [...digest.unsolved_gap].reverse().find((g) => g.s.length > 0);
+    if (!lastWithSample) break;
+    lastWithSample.s.pop();
+    serialized = JSON.stringify(digest);
+  }
+  while (serialized.length > REGRET_DIGEST_MAX_CHARS && digest.mastered.length > 0) {
+    digest.mastered.pop();
+    serialized = JSON.stringify(digest);
+  }
+  while (serialized.length > REGRET_DIGEST_MAX_CHARS && digest.unsolved_gap.length > 0) {
+    digest.unsolved_gap.pop();
+    serialized = JSON.stringify(digest);
+  }
+  while (serialized.length > REGRET_DIGEST_MAX_CHARS && digest.regressed.length > 0) {
+    digest.regressed.pop();
+    serialized = JSON.stringify(digest);
+  }
+  return digest;
+}
+
+function writeRegretDigest(runDirAbs, digest) {
+  writeFileAtomic(regretDigestPathForRun(runDirAbs), JSON.stringify(digest) + '\n');
+}
+
+function loadRegretStreaks(runDirAbs) {
+  return readJsonFileOrNull(regretStreaksPathForRun(runDirAbs));
+}
+
+function loadRegretDigest(runDirAbs) {
+  return readJsonFileOrNull(regretDigestPathForRun(runDirAbs));
+}
+
+function renderRegretMarkdown(digest, maxChars = REGRET_DIGEST_MAX_CHARS) {
+  if (!digest || typeof digest !== 'object') return '_No regret-digest.json recorded._';
+  const c = digest.counts || {};
+  const gapLabel = (c.bounded_count > 0 || c.unsolved_gap > 0 || c.mastered > 0) ? String(c.unsolved_gap ?? 0) : 'na';
+  const lines = [
+    `Regret (epoch=${digest.rubric_epoch ?? 1}, iter=${digest.iter ?? 0}, src=${digest.source || 'none'}, last_rej=${digest.last_rejected_source || 'none'}): R=${c.regressed ?? 0} G=${gapLabel} M=${c.mastered ?? 0}(pin=${c.pinned ?? 0}) U=${c.unbounded_non_regressed ?? 0}`,
+  ];
+  if (digest.note) lines.push(`Note: ${digest.note}`);
+  if (Array.isArray(digest.regressed) && digest.regressed.length > 0) {
+    lines.push('Regressed (narrow trigger preconditions first): ' + digest.regressed.map((r) => `${r.id}(h=${r.h})`).join(', '));
+  }
+  if (Array.isArray(digest.unsolved_gap) && digest.unsolved_gap.length > 0) {
+    lines.push('Unsolved Gap: ' + digest.unsolved_gap.map((g) => `${g.c}(${g.n}${g.s?.length ? `: ${g.s.join(',')}` : ''})`).join('; '));
+  }
+  if (Array.isArray(digest.mastered) && digest.mastered.length > 0) {
+    lines.push('Mastered (do not overwrite): ' + digest.mastered.map((m) => `${m.c}(${m.n})`).join(', '));
+  }
+  const out = lines.join('\n');
+  return out.length > maxChars ? out.slice(0, Math.max(0, maxChars - 3)) + '...' : out;
+}
+
+function buildRegretSummaryForCritic(manifest, runDirAbs, maxChars = REGRET_CRITIC_MAX_CHARS) {
+  const digest = loadRegretDigest(runDirAbs);
+  if (!digest) return null;
+  const manifestEpoch = Number(manifest.rubric_epoch ?? 1);
+  if (Number(digest.rubric_epoch ?? 1) !== manifestEpoch) return null;
+  const compact = JSON.parse(JSON.stringify(digest));
+  let txt = JSON.stringify(compact);
+  while (txt.length > maxChars && compact.unsolved_gap?.length > 0) {
+    compact.unsolved_gap.pop();
+    txt = JSON.stringify(compact);
+  }
+  while (txt.length > maxChars && compact.mastered?.length > 0) {
+    compact.mastered.pop();
+    txt = JSON.stringify(compact);
+  }
+  while (txt.length > maxChars && compact.regressed?.length > 0) {
+    compact.regressed.pop();
+    txt = JSON.stringify(compact);
+  }
+  return compact;
+}
+
+function cmdRegret(argv) {
+  const action = (argv[0] || '').trim().toLowerCase();
+  if (action === '--help' || action === '-h' || action === 'help') {
+    printHelp('regret');
+    process.exit(0);
+  }
+  if (action !== 'show') {
+    die('Usage: rsi-gate.mjs regret show --manifest <path> [--format md|json]', 64);
+  }
+  const flags = parseCliFlags(argv.slice(1), {
+    subcommand: 'regret show',
+    allowedKeys: ['manifest', 'format'],
+  });
+  if (flags.help) {
+    printHelp('regret');
+    process.exit(0);
+  }
+  if (!flags.manifest) die('--manifest is required');
+  const format = flags.format ? String(flags.format).trim().toLowerCase() : 'json';
+  if (!['json', 'md'].includes(format)) {
+    die(`Invalid --format: ${flags.format} (expected json|md)`, 64);
+  }
+  const { manifest } = loadManifest(flags.manifest);
+  const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
+  const digest = loadRegretDigest(runDirAbs);
+  if (!digest) {
+    if (format === 'md') {
+      console.log('_No regret-digest.json recorded._');
+    } else {
+      emitJson({ ok: true, present: false, digest: null });
+    }
+    return;
+  }
+  if (format === 'md') {
+    console.log(renderRegretMarkdown(digest));
+  } else {
+    emitJson({ ok: true, present: true, digest });
+  }
 }
 
 function loadIncumbentItemsSnapshot(runDirAbs) {
@@ -1118,7 +2459,28 @@ const SUBCOMMAND_HELP = {
     '  --smoke-cmd <cmd>            Clean pre-init verifier sensitivity smoke check command',
     '  --bootstrap-ci               Enable Stage 1.5 clustered paired bootstrap check before Confirm',
     '  --bootstrap-alpha <num>      Significance level for clustered bootstrap CI (default: 0.05)',
+    '  --soft-hurt-mode <mode>      off | observe (default) | enforce (init-pinned Soft-HURT gate)',
+    '  --soft-hurt-max-count <int>  Max hurt items allowed in enforce mode (default: max(2, floor(0.10*N)))',
+    '  --soft-hurt-margin <num>     Extra NetGain margin when hurt_count > 0 (default: 0)',
+    '  --soft-hurt-noise-floor <n>  Per-item dead-zone delta noise floor >= 0 (default: 0)',
+    '  --soft-hurt-repair-max <int> Max isolated hurt items eligible for 1-shot scoped repair (default: 3)',
+    '  --soft-hurt-scale <min,max>  Fixed continuous item bounds for obey(i) regret normalization',
     '  --allow-dirty                Allow starting on dirty tracked files (locks pre-existing edits)',
+  ],
+  'repair-checkout': [
+    'Usage: rsi-gate.mjs repair-checkout --manifest <path> --token <token> [--worktree <slug>]',
+    '',
+    'Check out a pending 1-shot Soft-HURT repair patch cleanly onto serial repo or isolated worker worktree.',
+  ],
+  'repair-abandon': [
+    'Usage: rsi-gate.mjs repair-abandon --manifest <path> --token <token> [--reason <text>]',
+    '',
+    'Abandon a pending or checked-out 1-shot repair token (serial runs increment consecutive_non_keep).',
+  ],
+  regret: [
+    'Usage: rsi-gate.mjs regret show --manifest <path> [--format md|json]',
+    '',
+    'Display the compact Directional Regret 3-partition digest (regret-digest.json).',
   ],
   'check-scope': [
     'Usage: rsi-gate.mjs check-scope --manifest <path>',
@@ -1136,6 +2498,8 @@ const SUBCOMMAND_HELP = {
     '',
     'Optional:',
     '  --from-sha <sha>             Squash-merge candidate commit onto incumbent before gating',
+    '  --repair-of <token>          Evaluate a 1-shot Soft-HURT repair candidate (subset edits relax margin to 0)',
+    '  --worker <slug>              Swarm worker slug bound to --repair-of checkout',
     '  --description <text>         Hypothesis + knob description (NOT --hypothesis / --notes)',
     '  --problem-id <P_k|new>       Existing SIM problem ID (or "new")',
     '  --problem-name <text>        Concise root-cause hypothesis when opening a problem',
@@ -1217,7 +2581,7 @@ const SUBCOMMAND_HELP = {
     '',
     'Subcommands:',
     '  register  (--manifest <path> | --run-dir <dir>) --stage-id <id> --hypothesis <text> --axis <name> --pass-criteria <expr> --kill-criteria <expr> [--min-effect <expr_or_num>] [--dumb-baseline <val>] [--dataset-hashes <json|csv>] [--budget <text>]',
-    '  complete  (--manifest <path> | --run-dir <dir>) --stage-id <id> --outcome <PASS|KILL_STAGE> --evidence <text> [--observed-effect <num>] [--metrics-json <json>] [--force-order]',
+    '  complete  (--manifest <path> | --run-dir <dir>) --stage-id <id> --outcome <PASS|KILL_STAGE> --evidence <text> [--observed-effect <num>] [--metrics-json <json>] [--holdout-id <id> [--ack-degraded-holdout] [--holdout-metric <num>]] [--force-order]',
     '  status    (--manifest <path> | --run-dir <dir>) [--format json|md]',
   ],
   holdout: [
@@ -1227,7 +2591,7 @@ const SUBCOMMAND_HELP = {
     '',
     'Subcommands:',
     '  status  [--holdout-id <id>] [--repo-root <dir>] [--format json|md]',
-    '  record  --holdout-id <id> [--run-dir <dir>] [--command <cmd>] [--metric <num>] [--ok <true|false>] [--notes <text>] [--repo-root <dir>]',
+    '  record  --holdout-id <id> [--run-dir <dir>] [--source <discover|staged|rsi|cli>] [--command <cmd>] [--metric <num>] [--ok <true|false>] [--notes <text>] [--strict] [--ack-degraded-holdout] [--repo-root <dir>]',
     '  check   --holdout-id <id> [--max-opens 1] [--repo-root <dir>]',
   ],
   'critic-packet': [
@@ -1238,7 +2602,7 @@ const SUBCOMMAND_HELP = {
   ],
   worktree: ['--manifest', 'manifest'],
   'worktree-sync': [
-    'Usage: rsi-gate.mjs worktree-sync --manifest <path> (--name <worker_slug> | --all) [--base-sha <sha>]',
+    'Usage: rsi-gate.mjs worktree-sync --manifest <path> (--name <worker_slug> | --all) [--base-sha <sha>] [--force]',
   ],
   amend: [
     'Usage: rsi-gate.mjs amend <request|status|apply> --manifest <path> [options]',
@@ -1287,6 +2651,9 @@ function printHelp(subcmd) {
     '  worktree-sync   Sync existing swarm worker worktrees to incumbent/base SHA (preserves symlinks)',
     '  worktree-clean  Remove swarm worker worktrees and prune git worktree metadata',
     '  sim             Manage Self-Improvement Memory: show | merge | consolidate | publish | record-probe',
+    '  regret          Show Directional Regret 3-partition digest: show',
+    '  repair-checkout Apply pending 1-shot Soft-HURT repair patch cleanly onto repo or worktree',
+    '  repair-abandon  Abandon pending/checked-out 1-shot repair token',
     '  stepping-stone  Manage Pareto Stepping-Stone Archive (max 4): add | list | prune',
     '  stage           Manage TS-RSI stage-ledger.json: register | complete | status',
     '  holdout         Track project-level holdout opens: status | record | check',
@@ -1406,11 +2773,11 @@ function loadManifest(manifestPath) {
 }
 
 function saveManifest(manifestPath, manifest) {
-  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+  writeFileAtomic(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
 }
 
 const VALID_SIM_ACTIONS = new Set(['add', 'revise', 'replace', 'remove']);
-const SIM_RECORD_STATUSES = new Set(['keep', 'discard', 'discard-noise', 'guard-fail', 'verified-no-change']);
+const SIM_RECORD_STATUSES = new Set(['keep', 'discard', 'discard-noise', 'guard-fail', 'soft-hurt-fail', 'verified-no-change']);
 
 function sanitizeModuleSlug(name) {
   const raw = String(name || 'module').toLowerCase().trim();
@@ -1604,7 +2971,7 @@ function updateLoopControl(manifest, status) {
     lc.recommended_action = 'continue';
     return lc;
   }
-  if (['discard', 'discard-noise', 'guard-fail', 'no-op', 'verified-no-change'].includes(status)) {
+  if (['discard', 'discard-noise', 'guard-fail', 'soft-hurt-fail', 'no-op', 'verified-no-change'].includes(status)) {
     lc.consecutive_non_keep += 1;
     if (lc.fork_rounds_completed > 0) {
       lc.stale_since_last_fork += 1;
@@ -1615,18 +2982,22 @@ function updateLoopControl(manifest, status) {
 }
 
 function applyLoopControl(manifest, manifestPath, status) {
-  const lc = updateLoopControl(manifest, status);
-  const extras = { loop_control: lc };
-  if (lc.recommended_action === 'trigger_fork') {
-    extras.fork_prep_cmd = `node scripts/rsi-gate.mjs fork-prep --manifest ${toPosix(path.join(manifest.run_dir, 'rsi-manifest.json'))}`;
-    if (!lc.fork_args_emitted_window) {
-      lc.fork_args_emitted_window = true;
-      extras.fork_args = buildForkPrepArgs(manifest);
-    } else {
-      extras.fork_args_cached = true;
+  const extras = {};
+  updateManifestAtomic(manifestPath, (fresh) => {
+    const lc = updateLoopControl(fresh, status);
+    manifest.loop_control = JSON.parse(JSON.stringify(lc));
+    extras.loop_control = lc;
+    if (lc.recommended_action === 'trigger_fork') {
+      extras.fork_prep_cmd = `node scripts/rsi-gate.mjs fork-prep --manifest ${toPosix(path.join(fresh.run_dir, 'rsi-manifest.json'))}`;
+      if (!lc.fork_args_emitted_window) {
+        lc.fork_args_emitted_window = true;
+        manifest.loop_control.fork_args_emitted_window = true;
+        extras.fork_args = buildForkPrepArgs(fresh);
+      } else {
+        extras.fork_args_cached = true;
+      }
     }
-  }
-  saveManifest(manifestPath, manifest);
+  });
   return extras;
 }
 
@@ -2679,12 +4050,23 @@ function verifyManifestHashes(manifest) {
       tampered.push({ path: absPosix, expected: expectedSha, actual, external: true });
     }
   }
-  if (manifest.incumbent_items_sha && repoRoot && manifest.run_dir) {
-    const itemsRel = toPosix(path.join(manifest.run_dir, 'incumbent_items.json'));
-    const itemsAbs = path.resolve(repoRoot, itemsRel);
-    const actualItemsSha = sha256File(itemsAbs);
-    if (actualItemsSha !== manifest.incumbent_items_sha) {
-      tampered.push({ path: itemsRel, expected: manifest.incumbent_items_sha, actual: actualItemsSha });
+  if (repoRoot && manifest.run_dir) {
+    for (const spec of SNAPSHOT_TX_SPECS) {
+      const expectedSha = manifest[spec.shaKey];
+      if (!expectedSha) continue;
+      const itemsRel = toPosix(path.join(manifest.run_dir, spec.file));
+      const itemsAbs = path.resolve(repoRoot, itemsRel);
+      const actualItemsSha = sha256File(itemsAbs);
+      if (actualItemsSha !== expectedSha) {
+        tampered.push({ path: itemsRel, expected: expectedSha, actual: actualItemsSha });
+      }
+    }
+    if (manifest.pending_items_tx != null) {
+      tampered.push({
+        path: toPosix(path.join(manifest.run_dir, 'rsi-manifest.json')),
+        expected: null,
+        actual: 'pending-tx-unrecovered',
+      });
     }
   }
   return tampered;
@@ -2895,6 +4277,8 @@ function cmdInit(argv) {
       'policy', 'carry-sim', 'timeout', 'confirm-timeout', 'iterations', 'allow-dirty',
       'no-fork', 'fork-after', 'early-stop-after', 'post-fork-stop-after',
       'execution-mode', 'serial-reason', 'bootstrap-ci', 'bootstrap-alpha', 'smoke-cmd',
+      'soft-hurt-mode', 'soft-hurt-max-count', 'soft-hurt-margin', 'soft-hurt-noise-floor',
+      'soft-hurt-repair-max', 'soft-hurt-scale',
     ],
   });
   if (flags.help) {
@@ -2959,6 +4343,48 @@ function cmdInit(argv) {
     bootstrapAlpha = parsedAlpha;
   }
   const bootstrapCi = Boolean(flags['bootstrap-ci']);
+  const softHurtMode = flags['soft-hurt-mode'] !== undefined
+    ? String(flags['soft-hurt-mode']).trim().toLowerCase()
+    : 'observe';
+  if (!['off', 'observe', 'enforce'].includes(softHurtMode)) {
+    die(`Invalid --soft-hurt-mode: ${flags['soft-hurt-mode']} (must be off|observe|enforce)`, 64);
+  }
+  let softHurtMaxCount = null;
+  if (flags['soft-hurt-max-count'] !== undefined) {
+    const rawMc = Number(flags['soft-hurt-max-count']);
+    if (!Number.isInteger(rawMc) || rawMc < 0) {
+      die(`Invalid --soft-hurt-max-count: ${flags['soft-hurt-max-count']} (must be an integer >= 0)`, 64);
+    }
+    softHurtMaxCount = rawMc;
+  }
+  let softHurtMargin = 0;
+  if (flags['soft-hurt-margin'] !== undefined) {
+    const rawMargin = Number(flags['soft-hurt-margin']);
+    if (!Number.isFinite(rawMargin) || rawMargin < 0) {
+      die(`Invalid --soft-hurt-margin: ${flags['soft-hurt-margin']} (must be a finite number >= 0)`, 64);
+    }
+    softHurtMargin = rawMargin;
+  }
+  const softHurtNoiseFloor = flags['soft-hurt-noise-floor'] !== undefined
+    ? (() => {
+        const rawNf = Number(flags['soft-hurt-noise-floor']);
+        if (!Number.isFinite(rawNf) || rawNf < 0) {
+          die(`Invalid --soft-hurt-noise-floor: ${flags['soft-hurt-noise-floor']} (must be a finite number >= 0)`, 64);
+        }
+        return rawNf;
+      })()
+    : 0;
+  let softHurtRepairMax = 3;
+  if (flags['soft-hurt-repair-max'] !== undefined) {
+    const rawRm = Number(flags['soft-hurt-repair-max']);
+    if (!Number.isInteger(rawRm) || rawRm < 0) {
+      die(`Invalid --soft-hurt-repair-max: ${flags['soft-hurt-repair-max']} (must be an integer >= 0)`, 64);
+    }
+    softHurtRepairMax = rawRm;
+  }
+  const softHurtScale = flags['soft-hurt-scale'] !== undefined
+    ? parseSoftHurtScale(flags['soft-hurt-scale'])
+    : null;
   const smokeCmd = flags['smoke-cmd'] !== undefined ? String(flags['smoke-cmd']).trim() : null;
   if (flags['smoke-cmd'] !== undefined && !smokeCmd) {
     die('--smoke-cmd cannot be empty');
@@ -3047,6 +4473,9 @@ function cmdInit(argv) {
   const initialUntrackedFile = 'initial-untracked.json';
 
   const guardMetricRules = splitListValues(flags['guard-metric'], ';');
+  if (softHurtMode === 'off' && guardMetricRules.some((r) => SOFT_HURT_ONLY_KEYS_RE.test(String(r || '')))) {
+    die('--soft-hurt-mode off cannot be combined with --guard-metric rules referencing Soft-HURT metrics', 64);
+  }
   const explicitProtect = splitListValues(flags.protect, ',');
   const holdoutPatterns = splitListValues(flags.holdout, ',');
   const confirmSeeds = splitListValues(flags['confirm-seeds'], ',');
@@ -3139,7 +4568,23 @@ function cmdInit(argv) {
     guard_metric_rules: guardMetricRules,
     bootstrap_ci: bootstrapCi,
     bootstrap_alpha: bootstrapAlpha,
+    rubric_epoch: 1,
     incumbent_items_sha: null,
+    incumbent_items_source: null,
+    prev_incumbent_items_sha: null,
+    last_rejected_items_sha: null,
+    last_rejected_base_sha: null,
+    regret_streaks_sha: null,
+    pending_items_tx: null,
+    soft_hurt: {
+      mode: softHurtMode,
+      max_count: softHurtMaxCount,
+      margin: softHurtMargin,
+      noise_floor: softHurtNoiseFloor,
+      repair_max: softHurtRepairMax,
+      scale: softHurtScale,
+      norm_scale_0: null,
+    },
     ...(verifierSmoke ? { verifier_smoke: verifierSmoke } : {}),
     protected_hashes: protectedHashes,
     external_tool_hashes: externalToolHashes,
@@ -3278,6 +4723,7 @@ function cmdEvaluate(argv) {
       'manifest', 'baseline', 'iteration', 'from-sha', 'description', 'no-commit',
       'no-rollback', 'no-sim', 'force-eval', 'problem-id', 'problem-name', 'action',
       'predict-buckets', 'predict-cases', 'competing-hypothesis', 'abort-if', 'outcome',
+      'repair-of', 'worker',
     ],
   });
   if (flags.help) {
@@ -3285,12 +4731,26 @@ function cmdEvaluate(argv) {
     process.exit(0);
   }
   if (!flags.manifest) die('--manifest is required');
-  const { manifestPath, manifest } = loadManifest(flags.manifest);
+  let { manifestPath, manifest } = loadManifest(flags.manifest);
+  const txRec = recoverPendingItemsTx(manifestPath);
+  if (txRec.recovered) manifest = txRec.manifest;
   if (manifest.status === 'closed' || manifest.closed_at) {
     die('RSI run is already closed (finalized). Start a new run with init.');
   }
+  const softHurtCfg = getSoftHurtConfig(manifest);
 
   const isBaseline = Boolean(flags.baseline);
+  const repairOfFlag = flags['repair-of'] !== undefined ? String(flags['repair-of']).trim() : '';
+  const workerFlag = flags.worker !== undefined ? String(flags.worker).trim() : '';
+  if (isBaseline && repairOfFlag) {
+    die('--repair-of cannot be used with --baseline', 64);
+  }
+  if (repairOfFlag && !REPAIR_TOKEN_RE.test(repairOfFlag)) {
+    die(`Invalid --repair-of token: ${repairOfFlag}`, 64);
+  }
+  if (workerFlag && !WORKER_SLUG_RE.test(workerFlag)) {
+    die(`Invalid --worker slug '${workerFlag}'. Must match /^[a-z0-9][a-z0-9_-]{0,31}$/.`, 64);
+  }
   const noCommit = Boolean(flags['no-commit']);
   const noRollback = Boolean(flags['no-rollback']);
   const noSim = Boolean(flags['no-sim']);
@@ -3341,6 +4801,107 @@ function cmdEvaluate(argv) {
     fs.writeFileSync(activePath, nowIso + '\n', 'utf8');
   } catch {
     // non-fatal
+  }
+
+  let repairTokenDoc = null;
+  let evalLease = null;
+  let evalSettled = false;
+
+  function settleRepairCheckedOut(reasonText) {
+    if (!repairOfFlag || evalLease) return;
+    try {
+      withRepairLock(runDirAbs, () => {
+        const cur = readRepairTokenDoc(runDirAbs, repairOfFlag);
+        if (cur && cur.status === 'checked_out') {
+          cur.status = 'exhausted';
+          cur.attempts_left = 0;
+          cur.settle_reason = reasonText;
+          cur.settled_at = new Date().toISOString();
+          writeRepairTokenDoc(runDirAbs, cur);
+        }
+      });
+    } catch { /* non-fatal */ }
+  }
+
+  function settleEvaluating(nextStatus, reasonText = null, { lockHeld = false } = {}) {
+    if (!evalLease || evalSettled) return { skipped: true };
+    const apply = () => {
+      const cur = readRepairTokenDoc(runDirAbs, evalLease.token);
+      if (!cur) return { skipped: 'missing' };
+      const matches = (
+        cur.status === 'evaluating' &&
+        cur.token === evalLease.token &&
+        cur.eval_pid === evalLease.eval_pid &&
+        cur.eval_host === evalLease.eval_host &&
+        cur.eval_started_at === evalLease.eval_started_at &&
+        cur.eval_nonce === evalLease.eval_nonce &&
+        Number(cur.rubric_epoch ?? 1) === Number(evalLease.rubric_epoch)
+      );
+      if (!matches) return { skipped: cur.status };
+      cur.status = nextStatus;
+      cur.attempts_left = 0;
+      if (reasonText) cur.settle_reason = reasonText;
+      cur.settled_at = new Date().toISOString();
+      writeRepairTokenDoc(runDirAbs, cur);
+      evalSettled = true;
+      return { ok: true, status: nextStatus };
+    };
+    if (lockHeld) return apply();
+    return withRepairLock(runDirAbs, apply);
+  }
+
+  // Phase P: Validate --repair-of read-only before squash-merge or seen-hashes.json
+  if (!isBaseline && repairOfFlag) {
+    let phasePError = null;
+    withRepairLock(runDirAbs, () => {
+      reclaimExpiredRepairTokens(manifest, runDirAbs);
+      const doc = readRepairTokenDoc(runDirAbs, repairOfFlag);
+      if (!doc) {
+        phasePError = { code: 3, status: 'repair-token-not-found', error: `Repair token '${repairOfFlag}' not found.` };
+        return;
+      }
+      if (doc.status === 'evaluating') {
+        phasePError = { code: 3, status: 'repair-evaluating', error: `Repair token '${repairOfFlag}' is currently evaluating.` };
+        return;
+      }
+      if (doc.status !== 'checked_out' || Number(doc.attempts_left) !== 0) {
+        phasePError = { code: 3, status: 'repair-token-invalid', token_status: doc.status, error: `Repair token '${repairOfFlag}' is not checked_out (status=${doc.status}).` };
+        return;
+      }
+      if (workerFlag && doc.worker && workerFlag !== doc.worker) {
+        phasePError = { code: 3, status: 'worker-mismatch', expected_worker: doc.worker, actual_worker: workerFlag };
+        return;
+      }
+      if (Number(doc.rubric_epoch ?? 1) !== Number(manifest.rubric_epoch ?? 1)) {
+        doc.status = 'exhausted';
+        doc.settle_reason = 'rubric-epoch-mismatch';
+        doc.settled_at = nowIso;
+        writeRepairTokenDoc(runDirAbs, doc);
+        phasePError = { code: 3, status: 'repair-stale', reason: 'rubric-epoch-mismatch', repair_token: repairOfFlag };
+        return;
+      }
+      if (doc.base_sha !== manifest.incumbent?.sha) {
+        doc.status = 'exhausted';
+        doc.settle_reason = 'stale-base';
+        doc.settled_at = nowIso;
+        writeRepairTokenDoc(runDirAbs, doc);
+        phasePError = { code: 3, status: 'repair-stale', reason: 'stale-base', repair_token: repairOfFlag };
+        return;
+      }
+      if (isIsoExpired(doc.expires_at, Date.now())) {
+        doc.status = 'expired';
+        doc.settle_reason = 'repair-ttl-expired';
+        doc.settled_at = nowIso;
+        writeRepairTokenDoc(runDirAbs, doc);
+        phasePError = { code: 3, status: 'repair-stale', reason: 'repair-ttl-expired', repair_token: repairOfFlag };
+        return;
+      }
+      repairTokenDoc = doc;
+    });
+    if (phasePError) {
+      emitJson({ ok: false, iteration, ...phasePError });
+      process.exit(phasePError.code);
+    }
   }
 
   let prevDiagnostics = null;
@@ -3459,6 +5020,7 @@ function cmdEvaluate(argv) {
   );
   if (scopeCheck.tampered_files.length > 0) {
     if (!isBaseline && !noRollback) performRollback(manifest, rollbackOpts);
+    settleRepairCheckedOut('verifier-tampered');
     appendTsvRow(tsvPath, [iteration, nowIso, '-', '-', '-', '-', 'fail', '-', 'verifier-tampered', description]);
     emitJson({ status: 'verifier-tampered', iteration, scope_check: scopeCheck });
     process.exit(isBaseline ? 1 : 0);
@@ -3511,6 +5073,82 @@ function cmdEvaluate(argv) {
     return update;
   }
 
+  function recordRejectedRegret(candItemInfoRef) {
+    if (isBaseline || softHurtCfg.mode === 'off') return null;
+    try {
+      const incItems = manifest.incumbent_items_sha ? loadIncumbentItemsSnapshot(runDirAbs) : null;
+      const validCand = candItemInfoRef && candItemInfoRef.present && !candItemInfoRef.exceededCap && !candItemInfoRef.hasDuplicateId && candItemInfoRef.items.length > 0;
+      if (incItems && validCand) {
+        const pairCheck = computeItemFlipMetrics(incItems, candItemInfoRef.items);
+        if (pairCheck.ok) {
+          const rejBuf = JSON.stringify(candItemInfoRef.items) + '\n';
+          manifest = commitItemsTx(
+            manifestPath,
+            runDirAbs,
+            [{ shaKey: 'last_rejected_items_sha', file: 'last_rejected_items.json', content: rejBuf }],
+            (fresh) => {
+              fresh.last_rejected_base_sha = manifest.incumbent?.sha || null;
+            }
+          );
+          const digest = buildRegretDigest({
+            incItems,
+            compareItems: candItemInfoRef.items,
+            compareMode: 'rejected',
+            streaksDoc: loadRegretStreaks(runDirAbs),
+            manifest,
+            iteration,
+            lastRejectedSource: 'rejected',
+          });
+          writeRegretDigest(runDirAbs, digest);
+          return digest;
+        }
+      }
+      if (incItems) {
+        const digest = buildRegretDigest({
+          incItems,
+          compareItems: null,
+          compareMode: 'baseline',
+          streaksDoc: loadRegretStreaks(runDirAbs),
+          manifest,
+          iteration,
+          lastRejectedSource: 'stale',
+        });
+        writeRegretDigest(runDirAbs, digest);
+        return digest;
+      }
+      // Unpinned observe-mode opportunistic case_outcomes digest
+      if (
+        softHurtCfg.mode === 'observe' &&
+        validCand &&
+        candItemInfoRef.source === 'case_outcomes' &&
+        manifest.incumbent?.has_diag !== false &&
+        prevDiagnostics
+      ) {
+        const prevItemInfo = extractItemScoresFromDiagnostics(prevDiagnostics);
+        if (prevItemInfo.source === 'case_outcomes' && !prevItemInfo.exceededCap && !prevItemInfo.hasDuplicateId && prevItemInfo.items.length > 0) {
+          const oppCheck = computeItemFlipMetrics(prevItemInfo.items, candItemInfoRef.items);
+          if (oppCheck.ok) {
+            const digest = buildRegretDigest({
+              incItems: prevItemInfo.items,
+              compareItems: candItemInfoRef.items,
+              compareMode: 'rejected',
+              streaksDoc: null,
+              manifest,
+              iteration,
+              lastRejectedSource: 'rejected',
+              itemsSourceOverride: 'case_outcomes',
+            });
+            writeRegretDigest(runDirAbs, digest);
+            return digest;
+          }
+        }
+      }
+    } catch {
+      // regret digest is advisory on reject paths; never mask real verdict
+    }
+    return null;
+  }
+
   let candidateBaseSha = null;
   let scopeHash = null;
   if (!isBaseline) {
@@ -3530,6 +5168,7 @@ function cmdEvaluate(argv) {
     }
     if (!scopeCheck.ok) {
       if (!noRollback) performRollback(manifest, rollbackOpts);
+      settleRepairCheckedOut(scopeCheck.status);
       appendTsvRow(tsvPath, [iteration, nowIso, '-', '-', '-', '-', 'fail', '-', scopeCheck.status, description]);
       emitJson({ status: scopeCheck.status, iteration, scope_check: scopeCheck });
       process.exit(0);
@@ -3579,6 +5218,7 @@ function cmdEvaluate(argv) {
         });
         process.exit(0);
       }
+      settleRepairCheckedOut('no-op');
       const loopExtras = applyLoopControl(manifest, manifestPath, 'no-op');
       appendTsvRow(tsvPath, [iteration, nowIso, '-', '-', '0', '-', '-', '-', 'no-op', description]);
       emitJson({
@@ -3603,7 +5243,26 @@ function cmdEvaluate(argv) {
       { repoRoot: manifest.repo_root, manifest }
     );
     scopeHash = scopeDigest.scope_hash;
-    if (!flags['force-eval']) {
+
+    // --repair-of unchanged check runs BEFORE seen-hashes.json so repair-unchanged settles the token cleanly
+    if (repairTokenDoc && scopeHash === repairTokenDoc.scope_hash) {
+      if (!noRollback) performRollback(manifest, rollbackOpts);
+      settleRepairCheckedOut('repair-unchanged');
+      const loopExtras = applyLoopControl(manifest, manifestPath, 'soft-hurt-fail');
+      appendTsvRow(tsvPath, [iteration, nowIso, '-', '-', '0', 'skip', 'fail', 'repair-unchanged', 'soft-hurt-fail', description]);
+      emitJson({
+        status: 'soft-hurt-fail',
+        stage: 'repair-gate',
+        reason: 'repair-unchanged',
+        repair_token: repairOfFlag,
+        scope_hash: scopeHash,
+        iteration,
+        ...loopExtras,
+      });
+      process.exit(0);
+    }
+
+    if (!flags['force-eval'] && !repairTokenDoc) {
       const seenData = loadSeenHashes(runDirAbs);
       const dupEntry = seenData.entries.find(
         (e) => e && e.base_sha === candidateBaseSha && e.scope_hash === scopeHash && e.status !== 'crash'
@@ -3657,10 +5316,58 @@ function cmdEvaluate(argv) {
     return applyLoopControl(manifest, manifestPath, status);
   }
 
+  // Phase E: Mint 6-field evalLease and transition checked_out -> evaluating before Stage 1 Verify
+  let isSubsetRepair = false;
+  if (!isBaseline && repairTokenDoc) {
+    let phaseEError = null;
+    withRepairLock(runDirAbs, () => {
+      const cur = readRepairTokenDoc(runDirAbs, repairOfFlag);
+      if (!cur || cur.status !== 'checked_out' || Number(cur.attempts_left) !== 0) {
+        phaseEError = { code: 3, status: 'repair-token-invalid', token_status: cur?.status || null };
+        return;
+      }
+      if (Number(cur.rubric_epoch ?? 1) !== Number(manifest.rubric_epoch ?? 1) || cur.base_sha !== manifest.incumbent?.sha || isIsoExpired(cur.expires_at, Date.now())) {
+        phaseEError = { code: 3, status: 'repair-stale', repair_token: repairOfFlag };
+        return;
+      }
+      const leaseStart = new Date().toISOString();
+      const leaseSec = computeEvalLeaseSec(manifest);
+      const leaseObj = {
+        token: repairOfFlag,
+        eval_pid: process.pid,
+        eval_host: os.hostname(),
+        eval_started_at: leaseStart,
+        eval_nonce: crypto.randomUUID(),
+        rubric_epoch: Number(manifest.rubric_epoch ?? 1),
+      };
+      cur.status = 'evaluating';
+      cur.eval_pid = leaseObj.eval_pid;
+      cur.eval_host = leaseObj.eval_host;
+      cur.eval_started_at = leaseObj.eval_started_at;
+      cur.eval_nonce = leaseObj.eval_nonce;
+      cur.eval_expires_at = new Date(Date.now() + leaseSec * 1000).toISOString();
+      writeRepairTokenDoc(runDirAbs, cur);
+      evalLease = leaseObj;
+      repairTokenDoc = cur;
+    });
+    if (phaseEError) {
+      emitJson({ ok: false, iteration, ...phaseEError });
+      process.exit(phaseEError.code);
+    }
+    const origFiles = new Set((repairTokenDoc.changed_files || []).map(toPosix));
+    isSubsetRepair = Boolean(
+      repairTokenDoc.base_sha === manifest.incumbent?.sha &&
+      Number(repairTokenDoc.rubric_epoch ?? 1) === Number(manifest.rubric_epoch ?? 1) &&
+      scopeCheck.changed_files.length > 0 &&
+      scopeCheck.changed_files.every((f) => origFiles.has(toPosix(f)))
+    );
+  }
+
   // Stage 1: Verify
   const vRun = runShellCmd(manifest.verify_cmd, manifest.repo_root, manifest.timeout_sec);
   if (vRun.status !== 0 || vRun.timedOut) {
     if (!isBaseline && !noRollback) performRollback(manifest, rollbackOpts);
+    settleEvaluating('exhausted', 'verify-crash');
     maybeRecordSeen('crash');
     appendTsvRow(tsvPath, [iteration, nowIso, '-', '-', '-', '-', 'fail', '-', 'crash', description]);
     emitJson({
@@ -3677,6 +5384,7 @@ function cmdEvaluate(argv) {
   const vParsed = parseEvalOutput(vRun.stdout);
   if (!vParsed.ok || vParsed.metric === null) {
     if (!isBaseline && !noRollback) performRollback(manifest, rollbackOpts);
+    settleEvaluating('exhausted', 'metric-error');
     maybeRecordSeen('metric-error');
     appendTsvRow(tsvPath, [iteration, nowIso, '-', '-', '-', '-', 'fail', '-', 'metric-error', description]);
     emitJson({
@@ -3698,7 +5406,10 @@ function cmdEvaluate(argv) {
 
   if (!isBaseline && (delta <= 0 || delta < manifest.min_delta)) {
     if (!noRollback) performRollback(manifest, rollbackOpts);
+    settleEvaluating('exhausted', 'discard');
     maybeRecordSeen('discard');
+    const stage1Items = extractItemScoresFromDiagnostics(vParsed.diagnostics);
+    const regretDigest = recordRejectedRegret(stage1Items);
     const simUpdate = maybeRecordSim('discard', {
       metricAfter: metric,
       deltaVal: delta,
@@ -3720,17 +5431,35 @@ function cmdEvaluate(argv) {
       ...loopExtras,
       ...(simUpdate ? { sim_update: simUpdate } : {}),
       ...(simHint ? { sim_hint: simHint } : {}),
+      ...(regretDigest ? { regret_counts: regretDigest.counts } : {}),
     });
     process.exit(0);
   }
 
-  // Stage 1.5: Flip & verify.* Guard Gate + Clustered Paired Bootstrap (before Confirm)
+  // Stage 1.5: Flip, Soft-HURT & verify.* Guard Gate + Clustered Paired Bootstrap (before Confirm)
   const mergedGuardMetrics = {};
   mergeStageGuardMetrics(mergedGuardMetrics, 'verify', vParsed.guard_metrics, metric);
   const candItemInfo = extractItemScoresFromDiagnostics(vParsed.diagnostics);
   let baselineDuplicateItemId = false;
+  let softHurtRes = null;
 
   if (isBaseline) {
+    if (softHurtCfg.mode === 'enforce') {
+      let baseUnpinnedReason = null;
+      if (!candItemInfo.present) baseUnpinnedReason = 'missing-item-scores';
+      else if (candItemInfo.hasDuplicateId) baseUnpinnedReason = 'duplicate-item-id';
+      else if (candItemInfo.exceededCap) baseUnpinnedReason = 'item-cap-exceeded';
+      else if (candItemInfo.items.length === 0) baseUnpinnedReason = 'empty-item-scores';
+      else if (hasUnscoreableItems(candItemInfo.items)) baseUnpinnedReason = 'invalid-item-score';
+      if (baseUnpinnedReason) {
+        emitJson({
+          status: 'soft-hurt-baseline-unpinned',
+          iteration: 0,
+          reason: baseUnpinnedReason,
+        });
+        process.exit(1);
+      }
+    }
     if (candItemInfo.present) {
       if (candItemInfo.hasDuplicateId) {
         baselineDuplicateItemId = true;
@@ -3740,18 +5469,28 @@ function cmdEvaluate(argv) {
           pass_to_fail_rate: 0,
           high_cost_flip_count: 0,
         }, null);
+        mergeVerifyOnlySoftHurtMetrics(mergedGuardMetrics, SOFT_HURT_ZERO_METRICS);
       }
     }
   } else {
     let stage15FailureReason = null;
     let matchedPairs = null;
+    let highCostFlipCount = 0;
+    let softHurtPairs = null;
 
+    // Stage 1.5a: Pair & Export metrics BEFORE evaluateGuardRules
     if (candItemInfo.hasDuplicateId) {
       stage15FailureReason = 'duplicate-item-id';
-    } else if (manifest.incumbent_items_sha) {
+    } else if (manifest.incumbent_items_sha || softHurtCfg.mode === 'enforce') {
       if (!candItemInfo.present) {
         stage15FailureReason = 'missing-item-scores';
-      } else if (!candItemInfo.exceededCap) {
+      } else if (candItemInfo.exceededCap) {
+        stage15FailureReason = 'item-cap-exceeded';
+      } else if (candItemInfo.items.length === 0) {
+        stage15FailureReason = 'empty-item-scores';
+      } else if (!manifest.incumbent_items_sha) {
+        stage15FailureReason = 'missing-incumbent-items';
+      } else {
         const incItems = loadIncumbentItemsSnapshot(runDirAbs);
         if (!incItems) {
           stage15FailureReason = 'missing-incumbent-items';
@@ -3761,6 +5500,8 @@ function cmdEvaluate(argv) {
             stage15FailureReason = flipRes.reason;
           } else {
             matchedPairs = flipRes.matched_pairs;
+            highCostFlipCount = flipRes.high_cost_flip_count;
+            softHurtPairs = matchedPairs;
             mergeStageGuardMetrics(mergedGuardMetrics, 'verify', {
               pass_to_fail_count: flipRes.pass_to_fail_count,
               pass_to_fail_rate: flipRes.pass_to_fail_rate,
@@ -3769,8 +5510,35 @@ function cmdEvaluate(argv) {
           }
         }
       }
+    } else if (
+      softHurtCfg.mode === 'observe' &&
+      candItemInfo.source === 'case_outcomes' &&
+      !candItemInfo.exceededCap &&
+      candItemInfo.items.length > 0 &&
+      manifest.incumbent?.has_diag !== false &&
+      prevDiagnostics
+    ) {
+      const prevItemInfo = extractItemScoresFromDiagnostics(prevDiagnostics);
+      if (prevItemInfo.source === 'case_outcomes' && !prevItemInfo.exceededCap && !prevItemInfo.hasDuplicateId && prevItemInfo.items.length > 0) {
+        const oppRes = computeItemFlipMetrics(prevItemInfo.items, candItemInfo.items);
+        if (oppRes.ok) {
+          softHurtPairs = oppRes.matched_pairs;
+          highCostFlipCount = oppRes.high_cost_flip_count;
+        }
+      }
     }
 
+    if (!stage15FailureReason && softHurtCfg.mode !== 'off' && softHurtPairs) {
+      const effectiveSoftHurtCfg = isSubsetRepair ? { ...softHurtCfg, margin: 0 } : softHurtCfg;
+      softHurtRes = computeSoftHurtMetrics(softHurtPairs, dir, effectiveSoftHurtCfg, highCostFlipCount);
+      if (softHurtRes.ok === false) {
+        stage15FailureReason = softHurtRes.reason;
+      } else if (softHurtRes.metrics) {
+        mergeVerifyOnlySoftHurtMetrics(mergedGuardMetrics, softHurtRes.metrics);
+      }
+    }
+
+    // Stage 1.5b: Gate in legacy precedence order
     const verifyOnlyRules = (manifest.guard_metric_rules || []).filter((r) => /^\s*verify\./.test(String(r || '')));
     const vRulesEval = evaluateGuardRules(verifyOnlyRules, mergedGuardMetrics);
     if (!stage15FailureReason && vParsed.guard_passed === false) {
@@ -3781,7 +5549,9 @@ function cmdEvaluate(argv) {
 
     if (stage15FailureReason) {
       if (!noRollback) performRollback(manifest, rollbackOpts);
+      settleEvaluating('exhausted', stage15FailureReason);
       maybeRecordSeen('guard-fail');
+      const regretDigest = recordRejectedRegret(candItemInfo);
       const simUpdate = maybeRecordSim('guard-fail', { metricAfter: metric, deltaVal: delta, currDiagnostics: vParsed.diagnostics });
       const loopExtras = finishNonBaselineControl('guard-fail');
       appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'skip', 'fail', verifyOnlyRules.length > 0 ? vRulesEval.summary : stage15FailureReason, 'guard-fail', description]);
@@ -3794,12 +5564,146 @@ function cmdEvaluate(argv) {
         reason: stage15FailureReason,
         guard_metrics: mergedGuardMetrics,
         guard_rules: vRulesEval.details,
+        ...(softHurtRes ? { soft_hurt: softHurtRes } : {}),
         ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
         ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
         anti_gaming_warnings: antiGamingWarnings,
         ...loopExtras,
         ...(simUpdate ? { sim_update: simUpdate } : {}),
         ...(simHint ? { sim_hint: simHint } : {}),
+        ...(regretDigest ? { regret_counts: regretDigest.counts } : {}),
+      });
+      process.exit(0);
+    }
+
+    if (softHurtCfg.mode === 'enforce' && softHurtRes && softHurtRes.ok && !softHurtRes.passed) {
+      const shStatus = softHurtRes.hard_guard_fail ? 'guard-fail' : 'soft-hurt-fail';
+      // Check 1-shot isolated-regression scoped repair eligibility (Batch 2)
+      let repairSkipped = null;
+      let repairEligible = false;
+      if (!softHurtRes.hard_guard_fail && !repairOfFlag) {
+        const hc = softHurtRes.metrics?.hurt_count ?? 0;
+        const gc = softHurtRes.metrics?.gain_count ?? 0;
+        if (hc >= 1 && hc <= softHurtCfg.repair_max && gc >= hc) {
+          if (noRollback) {
+            repairSkipped = 'no-rollback-flag';
+          } else {
+            const swarmStateAdv = readJsonFileOrNull(path.join(runDirAbs, 'swarm-state.json'));
+            if (swarmStateAdv && Number.isFinite(swarmStateAdv.budget) && Number(swarmStateAdv.evaluations_used || 0) >= Number(swarmStateAdv.budget)) {
+              repairSkipped = 'budget-exhausted';
+            } else {
+              repairEligible = true;
+            }
+          }
+        }
+      }
+      if (repairEligible) {
+        const capRes = captureTempIndexPatch(manifest.repo_root, scopeCheck.changed_files);
+        if (!capRes.ok) {
+          repairSkipped = capRes.reason;
+        } else {
+          const rToken = `R-${iteration}-${crypto.randomBytes(4).toString('hex')}`;
+          const rExpiresAt = new Date(Date.now() + DEFAULT_REPAIR_TTL_SEC * 1000).toISOString();
+          const { patchPath } = repairTokenPaths(runDirAbs, rToken);
+          const tokenDoc = {
+            token: rToken,
+            base_sha: manifest.incumbent.sha,
+            candidate_sha: fromSha || null,
+            worker: workerFlag || null,
+            rubric_epoch: Number(manifest.rubric_epoch ?? 1),
+            proposal_id: null,
+            claimed_worktree: null,
+            changed_files: scopeCheck.changed_files,
+            hurt_items: softHurtRes.hurt_items || [],
+            gain_items: softHurtRes.gain_items || [],
+            scope_hash: scopeHash,
+            patch_sha256: capRes.sha256,
+            attempts_left: 1,
+            repair_ttl_sec: DEFAULT_REPAIR_TTL_SEC,
+            status: 'staging',
+            eval_pid: null,
+            eval_host: null,
+            eval_started_at: null,
+            eval_nonce: null,
+            eval_expires_at: null,
+            created_at: nowIso,
+            expires_at: rExpiresAt,
+          };
+          withRepairLock(runDirAbs, () => {
+            fs.mkdirSync(repairsDirForRun(runDirAbs), { recursive: true });
+            writeFileAtomic(patchPath, capRes.buffer);
+            writeRepairTokenDoc(runDirAbs, tokenDoc);
+            if (sha256File(patchPath) !== capRes.sha256) {
+              tokenDoc.status = 'exhausted';
+              tokenDoc.settle_reason = 'patch-verify-failed';
+              writeRepairTokenDoc(runDirAbs, tokenDoc);
+              die('Repair patch SHA256 verification failed after write');
+            }
+            tokenDoc.status = 'pending';
+            writeRepairTokenDoc(runDirAbs, tokenDoc);
+          });
+          try {
+            performRollback(manifest, rollbackOpts);
+          } catch (rbErr) {
+            withRepairLock(runDirAbs, () => {
+              const cur = readRepairTokenDoc(runDirAbs, rToken);
+              if (cur) {
+                cur.status = 'rollback_failed';
+                cur.settle_reason = rbErr.message;
+                writeRepairTokenDoc(runDirAbs, cur);
+              }
+            });
+            die(`Rollback failed after staging repair token ${rToken}: ${rbErr.message}`, 1);
+          }
+          maybeRecordSeen('repair-requested');
+          const regretDigest = recordRejectedRegret(candItemInfo);
+          appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'skip', 'fail', `${softHurtRes.reason}:${rToken}`, 'repair-requested', description]);
+          emitJson({
+            status: 'repair-requested',
+            stage: 'soft-hurt-gate',
+            iteration,
+            metric,
+            delta,
+            reason: softHurtRes.reason,
+            repair_token: rToken,
+            repair_expires_at: rExpiresAt,
+            hurt_items: softHurtRes.hurt_items || [],
+            gain_items: softHurtRes.gain_items || [],
+            guard_metrics: mergedGuardMetrics,
+            soft_hurt: softHurtRes,
+            ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
+            ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
+            anti_gaming_warnings: antiGamingWarnings,
+            ...(simHint ? { sim_hint: simHint } : {}),
+            ...(regretDigest ? { regret_counts: regretDigest.counts } : {}),
+          });
+          process.exit(0);
+        }
+      }
+      if (!noRollback) performRollback(manifest, rollbackOpts);
+      settleEvaluating('exhausted', softHurtRes.reason);
+      maybeRecordSeen(shStatus);
+      const regretDigest = recordRejectedRegret(candItemInfo);
+      const simUpdate = maybeRecordSim(shStatus, { metricAfter: metric, deltaVal: delta, currDiagnostics: vParsed.diagnostics });
+      const loopExtras = finishNonBaselineControl(shStatus);
+      appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'skip', 'fail', softHurtRes.reason, shStatus, description]);
+      emitJson({
+        status: shStatus,
+        stage: 'soft-hurt-gate',
+        iteration,
+        metric,
+        delta,
+        reason: softHurtRes.reason,
+        ...(repairSkipped ? { repair_skipped: repairSkipped } : {}),
+        guard_metrics: mergedGuardMetrics,
+        soft_hurt: softHurtRes,
+        ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
+        ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
+        anti_gaming_warnings: antiGamingWarnings,
+        ...loopExtras,
+        ...(simUpdate ? { sim_update: simUpdate } : {}),
+        ...(simHint ? { sim_hint: simHint } : {}),
+        ...(regretDigest ? { regret_counts: regretDigest.counts } : {}),
       });
       process.exit(0);
     }
@@ -3808,7 +5712,9 @@ function cmdEvaluate(argv) {
       const boot = runClusteredPairedBootstrap(matchedPairs, dir, Number(manifest.bootstrap_alpha ?? 0.05), 1000);
       if (!boot.skipped && !boot.passed) {
         if (!noRollback) performRollback(manifest, rollbackOpts);
+        settleEvaluating('exhausted', 'discard-noise');
         maybeRecordSeen('discard-noise');
+        const regretDigest = recordRejectedRegret(candItemInfo);
         const simUpdate = maybeRecordSim('discard-noise', { metricAfter: metric, deltaVal: delta, currDiagnostics: vParsed.diagnostics });
         const loopExtras = finishNonBaselineControl('discard-noise');
         appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'skip', 'skip', '-', 'discard-noise', description]);
@@ -3819,12 +5725,14 @@ function cmdEvaluate(argv) {
           metric,
           delta,
           bootstrap: boot,
+          ...(softHurtRes ? { soft_hurt: softHurtRes } : {}),
           ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
           ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
           anti_gaming_warnings: antiGamingWarnings,
           ...loopExtras,
           ...(simUpdate ? { sim_update: simUpdate } : {}),
           ...(simHint ? { sim_hint: simHint } : {}),
+          ...(regretDigest ? { regret_counts: regretDigest.counts } : {}),
         });
         process.exit(0);
       }
@@ -3892,6 +5800,7 @@ function cmdEvaluate(argv) {
 
       if (anySeedCrashed) {
         if (!isBaseline && !noRollback) performRollback(manifest, rollbackOpts);
+        settleEvaluating('exhausted', 'confirm-crash');
         maybeRecordSeen('crash');
         appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', 'crash', description]);
         emitJson({
@@ -3912,6 +5821,7 @@ function cmdEvaluate(argv) {
 
       if (anySeedNoise) {
         if (!isBaseline && !noRollback) performRollback(manifest, rollbackOpts);
+        settleEvaluating('exhausted', 'confirm-noise');
         const stLabel = isBaseline ? 'crash' : 'discard-noise';
         const finiteSeedMetrics = [
           ...seedResults.map((r) => r.metric),
@@ -3955,6 +5865,7 @@ function cmdEvaluate(argv) {
         const passesSigma = stddev === 0 ? cDelta > 0 : cDelta >= 1.5 * stddev;
         if (!passesMin || !passesSigma) {
           if (!noRollback) performRollback(manifest, rollbackOpts);
+          settleEvaluating('exhausted', 'confirm-multi-seed-noise');
           maybeRecordSeen('discard-noise');
           const simUpdate = maybeRecordSim('discard-noise', {
             metricAfter: metric,
@@ -3991,6 +5902,7 @@ function cmdEvaluate(argv) {
       const cRun = runShellCmd(manifest.confirm_cmd, manifest.repo_root, confirmTimeout);
       if (cRun.status !== 0 || cRun.timedOut) {
         if (!isBaseline && !noRollback) performRollback(manifest, rollbackOpts);
+        settleEvaluating('exhausted', 'confirm-crash');
         maybeRecordSeen('crash');
         appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', 'crash', description]);
         emitJson({
@@ -4017,6 +5929,7 @@ function cmdEvaluate(argv) {
         verdictUpper !== 'DISCARD_NOISE'
       ) {
         if (!isBaseline && !noRollback) performRollback(manifest, rollbackOpts);
+        settleEvaluating('exhausted', 'confirm-parse-crash');
         maybeRecordSeen('crash');
         appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', 'crash', description]);
         emitJson({
@@ -4058,7 +5971,9 @@ function cmdEvaluate(argv) {
 
       if (!confirmPassed) {
         if (!isBaseline && !noRollback) performRollback(manifest, rollbackOpts);
+        settleEvaluating('exhausted', 'discard-noise');
         maybeRecordSeen('discard-noise');
+        const regretDigest = !isBaseline ? recordRejectedRegret(candItemInfo) : null;
         const simUpdate = !isBaseline
           ? maybeRecordSim('discard-noise', { metricAfter: metric, deltaVal: delta, confirmVal: confirmMetric, currDiagnostics: vParsed.diagnostics })
           : null;
@@ -4072,12 +5987,14 @@ function cmdEvaluate(argv) {
           delta,
           confirm_metric: confirmMetric,
           incumbent_confirm_metric: manifest.incumbent ? manifest.incumbent.confirm_metric : null,
+          ...(softHurtRes ? { soft_hurt: softHurtRes } : {}),
           ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
           ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
           ...(!isBaseline ? { anti_gaming_warnings: antiGamingWarnings } : {}),
           ...loopExtras,
           ...(simUpdate ? { sim_update: simUpdate } : {}),
           ...(simHint ? { sim_hint: simHint } : {}),
+          ...(regretDigest ? { regret_counts: regretDigest.counts } : {}),
         });
         process.exit(isBaseline ? 1 : 0);
       }
@@ -4117,7 +6034,9 @@ function cmdEvaluate(argv) {
 
   if (!guardOk) {
     if (!isBaseline && !noRollback) performRollback(manifest, rollbackOpts);
+    settleEvaluating('exhausted', guardFailureReason || 'guard-fail');
     maybeRecordSeen('guard-fail');
+    const regretDigest = !isBaseline ? recordRejectedRegret(candItemInfo) : null;
     const simUpdate = !isBaseline
       ? maybeRecordSim('guard-fail', { metricAfter: metric, deltaVal: delta, confirmVal: confirmMetric, currDiagnostics: vParsed.diagnostics })
       : null;
@@ -4131,39 +6050,96 @@ function cmdEvaluate(argv) {
       reason: guardFailureReason,
       guard_metrics: mergedGuardMetrics,
       guard_rules: rulesEval.details,
+      ...(softHurtRes ? { soft_hurt: softHurtRes } : {}),
       ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
       ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
       ...(!isBaseline ? { anti_gaming_warnings: antiGamingWarnings } : {}),
       ...loopExtras,
       ...(simUpdate ? { sim_update: simUpdate } : {}),
       ...(simHint ? { sim_hint: simHint } : {}),
+      ...(regretDigest ? { regret_counts: regretDigest.counts } : {}),
     });
     process.exit(isBaseline ? 1 : 0);
   }
 
   // Stage 4: Finalize baseline or keep
-  if (vParsed.diagnostics) {
-    fs.writeFileSync(
-      path.join(runDirAbs, 'last_diagnostics.json'),
-      JSON.stringify(vParsed.diagnostics, null, 2) + '\n',
-      'utf8'
-    );
-  }
-
   if (isBaseline) {
-    manifest.baseline = {
+    if (vParsed.diagnostics) {
+      writeFileAtomic(
+        path.join(runDirAbs, 'last_diagnostics.json'),
+        JSON.stringify(vParsed.diagnostics, null, 2) + '\n'
+      );
+    }
+    const baseObj = {
       sha: manifest.baseline_sha,
       metric,
       confirm_metric: confirmMetric,
       confirm_stats: confirmStats,
       guard_metrics: mergedGuardMetrics,
+      has_diag: Boolean(vParsed.diagnostics),
       timestamp: nowIso,
     };
-    manifest.incumbent = { ...manifest.baseline, iteration: 0 };
+    const incObj = { ...baseObj, iteration: 0 };
+    let regretDigest = null;
+
     if (shouldPinIncumbentItems(manifest, candItemInfo)) {
-      manifest.incumbent_items_sha = writeIncumbentItemsSnapshot(runDirAbs, candItemInfo.items);
+      const normScale0 = softHurtCfg.scale === null ? computeNormScale0(candItemInfo.items) : null;
+      const manifestForRegret = {
+        ...manifest,
+        incumbent_items_source: candItemInfo.source,
+        soft_hurt: { ...softHurtCfg, norm_scale_0: normScale0 },
+      };
+      const streaksDoc = updateRegretStreaks(null, candItemInfo.items, null, manifestForRegret, 0, true);
+      manifest = commitItemsTx(
+        manifestPath,
+        runDirAbs,
+        [
+          { shaKey: 'incumbent_items_sha', file: 'incumbent_items.json', content: JSON.stringify(candItemInfo.items) + '\n' },
+          { shaKey: 'regret_streaks_sha', file: 'regret-streaks.json', content: JSON.stringify(streaksDoc) + '\n' },
+        ],
+        (fresh) => {
+          fresh.baseline = baseObj;
+          fresh.incumbent = incObj;
+          fresh.incumbent_items_source = candItemInfo.source;
+          if (!fresh.soft_hurt || typeof fresh.soft_hurt !== 'object') {
+            fresh.soft_hurt = { ...softHurtCfg };
+          }
+          if (fresh.soft_hurt.scale === null && normScale0 !== null) {
+            fresh.soft_hurt.norm_scale_0 = normScale0;
+          }
+        }
+      );
+      if (softHurtCfg.mode !== 'off') {
+        regretDigest = buildRegretDigest({
+          incItems: candItemInfo.items,
+          compareItems: null,
+          compareMode: 'baseline',
+          streaksDoc,
+          manifest,
+          iteration: 0,
+          lastRejectedSource: 'none',
+        });
+        writeRegretDigest(runDirAbs, regretDigest);
+      }
+    } else {
+      manifest = updateManifestAtomic(manifestPath, (fresh) => {
+        fresh.baseline = baseObj;
+        fresh.incumbent = incObj;
+      });
+      if (softHurtCfg.mode === 'observe' && candItemInfo.source === 'case_outcomes' && !candItemInfo.exceededCap && candItemInfo.items.length > 0) {
+        regretDigest = buildRegretDigest({
+          incItems: candItemInfo.items,
+          compareItems: null,
+          compareMode: 'baseline',
+          streaksDoc: null,
+          manifest,
+          iteration: 0,
+          lastRejectedSource: 'none',
+          itemsSourceOverride: 'case_outcomes',
+        });
+        writeRegretDigest(runDirAbs, regretDigest);
+      }
     }
-    saveManifest(manifestPath, manifest);
     appendTsvRow(tsvPath, [0, nowIso, manifest.baseline_sha.slice(0, 12), metric, '0', confirmStatus, 'pass', rulesEval.summary, 'baseline', description]);
     emitJson({
       status: 'baseline',
@@ -4174,45 +6150,162 @@ function cmdEvaluate(argv) {
       confirm_stats: confirmStats,
       guard_metrics: mergedGuardMetrics,
       diagnostics: vParsed.diagnostics,
+      ...(regretDigest ? { regret_counts: regretDigest.counts } : {}),
     });
     process.exit(0);
   }
 
+  // Stage 4 keep gate: hold .repair.lock across 6-field CAS, commit, last_diagnostics.json, pending_items_tx & settlement
+  const releaseStage4RepairLock = evalLease
+    ? acquireNamedLock(repairLockPathForRun(runDirAbs))
+    : null;
   let commitSha = manifest.incumbent.sha;
-  if (!noCommit) {
-    const addRes = runGit(['add', '--', ...scopeCheck.changed_files], manifest.repo_root);
-    if (addRes.status !== 0) {
-      if (!noRollback) performRollback(manifest, rollbackOpts);
-      appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), confirmStatus, 'pass', rulesEval.summary, 'hook-blocked', description]);
-      emitJson({ status: 'hook-blocked', iteration, error: addRes.stderr });
-      process.exit(0);
+  let lcKeep = null;
+  let regretDigest = null;
+  try {
+    if (evalLease) {
+      const freshDiskManifest = readJsonFileOrNull(manifestPath);
+      const curTok = readRepairTokenDoc(runDirAbs, evalLease.token);
+      const casOk = Boolean(
+        freshDiskManifest &&
+        freshDiskManifest.status !== 'closed' &&
+        !freshDiskManifest.closed_at &&
+        Number(freshDiskManifest.rubric_epoch ?? 1) === Number(evalLease.rubric_epoch) &&
+        freshDiskManifest.incumbent?.sha === repairTokenDoc.base_sha &&
+        curTok &&
+        curTok.status === 'evaluating' &&
+        curTok.eval_pid === evalLease.eval_pid &&
+        curTok.eval_host === evalLease.eval_host &&
+        curTok.eval_started_at === evalLease.eval_started_at &&
+        curTok.eval_nonce === evalLease.eval_nonce &&
+        Number(curTok.rubric_epoch ?? 1) === Number(evalLease.rubric_epoch)
+      );
+      if (!casOk) {
+        settleEvaluating('exhausted', 'repair-lease-lost', { lockHeld: true });
+        if (releaseStage4RepairLock) releaseStage4RepairLock();
+        if (!noRollback) performRollback(manifest, rollbackOpts);
+        appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), confirmStatus, 'fail', 'repair-lease-lost', 'repair-lease-lost', description]);
+        emitJson({
+          status: 'repair-lease-lost',
+          stage: 'stage4-cas',
+          iteration,
+          repair_token: repairOfFlag,
+          metric,
+          delta,
+        });
+        process.exit(0);
+      }
     }
-    const commitMsg = `rsi(${manifest.module}): ${sanitizeTsvCell(description).slice(0, 120)}`;
-    const cmRes = runGit(['commit', '-m', commitMsg], manifest.repo_root);
-    if (cmRes.status !== 0) {
-      if (!noRollback) performRollback(manifest, rollbackOpts);
-      appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), confirmStatus, 'pass', rulesEval.summary, 'hook-blocked', description]);
-      emitJson({ status: 'hook-blocked', iteration, error: cmRes.stderr || cmRes.stdout });
-      process.exit(0);
-    }
-    const revRes = runGit(['rev-parse', 'HEAD'], manifest.repo_root);
-    commitSha = revRes.stdout.trim();
-  }
 
-  manifest.incumbent = {
-    sha: commitSha,
-    metric,
-    confirm_metric: confirmMetric,
-    confirm_stats: confirmStats,
-    guard_metrics: mergedGuardMetrics,
-    iteration,
-    timestamp: nowIso,
-  };
-  const lcKeep = updateLoopControl(manifest, 'keep');
-  if (shouldPinIncumbentItems(manifest, candItemInfo)) {
-    manifest.incumbent_items_sha = writeIncumbentItemsSnapshot(runDirAbs, candItemInfo.items);
+    if (!noCommit) {
+      const addRes = runGit(['add', '--', ...scopeCheck.changed_files], manifest.repo_root);
+      if (addRes.status !== 0) {
+        if (!noRollback) performRollback(manifest, rollbackOpts);
+        settleEvaluating('exhausted', 'hook-blocked', { lockHeld: true });
+        if (releaseStage4RepairLock) releaseStage4RepairLock();
+        appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), confirmStatus, 'pass', rulesEval.summary, 'hook-blocked', description]);
+        emitJson({ status: 'hook-blocked', iteration, error: addRes.stderr });
+        process.exit(0);
+      }
+      const commitMsg = `rsi(${manifest.module}): ${sanitizeTsvCell(description).slice(0, 120)}`;
+      const cmRes = runGit(['commit', '-m', commitMsg], manifest.repo_root);
+      if (cmRes.status !== 0) {
+        if (!noRollback) performRollback(manifest, rollbackOpts);
+        settleEvaluating('exhausted', 'hook-blocked', { lockHeld: true });
+        if (releaseStage4RepairLock) releaseStage4RepairLock();
+        appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), confirmStatus, 'pass', rulesEval.summary, 'hook-blocked', description]);
+        emitJson({ status: 'hook-blocked', iteration, error: cmRes.stderr || cmRes.stdout });
+        process.exit(0);
+      }
+      const revRes = runGit(['rev-parse', 'HEAD'], manifest.repo_root);
+      commitSha = revRes.stdout.trim();
+    }
+
+    // Write last_diagnostics.json strictly AFTER CAS & commit succeed (prevents rejected/blocked overwrites)
+    if (vParsed.diagnostics) {
+      writeFileAtomic(
+        path.join(runDirAbs, 'last_diagnostics.json'),
+        JSON.stringify(vParsed.diagnostics, null, 2) + '\n'
+      );
+    }
+
+    const nextIncObj = {
+      sha: commitSha,
+      metric,
+      confirm_metric: confirmMetric,
+      confirm_stats: confirmStats,
+      guard_metrics: mergedGuardMetrics,
+      has_diag: Boolean(vParsed.diagnostics),
+      iteration,
+      timestamp: nowIso,
+    };
+
+    if (shouldPinIncumbentItems(manifest, candItemInfo)) {
+      const prevIncItems = manifest.incumbent_items_sha ? loadIncumbentItemsSnapshot(runDirAbs) : null;
+      const prevStreaks = loadRegretStreaks(runDirAbs);
+      const manifestForRegret = { ...manifest, incumbent_items_source: candItemInfo.source };
+      const nextStreaks = updateRegretStreaks(prevStreaks, candItemInfo.items, prevIncItems, manifestForRegret, iteration, false);
+      const txEntries = [
+        { shaKey: 'incumbent_items_sha', file: 'incumbent_items.json', content: JSON.stringify(candItemInfo.items) + '\n' },
+        { shaKey: 'regret_streaks_sha', file: 'regret-streaks.json', content: JSON.stringify(nextStreaks) + '\n' },
+      ];
+      if (prevIncItems) {
+        txEntries.push({
+          shaKey: 'prev_incumbent_items_sha',
+          file: 'prev_incumbent_items.json',
+          content: JSON.stringify(prevIncItems) + '\n',
+        });
+      }
+      manifest = commitItemsTx(manifestPath, runDirAbs, txEntries, (fresh) => {
+        fresh.incumbent = nextIncObj;
+        fresh.incumbent_items_source = candItemInfo.source;
+        fresh.last_rejected_base_sha = null;
+        lcKeep = updateLoopControl(fresh, 'keep');
+      });
+      if (softHurtCfg.mode !== 'off') {
+        regretDigest = buildRegretDigest({
+          incItems: candItemInfo.items,
+          compareItems: prevIncItems,
+          compareMode: prevIncItems ? 'promoted' : 'baseline',
+          streaksDoc: nextStreaks,
+          manifest,
+          iteration,
+          lastRejectedSource: 'none',
+        });
+        writeRegretDigest(runDirAbs, regretDigest);
+      }
+    } else {
+      const prevDiagWasValid = manifest.incumbent?.has_diag !== false && prevDiagnostics;
+      manifest = updateManifestAtomic(manifestPath, (fresh) => {
+        fresh.incumbent = nextIncObj;
+        fresh.last_rejected_base_sha = null;
+        lcKeep = updateLoopControl(fresh, 'keep');
+      });
+      if (softHurtCfg.mode === 'observe' && candItemInfo.source === 'case_outcomes' && !candItemInfo.exceededCap && !candItemInfo.hasDuplicateId && candItemInfo.items.length > 0) {
+        let oppPrev = null;
+        if (prevDiagWasValid) {
+          const pi = extractItemScoresFromDiagnostics(prevDiagnostics);
+          if (pi.source === 'case_outcomes' && !pi.exceededCap && !pi.hasDuplicateId && pi.items.length > 0 && computeItemFlipMetrics(pi.items, candItemInfo.items).ok) {
+            oppPrev = pi.items;
+          }
+        }
+        regretDigest = buildRegretDigest({
+          incItems: candItemInfo.items,
+          compareItems: oppPrev,
+          compareMode: oppPrev ? 'promoted' : 'baseline',
+          streaksDoc: null,
+          manifest,
+          iteration,
+          lastRejectedSource: 'none',
+          itemsSourceOverride: 'case_outcomes',
+        });
+        writeRegretDigest(runDirAbs, regretDigest);
+      }
+    }
+    settleEvaluating('promoted', null, { lockHeld: true });
+  } finally {
+    if (releaseStage4RepairLock) releaseStage4RepairLock();
   }
-  saveManifest(manifestPath, manifest);
   maybeRecordSeen('keep');
   const simUpdate = maybeRecordSim('keep', {
     commitSha,
@@ -4234,6 +6327,8 @@ function cmdEvaluate(argv) {
     confirm_stats: confirmStats,
     guard_metrics: mergedGuardMetrics,
     diagnostics: vParsed.diagnostics,
+    ...(softHurtRes ? { soft_hurt: softHurtRes } : {}),
+    ...(regretDigest ? { regret_counts: regretDigest.counts } : {}),
     ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
     ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
     anti_gaming_warnings: antiGamingWarnings,
@@ -4336,7 +6431,9 @@ function cmdWorktreePrep(argv) {
     die(`Invalid worker slug '${workerSlug}'. Must match /^[a-z0-9][a-z0-9_-]{0,31}$/.`);
   }
 
-  const { manifestPath, manifest } = loadManifest(flags.manifest);
+  let { manifestPath, manifest } = loadManifest(flags.manifest);
+  const txRec = recoverPendingItemsTx(manifestPath);
+  if (txRec.recovered) manifest = txRec.manifest;
   if (manifest.status === 'closed' || manifest.closed_at) {
     die('RSI run is already closed (finalized).');
   }
@@ -4387,13 +6484,17 @@ function cmdWorktreePrep(argv) {
   manifest.swarm_worktrees = manifest.swarm_worktrees && typeof manifest.swarm_worktrees === 'object'
     ? manifest.swarm_worktrees
     : {};
-  manifest.swarm_worktrees[workerSlug] = {
+  const wtEntry = {
     name: workerSlug,
     path: wtPath,
     base_sha: baseSha,
     created_at: new Date().toISOString(),
   };
-  saveManifest(manifestPath, manifest);
+  manifest.swarm_worktrees[workerSlug] = wtEntry;
+  updateManifestAtomic(manifestPath, (fresh) => {
+    fresh.swarm_worktrees = fresh.swarm_worktrees && typeof fresh.swarm_worktrees === 'object' ? fresh.swarm_worktrees : {};
+    fresh.swarm_worktrees[workerSlug] = wtEntry;
+  });
 
   emitJson({
     ok: true,
@@ -4404,10 +6505,212 @@ function cmdWorktreePrep(argv) {
   });
 }
 
+function cmdRepairCheckout(argv) {
+  const flags = parseCliFlags(argv, {
+    subcommand: 'repair-checkout',
+    allowedKeys: ['manifest', 'token', 'worktree'],
+  });
+  if (flags.help) {
+    printHelp('repair-checkout');
+    process.exit(0);
+  }
+  if (!flags.manifest) die('--manifest is required');
+  if (!flags.token) die('--token is required');
+  const token = String(flags.token).trim();
+  if (!REPAIR_TOKEN_RE.test(token)) die(`Invalid --token: ${token}`, 64);
+  const wtSlug = flags.worktree !== undefined ? String(flags.worktree).trim() : null;
+  if (wtSlug !== null && wtSlug !== '' && !WORKER_SLUG_RE.test(wtSlug)) {
+    die(`Invalid --worktree slug '${wtSlug}'. Must match /^[a-z0-9][a-z0-9_-]{0,31}$/.`, 64);
+  }
+  const slug = wtSlug || null;
+
+  let { manifestPath, manifest } = loadManifest(flags.manifest);
+  const txRec = recoverPendingItemsTx(manifestPath);
+  if (txRec.recovered) manifest = txRec.manifest;
+  if (manifest.status === 'closed' || manifest.closed_at) {
+    die('RSI run is already closed (finalized).');
+  }
+  const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
+  const outcome = withRepairLock(runDirAbs, () => {
+    reclaimExpiredRepairTokens(manifest, runDirAbs);
+    const doc = readRepairTokenDoc(runDirAbs, token);
+    if (!doc) return { code: 3, payload: { ok: false, status: 'repair-token-not-found', token } };
+    if (doc.status !== 'pending' || Number(doc.attempts_left) !== 1) {
+      return { code: 3, payload: { ok: false, status: 'repair-token-invalid', token, token_status: doc.status } };
+    }
+    if (Number(doc.rubric_epoch ?? 1) !== Number(manifest.rubric_epoch ?? 1)) {
+      return { code: 3, payload: { ok: false, status: 'stale-base', reason: 'rubric-epoch-mismatch', token } };
+    }
+    if (doc.base_sha !== manifest.incumbent?.sha) {
+      return { code: 3, payload: { ok: false, status: 'stale-base', reason: 'incumbent-advanced', token, base_sha: doc.base_sha, incumbent_sha: manifest.incumbent?.sha } };
+    }
+    const { patchPath } = repairTokenPaths(runDirAbs, token);
+    if (!fs.existsSync(patchPath)) {
+      return { code: 1, payload: { ok: false, status: 'patch-missing', token } };
+    }
+    const patchBuf = fs.readFileSync(patchPath);
+    if (sha256Buffer(patchBuf) !== doc.patch_sha256) {
+      return { code: 1, payload: { ok: false, status: 'patch-tampered', token } };
+    }
+    const pathCheck = validatePatchPathsForManifest(manifest, patchBuf);
+    if (!pathCheck.ok) {
+      return { code: 1, payload: { ok: false, status: 'patch-path-denied', reason: pathCheck.reason, token } };
+    }
+
+    let targetDir = manifest.repo_root;
+    if (slug) {
+      if (doc.worker && doc.worker !== slug) {
+        return { code: 3, payload: { ok: false, status: 'worker-mismatch', expected_worker: doc.worker, actual_worker: slug } };
+      }
+      const runSlug = path.basename(toPosix(manifest.run_dir)) || 'run';
+      const expectedRunWtDir = path.resolve(manifest.repo_root, '.autoresearch-worktrees', runSlug);
+      const rec = manifest.swarm_worktrees?.[slug];
+      if (!rec || !rec.path) {
+        return { code: 1, payload: { ok: false, status: 'worktree-not-found', worker: slug } };
+      }
+      targetDir = path.resolve(rec.path);
+      if (!targetDir.startsWith(expectedRunWtDir + path.sep) || !fs.existsSync(targetDir)) {
+        return { code: 1, payload: { ok: false, status: 'worktree-invalid', worker: slug } };
+      }
+    }
+
+    const liveClaim = listLiveClaimedTokens(runDirAbs).find((d) => (d.claimed_worktree || null) === slug && d.token !== token);
+    if (liveClaim) {
+      return { code: 3, payload: { ok: false, status: 'worktree-has-active-repair', token, blocking_token: liveClaim.token } };
+    }
+
+    const runDirRel = toPosix(manifest.run_dir);
+    const dirty = findWorktreeDirtyFiles(targetDir, runDirRel, manifest.initial_tracked_dirty || {}, loadInitialUntracked(manifest));
+    if (dirty.dirtyTracked.length > 0 || dirty.newUntracked.length > 0) {
+      return { code: 1, payload: { ok: false, status: 'dirty-working-tree', dirty } };
+    }
+
+    const headRes = runGit(['rev-parse', 'HEAD'], targetDir);
+    const prevHead = headRes.status === 0 ? headRes.stdout.trim() : '';
+    if (!slug) {
+      if (prevHead !== doc.base_sha) {
+        return { code: 3, payload: { ok: false, status: 'stale-base', base_sha: doc.base_sha, actual_head: prevHead } };
+      }
+    } else {
+      const okHead = prevHead === doc.base_sha || (doc.candidate_sha && prevHead === doc.candidate_sha);
+      if (!okHead) {
+        return { code: 3, payload: { ok: false, status: 'stale-base', base_sha: doc.base_sha, candidate_sha: doc.candidate_sha, actual_head: prevHead } };
+      }
+      if (prevHead !== doc.base_sha) {
+        const det = runGit(['checkout', '--detach', doc.base_sha], targetDir);
+        if (det.status !== 0) {
+          return { code: 1, payload: { ok: false, status: 'detach-failed', error: (det.stderr || det.stdout || '').trim() } };
+        }
+      }
+    }
+
+    const chk = runGit(['apply', '--check', '--binary', patchPath], targetDir);
+    if (chk.status !== 0) {
+      if (slug && prevHead && prevHead !== doc.base_sha) {
+        runGit(['checkout', '--detach', '--force', prevHead], targetDir);
+      }
+      return { code: 1, payload: { ok: false, status: 'patch-apply-check-failed', error: (chk.stderr || chk.stdout || '').trim() } };
+    }
+    const app = runGit(['apply', '--binary', patchPath], targetDir);
+    if (app.status !== 0) {
+      runGit(['reset', '--hard'], targetDir);
+      for (const f of doc.changed_files || []) {
+        const abs = path.resolve(targetDir, f);
+        if (runGit(['ls-files', '--error-unmatch', '--', f], targetDir).status !== 0) {
+          try { fs.rmSync(abs, { recursive: true, force: true }); } catch { /* ignore */ }
+        }
+      }
+      if (slug && prevHead && prevHead !== doc.base_sha) {
+        runGit(['checkout', '--detach', '--force', prevHead], targetDir);
+      }
+      return { code: 1, payload: { ok: false, status: 'patch-apply-failed', error: (app.stderr || app.stdout || '').trim() } };
+    }
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const ttlMs = Math.max(1, Number(doc.repair_ttl_sec || DEFAULT_REPAIR_TTL_SEC)) * 1000;
+    const createdMs = Date.parse(String(doc.created_at || ''));
+    const maxCapMs = Number.isFinite(createdMs) ? createdMs + 2 * ttlMs : nowMs + ttlMs;
+    const nextExpiresAt = new Date(Math.min(nowMs + ttlMs, maxCapMs)).toISOString();
+
+    doc.status = 'checked_out';
+    doc.attempts_left = 0;
+    doc.claimed_worktree = slug;
+    doc.claimed_by = slug || 'serial';
+    doc.claimed_at = nowIso;
+    doc.expires_at = nextExpiresAt;
+    writeRepairTokenDoc(runDirAbs, doc);
+    return {
+      code: 0,
+      payload: {
+        ok: true,
+        status: 'checked_out',
+        token,
+        target_dir: targetDir,
+        claimed_worktree: slug,
+        expires_at: nextExpiresAt,
+        changed_files: doc.changed_files,
+        hurt_items: doc.hurt_items,
+        gain_items: doc.gain_items,
+      },
+    };
+  });
+  emitJson(outcome.payload);
+  if (outcome.code !== 0) process.exit(outcome.code);
+}
+
+function cmdRepairAbandon(argv) {
+  const flags = parseCliFlags(argv, {
+    subcommand: 'repair-abandon',
+    allowedKeys: ['manifest', 'token', 'reason'],
+  });
+  if (flags.help) {
+    printHelp('repair-abandon');
+    process.exit(0);
+  }
+  if (!flags.manifest) die('--manifest is required');
+  if (!flags.token) die('--token is required');
+  const token = String(flags.token).trim();
+  if (!REPAIR_TOKEN_RE.test(token)) die(`Invalid --token: ${token}`, 64);
+  const reason = flags.reason !== undefined ? String(flags.reason).trim() : 'abandoned';
+
+  let { manifestPath, manifest } = loadManifest(flags.manifest);
+  const txRec = recoverPendingItemsTx(manifestPath);
+  if (txRec.recovered) manifest = txRec.manifest;
+  const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
+  const res = withRepairLock(runDirAbs, () => {
+    reclaimExpiredRepairTokens(manifest, runDirAbs);
+    const doc = readRepairTokenDoc(runDirAbs, token);
+    if (!doc) return { code: 3, payload: { ok: false, status: 'repair-token-not-found', token } };
+    if (doc.status === 'evaluating') {
+      return { code: 3, payload: { ok: false, status: 'repair-evaluating-active', token } };
+    }
+    const wasOpen = doc.status === 'pending' || doc.status === 'checked_out';
+    const wasSerial = doc.claimed_worktree === null || doc.claimed_worktree === undefined;
+    if (wasOpen) {
+      doc.status = 'abandoned';
+      doc.attempts_left = 0;
+      doc.abandon_reason = reason;
+      doc.abandoned_at = new Date().toISOString();
+      writeRepairTokenDoc(runDirAbs, doc);
+    }
+    return { code: 0, wasOpen, wasSerial, payload: { ok: true, status: wasOpen ? 'abandoned' : doc.status, token, was_open: wasOpen } };
+  });
+  if (res.code !== 0) {
+    emitJson(res.payload);
+    process.exit(res.code);
+  }
+  let loopExtras = {};
+  if (res.wasOpen && res.wasSerial) {
+    loopExtras = applyLoopControl(manifest, manifestPath, 'soft-hurt-fail');
+  }
+  emitJson({ ...res.payload, ...loopExtras });
+}
+
 function cmdWorktreeClean(argv) {
   const flags = parseCliFlags(argv, {
     subcommand: 'worktree-clean',
-    allowedKeys: ['manifest', 'name', 'all'],
+    allowedKeys: ['manifest', 'name', 'all', 'force'],
   });
   if (flags.help) {
     printHelp('worktree-clean');
@@ -4416,6 +6719,7 @@ function cmdWorktreeClean(argv) {
   if (!flags.manifest) die('--manifest is required');
   const hasName = flags.name !== undefined && String(flags.name).trim() !== '';
   const hasAll = Boolean(flags.all);
+  const force = Boolean(flags.force);
   if ((hasName && hasAll) || (!hasName && !hasAll)) {
     die('Specify either --name <worker_slug> or --all', 64);
   }
@@ -4424,21 +6728,54 @@ function cmdWorktreeClean(argv) {
     die(`Invalid worker slug '${workerSlug}'. Must match /^[a-z0-9][a-z0-9_-]{0,31}$/.`);
   }
 
-  const { manifestPath, manifest } = loadManifest(flags.manifest);
-  const res = cleanSwarmWorktrees(manifest, { name: workerSlug, all: hasAll });
-  saveManifest(manifestPath, manifest);
-
-  emitJson({
-    ok: true,
-    removed: res.removed,
-    ...(res.missing.length > 0 ? { missing: res.missing } : {}),
-    pruned: true,
+  let { manifestPath, manifest } = loadManifest(flags.manifest);
+  const txRec = recoverPendingItemsTx(manifestPath);
+  if (txRec.recovered) manifest = txRec.manifest;
+  const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
+  const outcome = withRepairLock(runDirAbs, () => {
+    reclaimExpiredRepairTokens(manifest, runDirAbs);
+    const live = listLiveClaimedTokens(runDirAbs);
+    const blocked = [];
+    for (const d of live) {
+      if (!d.claimed_worktree) continue;
+      if (hasAll || d.claimed_worktree === workerSlug) {
+        if (force) {
+          d.status = 'abandoned';
+          d.attempts_left = 0;
+          d.settle_reason = 'worktree-clean-force';
+          d.settled_at = new Date().toISOString();
+          writeRepairTokenDoc(runDirAbs, d);
+        } else {
+          blocked.push({ name: d.claimed_worktree, token: d.token, status: d.status });
+        }
+      }
+    }
+    if (blocked.length > 0) {
+      return { code: 3, payload: { ok: false, status: 'worktree-has-active-repair', skipped_repair: blocked } };
+    }
+    const res = cleanSwarmWorktrees(manifest, { name: workerSlug, all: hasAll });
+    updateManifestAtomic(manifestPath, (fresh) => {
+      fresh.swarm_worktrees = manifest.swarm_worktrees || {};
+    });
+    return {
+      code: 0,
+      payload: {
+        ok: true,
+        removed: res.removed,
+        ...(res.missing.length > 0 ? { missing: res.missing } : {}),
+        pruned: true,
+      },
+    };
   });
+  emitJson(outcome.payload);
+  if (outcome.code !== 0) process.exit(outcome.code);
 }
 
 function syncWorktreesToSha(manifest, targetSha, opts = {}) {
   const hasAll = opts.all !== undefined ? Boolean(opts.all) : true;
   const workerSlug = opts.name ? String(opts.name).trim() : null;
+  const skipSlugs = opts.skipSlugs instanceof Set ? opts.skipSlugs : new Set();
+  const continueOnError = Boolean(opts.continueOnError);
   const runSlug = path.basename(toPosix(manifest.run_dir)) || 'run';
   const expectedRunWtDir = path.resolve(manifest.repo_root, '.autoresearch-worktrees', runSlug);
   const wtMap = manifest.swarm_worktrees && typeof manifest.swarm_worktrees === 'object'
@@ -4447,9 +6784,11 @@ function syncWorktreesToSha(manifest, targetSha, opts = {}) {
   const targets = hasAll ? Object.keys(wtMap) : (workerSlug ? [workerSlug] : []);
   const synced = [];
   const missing = [];
+  const errors = [];
   const nowIso = new Date().toISOString();
 
   for (const slug of targets) {
+    if (skipSlugs.has(slug)) continue;
     const rec = wtMap[slug];
     if (!rec || !rec.path) {
       missing.push(slug);
@@ -4457,7 +6796,9 @@ function syncWorktreesToSha(manifest, targetSha, opts = {}) {
     }
     const wtPath = path.resolve(rec.path);
     if (!wtPath.startsWith(expectedRunWtDir + path.sep)) {
-      die(`Refusing to sync worktree outside expected run directory: ${wtPath}`);
+      const msg = `Refusing to sync worktree outside expected run directory: ${wtPath}`;
+      if (continueOnError) { errors.push({ name: slug, error: msg }); continue; }
+      die(msg);
     }
     if (!fs.existsSync(wtPath)) {
       missing.push(slug);
@@ -4465,23 +6806,27 @@ function syncWorktreesToSha(manifest, targetSha, opts = {}) {
     }
     const coRes = runGit(['checkout', '--detach', '--force', targetSha], wtPath);
     if (coRes.status !== 0) {
-      die(`git checkout --detach --force failed for ${slug}: ${(coRes.stderr || coRes.stdout || '').trim()}`);
+      const msg = `git checkout --detach --force failed for ${slug}: ${(coRes.stderr || coRes.stdout || '').trim()}`;
+      if (continueOnError) { errors.push({ name: slug, error: msg }); continue; }
+      die(msg);
     }
     const rstRes = runGit(['reset', '--hard', targetSha], wtPath);
     if (rstRes.status !== 0) {
-      die(`git reset --hard failed for ${slug}: ${(rstRes.stderr || rstRes.stdout || '').trim()}`);
+      const msg = `git reset --hard failed for ${slug}: ${(rstRes.stderr || rstRes.stdout || '').trim()}`;
+      if (continueOnError) { errors.push({ name: slug, error: msg }); continue; }
+      die(msg);
     }
     rec.base_sha = targetSha;
     rec.synced_at = nowIso;
     synced.push({ name: slug, path: wtPath, base_sha: targetSha });
   }
-  return { synced, missing };
+  return { synced, missing, errors };
 }
 
 function cmdWorktreeSync(argv) {
   const flags = parseCliFlags(argv, {
     subcommand: 'worktree-sync',
-    allowedKeys: ['manifest', 'name', 'all', 'base-sha'],
+    allowedKeys: ['manifest', 'name', 'all', 'base-sha', 'force'],
   });
   if (flags.help) {
     printHelp('worktree-sync');
@@ -4490,6 +6835,7 @@ function cmdWorktreeSync(argv) {
   if (!flags.manifest) die('--manifest is required');
   const hasName = flags.name !== undefined && String(flags.name).trim() !== '';
   const hasAll = Boolean(flags.all);
+  const force = Boolean(flags.force);
   if ((hasName && hasAll) || (!hasName && !hasAll)) {
     die('Specify either --name <worker_slug> or --all', 64);
   }
@@ -4498,7 +6844,9 @@ function cmdWorktreeSync(argv) {
     die(`Invalid worker slug '${workerSlug}'. Must match /^[a-z0-9][a-z0-9_-]{0,31}$/.`);
   }
 
-  const { manifestPath, manifest } = loadManifest(flags.manifest);
+  let { manifestPath, manifest } = loadManifest(flags.manifest);
+  const txRec = recoverPendingItemsTx(manifestPath);
+  if (txRec.recovered) manifest = txRec.manifest;
   if (manifest.status === 'closed' || manifest.closed_at) {
     die('RSI run is already closed (finalized).');
   }
@@ -4514,16 +6862,40 @@ function cmdWorktreeSync(argv) {
     die(`Invalid --base-sha commit '${targetShaRaw}': ${(revRes.stderr || '').trim()}`);
   }
   const targetSha = revRes.stdout.trim();
+  const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
 
-  const { synced, missing } = syncWorktreesToSha(manifest, targetSha, { all: hasAll, name: workerSlug });
-
-  saveManifest(manifestPath, manifest);
-  emitJson({
-    ok: true,
-    base_sha: targetSha,
-    synced,
-    ...(missing.length > 0 ? { missing } : {}),
+  const payload = withRepairLock(runDirAbs, () => {
+    reclaimExpiredRepairTokens(manifest, runDirAbs);
+    const live = listLiveClaimedTokens(runDirAbs);
+    const skipSlugs = new Set();
+    const skippedRepair = [];
+    for (const d of live) {
+      if (!d.claimed_worktree) continue;
+      if (!hasAll && d.claimed_worktree !== workerSlug) continue;
+      if (force) {
+        d.status = 'abandoned';
+        d.attempts_left = 0;
+        d.settle_reason = 'worktree-sync-force';
+        d.settled_at = new Date().toISOString();
+        writeRepairTokenDoc(runDirAbs, d);
+      } else {
+        skipSlugs.add(d.claimed_worktree);
+        skippedRepair.push({ name: d.claimed_worktree, token: d.token, expires_at: d.expires_at });
+      }
+    }
+    const { synced, missing } = syncWorktreesToSha(manifest, targetSha, { all: hasAll, name: workerSlug, skipSlugs });
+    updateManifestAtomic(manifestPath, (fresh) => {
+      fresh.swarm_worktrees = manifest.swarm_worktrees || {};
+    });
+    return {
+      ok: true,
+      base_sha: targetSha,
+      synced,
+      ...(missing.length > 0 ? { missing } : {}),
+      ...(skippedRepair.length > 0 ? { skipped_repair: skippedRepair } : {}),
+    };
   });
+  emitJson(payload);
 }
 
 function cmdForkPrep(argv) {
@@ -4554,7 +6926,9 @@ function cmdForkPrep(argv) {
     }
     lc.last_fork_iteration = latestIter;
     lc.recommended_action = 'continue';
-    saveManifest(manifestPath, manifest);
+    updateManifestAtomic(manifestPath, (fresh) => {
+      fresh.loop_control = JSON.parse(JSON.stringify(lc));
+    });
   }
 
   const forkArgs = buildForkPrepArgs(manifest, {
@@ -5448,10 +7822,12 @@ function recordHoldoutOpen(projectRoot, opts) {
   });
   const opensCount = history.length;
   const degraded = opensCount >= 2;
+  const sealStatus = degraded ? 'DEGRADED_REUSED' : 'SINGLE_SHOT_SEALED';
   const entry = {
     holdout_id: holdoutId,
     opens_count: opensCount,
     degraded,
+    seal_status: sealStatus,
     last_opened_at: openedAt,
     history,
   };
@@ -5469,6 +7845,7 @@ function recordHoldoutOpen(projectRoot, opts) {
     holdout_id: holdoutId,
     opens_count: opensCount,
     degraded,
+    seal_status: sealStatus,
     warning,
     entry,
   };
@@ -5485,7 +7862,7 @@ function cmdHoldout(argv) {
   }
   const allowedByAction = {
     status: ['holdout-id', 'repo-root', 'format'],
-    record: ['holdout-id', 'run-dir', 'command', 'metric', 'ok', 'notes', 'repo-root'],
+    record: ['holdout-id', 'run-dir', 'source', 'command', 'metric', 'ok', 'notes', 'strict', 'ack-degraded-holdout', 'repo-root'],
     check: ['holdout-id', 'max-opens', 'repo-root'],
   };
   if (!Object.prototype.hasOwnProperty.call(allowedByAction, action)) {
@@ -5494,7 +7871,7 @@ function cmdHoldout(argv) {
   const flags = parseCliFlags(argv.slice(1), {
     subcommand: `holdout ${action}`,
     allowedKeys: allowedByAction[action],
-    booleanKeys: ['pretty', 'help'],
+    booleanKeys: ['strict', 'ack-degraded-holdout', 'pretty', 'help'],
   });
   if (flags.help) {
     printHelp('holdout');
@@ -5505,6 +7882,27 @@ function cmdHoldout(argv) {
 
   if (action === 'record') {
     if (!flags['holdout-id']) die('--holdout-id is required for holdout record');
+    const holdoutId = String(flags['holdout-id']).trim();
+    if (flags.strict && !flags['ack-degraded-holdout']) {
+      const { entry: existing } = getHoldoutEntry(projectRoot, holdoutId);
+      const priorOpens = existing ? Number(existing.opens_count || 0) : 0;
+      if (priorOpens >= 1) {
+        emitJson({
+          ok: false,
+          action: 'record',
+          reason: 'holdout_budget_exhausted',
+          project_root: projectRoot,
+          ledger_path: ledgerPath,
+          holdout_id: holdoutId,
+          opens_count: priorOpens,
+          degraded: true,
+          seal_status: 'DEGRADED_REUSED',
+          warning: `Refusing to silently re-open holdout '${holdoutId}' (already opened ${priorOpens} time(s)). Rotate to an untouched split or pass --ack-degraded-holdout with explicit user approval.`,
+          history: existing?.history || [],
+        });
+        process.exit(1);
+      }
+    }
     let metricVal;
     if (flags.metric !== undefined) {
       const n = Number(String(flags.metric).trim());
@@ -5517,10 +7915,11 @@ function cmdHoldout(argv) {
       if (norm !== 'true' && norm !== 'false') die(`Invalid --ok: ${flags.ok} (must be true or false)`);
       okVal = norm === 'true';
     }
+    const sourceVal = flags.source ? String(flags.source).trim() : 'cli';
     const rec = recordHoldoutOpen(projectRoot, {
-      holdoutId: String(flags['holdout-id']).trim(),
+      holdoutId,
       runDir: flags['run-dir'] ? String(flags['run-dir']).trim() : null,
-      source: 'cli',
+      source: sourceVal,
       command: flags.command ? String(flags.command).trim() : null,
       metric: metricVal,
       ok: okVal,
@@ -5534,6 +7933,7 @@ function cmdHoldout(argv) {
       holdout_id: rec.holdout_id,
       opens_count: rec.opens_count,
       degraded: rec.degraded,
+      seal_status: rec.seal_status,
       ...(rec.warning ? { warning: rec.warning } : {}),
       entry: rec.entry,
     });
@@ -5650,7 +8050,8 @@ function cmdStage(argv) {
       'pass-criteria', 'kill-criteria', 'min-effect', 'dumb-baseline', 'dataset-hashes', 'budget',
     ],
     complete: [
-      'manifest', 'run-dir', 'stage-id', 'outcome', 'evidence', 'observed-effect', 'metrics-json', 'force-order',
+      'manifest', 'run-dir', 'stage-id', 'outcome', 'evidence', 'observed-effect', 'metrics-json',
+      'holdout-id', 'ack-degraded-holdout', 'holdout-metric', 'repo-root', 'force-order',
     ],
     status: [
       'manifest', 'run-dir', 'format',
@@ -5663,7 +8064,7 @@ function cmdStage(argv) {
   const flags = parseCliFlags(argv.slice(1), {
     subcommand: `stage ${action}`,
     allowedKeys: allowedByAction[action],
-    booleanKeys: ['force-order', 'pretty', 'help'],
+    booleanKeys: ['force-order', 'ack-degraded-holdout', 'pretty', 'help'],
   });
   if (flags.help) {
     printHelp('stage');
@@ -5806,6 +8207,28 @@ function cmdStage(argv) {
       }
     }
 
+    let holdoutMetricVal;
+    if (flags['holdout-metric'] !== undefined) {
+      const hm = Number(String(flags['holdout-metric']).trim());
+      if (!Number.isFinite(hm)) die(`Invalid --holdout-metric: ${flags['holdout-metric']}`);
+      holdoutMetricVal = hm;
+    }
+
+    const holdoutId = flags['holdout-id'] ? String(flags['holdout-id']).trim() : null;
+    const ackDegradedHoldout = Boolean(flags['ack-degraded-holdout']);
+    let holdoutProjectRoot = null;
+    if (holdoutId) {
+      holdoutProjectRoot = resolveProjectRootForHoldout(flags['repo-root']);
+      const { entry: existingHoldout } = getHoldoutEntry(holdoutProjectRoot, holdoutId);
+      const priorOpens = existingHoldout ? Number(existingHoldout.opens_count || 0) : 0;
+      if (priorOpens >= 1 && !ackDegradedHoldout) {
+        die(
+          `Holdout budget exhausted: '${holdoutId}' has already been opened ${priorOpens} time(s) in autoresearch/holdout-ledger.json. NEVER label a re-opened holdout single_shot_sealed; rotate to an untouched split or pass --ack-degraded-holdout with explicit user approval.`,
+          1
+        );
+      }
+    }
+
     stage.status = outcome === 'PASS' ? 'PASSED' : 'KILLED';
     stage.completed_at = new Date().toISOString();
     stage.evidence = String(flags.evidence).trim();
@@ -5817,12 +8240,35 @@ function cmdStage(argv) {
     }
 
     const stageWarnings = [];
+    let holdoutRecord = null;
+    if (holdoutId) {
+      holdoutRecord = recordHoldoutOpen(holdoutProjectRoot, {
+        holdoutId,
+        runDir: ledger.run_dir,
+        source: 'staged',
+        metric: holdoutMetricVal !== undefined ? holdoutMetricVal : observedEffect,
+        ok: outcome === 'PASS',
+        notes: `stage:${stageId}`,
+      });
+      stage.holdout_ledger = {
+        holdout_id: holdoutRecord.holdout_id,
+        opens_count: holdoutRecord.opens_count,
+        degraded: holdoutRecord.degraded,
+        seal_status: holdoutRecord.seal_status,
+      };
+      if (holdoutRecord.warning) {
+        stageWarnings.push(`adaptive_holdout_reuse: ${holdoutRecord.warning}`);
+      }
+    }
     if (stageId.toUpperCase().startsWith('G2') && outcome === 'PASS') {
       if (!fs.existsSync(path.join(runDirAbs, 'stage-report.md'))) {
         stageWarnings.push('missing_stage_report: G2 passed without <run_dir>/stage-report.md');
       }
       if (!fs.existsSync(path.join(runDirAbs, 'critic-report.json'))) {
         stageWarnings.push('missing_critic_report: G2 passed without blind Critic audit (<run_dir>/critic-report.json)');
+      }
+      if (!holdoutId) {
+        stageWarnings.push('untracked_holdout_check: if G2 evaluated a sealed/project holdout split, pass --holdout-id <id> so autoresearch/holdout-ledger.json records consumption');
       }
     }
 
@@ -5834,6 +8280,7 @@ function cmdStage(argv) {
       run_dir: ledger.run_dir,
       force_order: forceOrder,
       stage,
+      ...(holdoutRecord ? { holdout_ledger: stage.holdout_ledger } : {}),
       ...(stageWarnings.length > 0 ? { warnings: stageWarnings } : {}),
     });
     return;
@@ -6215,6 +8662,7 @@ function cmdCriticPacket(argv) {
     sim_summary: simSummary,
     sim_memory_md: simMemoryMd,
     sim_truncated: simTruncated,
+    regret_summary: buildRegretSummaryForCritic(manifest, runDirAbs, REGRET_CRITIC_MAX_CHARS),
   });
 }
 
@@ -6423,13 +8871,29 @@ function generateBrief(manifest, opts = {}) {
     linesOut.push('_No improvements committed over baseline._');
   }
   const simPath = simPathForManifest(manifest);
-  const sim = fs.existsSync(simPath) ? loadSim(simPath, manifest.module) : null;
+  const simExists = fs.existsSync(simPath);
+  let sim = null;
+  let simCorrupt = false;
+  if (simExists) {
+    if (opts.allowCorruptSim) {
+      const simRaw = readJsonFileOrNull(simPath);
+      if (simRaw && typeof simRaw === 'object' && !Array.isArray(simRaw) && Array.isArray(simRaw.problems)) {
+        sim = simRaw;
+      } else {
+        simCorrupt = true;
+      }
+    } else {
+      sim = loadSim(simPath, manifest.module);
+    }
+  }
   const simSummary = sim ? summarizeSimForAudit(sim, manifest.run_dir) : null;
 
   linesOut.push('');
   linesOut.push('## 3. Self-Improvement Memory (SIM) Evolution');
   linesOut.push('');
-  if (!simSummary || simSummary.problems_count === 0) {
+  if (simCorrupt) {
+    linesOut.push('_SIM unreadable or corrupt (skipped during closeout brief generation)._');
+  } else if (!simSummary || simSummary.problems_count === 0) {
     linesOut.push('_No SIM entries recorded in this run._');
   } else {
     if (simSummary.carried_from) {
@@ -6548,7 +9012,15 @@ function cmdBrief(argv) {
 function copyRunLedger(srcDir, dstDir) {
   fs.mkdirSync(dstDir, { recursive: true });
   for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
-    if (entry.name === '.ar-active') continue;
+    if (
+      entry.name === '.ar-active' ||
+      entry.name === '.manifest.lock' ||
+      entry.name === '.repair.lock' ||
+      entry.name.includes('.tmp.') ||
+      entry.name.endsWith('.next')
+    ) {
+      continue;
+    }
     const srcPath = path.join(srcDir, entry.name);
     const dstPath = path.join(dstDir, entry.name);
     if (entry.isDirectory()) {
@@ -6640,7 +9112,9 @@ function cmdFinalize(argv) {
     process.exit(0);
   }
   if (!flags.manifest) die('--manifest is required');
-  const { manifestPath, manifest } = loadManifest(flags.manifest);
+  let { manifestPath, manifest } = loadManifest(flags.manifest);
+  const txRec = recoverPendingItemsTx(manifestPath);
+  if (txRec.recovered) manifest = txRec.manifest;
   const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
 
   const tampered = verifyManifestHashes(manifest);
@@ -6816,14 +9290,38 @@ function cmdFinalize(argv) {
     }
   }
 
-  manifest.status = 'closed';
-  manifest.closed_at = nowIso;
-  try {
-    cleanSwarmWorktrees(manifest, { all: true });
-  } catch {
-    // best-effort cleanup of swarm worktrees on finalize
+  const finalizeBlock = withRepairLock(runDirAbs, () => {
+    reclaimExpiredRepairTokens(manifest, runDirAbs);
+    if (hasLiveEvaluatingToken(runDirAbs) && !flags.force) {
+      return { blocked: true };
+    }
+    for (const d of listAllRepairTokenDocs(runDirAbs)) {
+      if (!TERMINAL_REPAIR_STATUSES.has(d.status)) {
+        d.status = 'invalidated_finalize';
+        d.attempts_left = 0;
+        d.settled_at = nowIso;
+        writeRepairTokenDoc(runDirAbs, d);
+      }
+    }
+    manifest.status = 'closed';
+    manifest.closed_at = nowIso;
+    try {
+      cleanSwarmWorktrees(manifest, { all: true });
+    } catch {
+      // best-effort cleanup of swarm worktrees on finalize
+    }
+    updateManifestAtomic(manifestPath, (fresh) => {
+      fresh.status = 'closed';
+      fresh.closed_at = nowIso;
+      fresh.holdout_result = manifest.holdout_result;
+      fresh.swarm_worktrees = manifest.swarm_worktrees || {};
+    });
+    return { blocked: false };
+  });
+  if (finalizeBlock.blocked) {
+    emitJson({ ok: false, status: 'repair-evaluating-active', error: 'Cannot finalize while a repair evaluation is live; wait or pass --force.' });
+    process.exit(3);
   }
-  saveManifest(manifestPath, manifest);
 
   const activePath = path.join(runDirAbs, '.ar-active');
   fs.rmSync(activePath, { force: true });
@@ -6832,7 +9330,7 @@ function cmdFinalize(argv) {
     unregisterWorktreeRun(manifest.origin_repo_root, runDirAbs);
   }
 
-  const briefRes = generateBrief(manifest, {});
+  const briefRes = generateBrief(manifest, { allowCorruptSim: true });
 
   const simPublishEligible = !criticRejectCheat &&
     !(manifest.holdout_result && manifest.holdout_result.ok === false && !manifest.holdout_result.skipped);
@@ -6858,9 +9356,124 @@ function cmdFinalize(argv) {
     syncedTo = destRunDir;
   }
 
-  const holdoutReuseWarning = manifest.holdout_result?.holdout_ledger?.degraded
+  const holdoutDegraded = Boolean(manifest.holdout_result?.holdout_ledger?.degraded);
+  const holdoutReuseWarning = holdoutDegraded
     ? manifest.holdout_result.holdout_ledger.warning
     : null;
+
+  const DEAD_END_SIM_STATUSES = new Set(['discard', 'discard-noise', 'guard-fail', 'soft-hurt-fail', 'discard-local']);
+  const holdoutFailed = Boolean(manifest.holdout_result && manifest.holdout_result.ok === false && !manifest.holdout_result.skipped);
+  const holdoutRegression = manifest.holdout_result?.regression === true;
+  let validatedSuppressedReason = null;
+  if (criticRejectCheat) {
+    validatedSuppressedReason = 'critic-reject-cheat';
+  } else if (holdoutFailed) {
+    validatedSuppressedReason = 'holdout-failed';
+  } else if (holdoutRegression) {
+    validatedSuppressedReason = 'holdout-regression';
+  }
+
+  const simPath = simPathForManifest(manifest);
+  const simExists = fs.existsSync(simPath);
+  const rawSim = simExists ? readJsonFileOrNull(simPath) : null;
+  let simReadError = null;
+  const suggestedEntries = [];
+
+  if (simExists && (!rawSim || typeof rawSim !== 'object' || Array.isArray(rawSim) || !Array.isArray(rawSim.problems))) {
+    simReadError = 'unreadable-or-corrupt-sim';
+  } else if (rawSim) {
+    const currentRunPosix = toPosix(manifest.run_dir);
+    const problems = rawSim.problems;
+    const solvedProblemIds = new Set();
+    const validatedCandidates = [];
+
+    const roundVal = (a) => (typeof a.round === 'number' && Number.isFinite(a.round) ? a.round : -Infinity);
+    const tsVal = (a) => {
+      if (typeof a.timestamp !== 'string' || !a.timestamp.trim()) return -Infinity;
+      const ms = Date.parse(a.timestamp);
+      return Number.isFinite(ms) ? ms : -Infinity;
+    };
+    const compareLatestAttempt = (a, b) => {
+      const rDiff = roundVal(b) - roundVal(a);
+      if (rDiff !== 0) return rDiff;
+      return tsVal(b) - tsVal(a);
+    };
+
+    for (const p of problems) {
+      if (!p || typeof p !== 'object' || !Array.isArray(p.attempts)) continue;
+      for (const a of p.attempts) {
+        if (!a || typeof a !== 'object') continue;
+        if (toPosix(a.run_dir) !== currentRunPosix) continue;
+        if (a.accepted === true) {
+          if (p.id !== undefined && p.id !== null) solvedProblemIds.add(p.id);
+          if (typeof a.delta === 'number' && Number.isFinite(a.delta) && a.delta > 0) {
+            validatedCandidates.push({ problem: p, attempt: a });
+          }
+        }
+      }
+    }
+
+    if (simPublishEligible === true && !holdoutRegression && validatedCandidates.length > 0) {
+      validatedCandidates.sort((a, b) => {
+        if (b.attempt.delta !== a.attempt.delta) return b.attempt.delta - a.attempt.delta;
+        return compareLatestAttempt(a.attempt, b.attempt);
+      });
+      const topVal = validatedCandidates[0];
+      suggestedEntries.push({
+        type: 'VALIDATED',
+        problem_id: topVal.problem.id ?? null,
+        problem_name: topVal.problem.name || null,
+        round: topVal.attempt.round ?? null,
+        delta: topVal.attempt.delta,
+        summary: topVal.attempt.what || topVal.problem.name || String(topVal.problem.id ?? ''),
+        ...(topVal.attempt.commit ? { commit: topVal.attempt.commit } : {}),
+      });
+    }
+
+    const deadEndGroups = new Map();
+    for (const p of problems) {
+      if (!p || typeof p !== 'object' || !Array.isArray(p.attempts)) continue;
+      const pid = p.id !== undefined && p.id !== null ? p.id : null;
+      if (pid === null || solvedProblemIds.has(pid)) continue;
+      const failed = p.attempts.filter((a) => (
+        a &&
+        typeof a === 'object' &&
+        toPosix(a.run_dir) === currentRunPosix &&
+        DEAD_END_SIM_STATUSES.has(a.status)
+      ));
+      if (failed.length === 0) continue;
+      failed.sort(compareLatestAttempt);
+      const existing = deadEndGroups.get(pid);
+      if (!existing) {
+        deadEndGroups.set(pid, { problem: p, count: failed.length, latest: failed[0] });
+      } else {
+        existing.count += failed.length;
+        if (compareLatestAttempt(failed[0], existing.latest) < 0) {
+          existing.latest = failed[0];
+        }
+      }
+    }
+
+    const minDeadEndCount = suggestedEntries.length > 0 ? 2 : 1;
+    const deadCandidates = Array.from(deadEndGroups.values())
+      .filter((g) => g.count >= minDeadEndCount)
+      .sort((a, b) => {
+        if (b.count !== a.count) return b.count - a.count;
+        return compareLatestAttempt(a.latest, b.latest);
+      });
+    if (deadCandidates.length > 0) {
+      const topDead = deadCandidates[0];
+      suggestedEntries.push({
+        type: 'DEAD_END',
+        problem_id: topDead.problem.id,
+        problem_name: topDead.problem.name || null,
+        attempts_count: topDead.count,
+        latest_status: topDead.latest.status,
+        latest_round: topDead.latest.round ?? null,
+        summary: topDead.latest.what || topDead.latest.reason || topDead.problem.name || String(topDead.problem.id),
+      });
+    }
+  }
 
   emitJson({
     ok: true,
@@ -6883,6 +9496,11 @@ function cmdFinalize(argv) {
       note: 'Read-only closeout suggestion (<=2 LEARNINGS.md entries including [DEAD_END]s, <=2 playbook.md entries; confirm with user unless --persist-memory; never auto-written).',
       learnings_cmd: `node scripts/learnings.mjs append autoresearch/LEARNINGS.md --type <VALIDATED|DEAD_END|DECISION|CORRECTION> --source ${toPosix(manifest.run_dir)} --summary "<text>" --resolve-origin`,
       playbook_cmd: `node scripts/learnings.mjs playbook autoresearch/playbook.md --category <PROBE|BASELINE|SEARCH|TRAP> --source ${toPosix(manifest.run_dir)} --summary "<text>" --resolve-origin`,
+      suggested_entries: suggestedEntries,
+      holdout_degraded: holdoutDegraded,
+      ...(holdoutReuseWarning ? { holdout_reuse_warning: holdoutReuseWarning } : {}),
+      ...(validatedSuppressedReason ? { validated_suppressed_reason: validatedSuppressedReason } : {}),
+      ...(simReadError ? { sim_read_error: simReadError } : {}),
     },
   });
 }
@@ -6911,7 +9529,7 @@ function loadEvalAmendments(runDirAbs) {
 }
 
 function saveEvalAmendments(runDirAbs, doc) {
-  fs.writeFileSync(evalAmendmentsPathForRun(runDirAbs), JSON.stringify(doc, null, 2) + '\n', 'utf8');
+  writeFileAtomic(evalAmendmentsPathForRun(runDirAbs), JSON.stringify(doc, null, 2) + '\n');
 }
 
 function resolveAmendedTarget(manifest, rawTarget) {
@@ -6971,6 +9589,7 @@ function runFullRubricSuite(manifest) {
       pass_to_fail_rate: 0,
       high_cost_flip_count: 0,
     }, null);
+    mergeVerifyOnlySoftHurtMetrics(mergedGuardMetrics, SOFT_HURT_ZERO_METRICS);
   }
 
   let confirmMetric = null;
@@ -7084,7 +9703,11 @@ function cmdAmend(argv) {
     process.exit(0);
   }
   if (!flags.manifest) die('--manifest is required');
-  const { manifestPath, manifest } = loadManifest(flags.manifest);
+  let { manifestPath, manifest } = loadManifest(flags.manifest);
+  if (action === 'apply') {
+    const txRec = recoverPendingItemsTx(manifestPath);
+    if (txRec.recovered) manifest = txRec.manifest;
+  }
   const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
   const nowIso = new Date().toISOString();
 
@@ -7205,11 +9828,53 @@ function cmdAmend(argv) {
     }
   }
 
+  const releaseAmendRepairLock = acquireNamedLock(repairLockPathForRun(runDirAbs));
+  try {
+    const txRecInLock = recoverPendingItemsTx(manifestPath);
+    if (txRecInLock.recovered) manifest = txRecInLock.manifest;
+    reclaimExpiredRepairTokens(manifest, runDirAbs);
+    if (hasLiveEvaluatingToken(runDirAbs)) {
+      releaseAmendRepairLock();
+      emitJson({ ok: false, status: 'amend-repair-evaluating', error: 'Cannot amend while a repair evaluation is live.' });
+      process.exit(1);
+    }
+  } catch (err) {
+    releaseAmendRepairLock();
+    throw err;
+  }
+
   // Step 1: Dual-Rubric Rescore in working tree BEFORE any git/worktree/swarm/manifest/TSV mutation
-  const newIncEval = runFullRubricSuite(manifest);
+  let newIncEval;
+  try {
+    newIncEval = runFullRubricSuite(manifest);
+  } catch (err) {
+    releaseAmendRepairLock();
+    throw err;
+  }
   if (!newIncEval.ok) {
+    releaseAmendRepairLock();
     emitJson({ ok: false, status: 'amend-rescore-failed', phase: 'incumbent', ...newIncEval });
     process.exit(1);
+  }
+  const amendSoftHurtCfg = getSoftHurtConfig(manifest);
+  if (amendSoftHurtCfg.mode === 'enforce') {
+    const ai = newIncEval.itemInfo;
+    let amendUnpinnedReason = null;
+    if (!ai || !ai.present) amendUnpinnedReason = 'missing-item-scores';
+    else if (ai.hasDuplicateId) amendUnpinnedReason = 'duplicate-item-id';
+    else if (ai.exceededCap) amendUnpinnedReason = 'item-cap-exceeded';
+    else if (ai.items.length === 0) amendUnpinnedReason = 'empty-item-scores';
+    else if (hasUnscoreableItems(ai.items)) amendUnpinnedReason = 'invalid-item-score';
+    if (amendUnpinnedReason) {
+      releaseAmendRepairLock();
+      emitJson({
+        ok: false,
+        status: 'amend-soft-hurt-unpinned',
+        phase: 'incumbent',
+        reason: amendUnpinnedReason,
+      });
+      process.exit(1);
+    }
   }
 
   let newBaseEval = newIncEval;
@@ -7250,6 +9915,7 @@ function cmdAmend(argv) {
         }
       }
       if (baseRescoreErr || !baseEvalOut || !baseEvalOut.ok) {
+        releaseAmendRepairLock();
         emitJson({
           ok: false,
           status: 'amend-baseline-rescore-failed',
@@ -7263,26 +9929,44 @@ function cmdAmend(argv) {
     }
   }
 
-  // Step 2: Atomic Commit, Worktree/Swarm Sync & Ledger Persist
+  // Step 2: Atomic Commit, Token Invalidation, Worktree Sync (continueOnError)
   let amendSha = null;
-  if (!resolved.isExternal) {
-    const addRes = runGit(['add', '--', resolved.target], manifest.repo_root);
-    if (addRes.status !== 0) {
-      die(`git add failed for ${resolved.target}: ${(addRes.stderr || '').trim()}`);
+  let worktreeSyncErrors = [];
+  const prevEpoch = Number(manifest.rubric_epoch ?? 1);
+  try {
+    if (!resolved.isExternal) {
+      const addRes = runGit(['add', '--', resolved.target], manifest.repo_root);
+      if (addRes.status !== 0) {
+        die(`git add failed for ${resolved.target}: ${(addRes.stderr || '').trim()}`);
+      }
+      const commitMsg = `amend(${manifest.module}): ${entry.id} ${sanitizeTsvCell(reason).slice(0, 100)}`;
+      const cmRes = runGit(['commit', '-m', commitMsg], manifest.repo_root);
+      if (cmRes.status !== 0) {
+        die(`git commit failed for amend ${entry.id}: ${(cmRes.stderr || cmRes.stdout || '').trim()}`);
+      }
+      amendSha = runGit(['rev-parse', 'HEAD'], manifest.repo_root).stdout.trim();
+      manifest.protected_hashes[resolved.target] = newTargetSha;
+      manifest.incumbent.sha = amendSha;
+    } else {
+      manifest.external_tool_hashes[resolved.target] = newTargetSha;
     }
-    const commitMsg = `amend(${manifest.module}): ${entry.id} ${sanitizeTsvCell(reason).slice(0, 100)}`;
-    const cmRes = runGit(['commit', '-m', commitMsg], manifest.repo_root);
-    if (cmRes.status !== 0) {
-      die(`git commit failed for amend ${entry.id}: ${(cmRes.stderr || cmRes.stdout || '').trim()}`);
+
+    for (const tokDoc of listAllRepairTokenDocs(runDirAbs)) {
+      if ((tokDoc.status === 'pending' || tokDoc.status === 'checked_out') && Number(tokDoc.rubric_epoch ?? 1) <= prevEpoch) {
+        tokDoc.status = 'invalidated_amend';
+        tokDoc.attempts_left = 0;
+        tokDoc.settled_at = nowIso;
+        writeRepairTokenDoc(runDirAbs, tokDoc);
+      }
     }
-    amendSha = runGit(['rev-parse', 'HEAD'], manifest.repo_root).stdout.trim();
-    manifest.protected_hashes[resolved.target] = newTargetSha;
-    manifest.incumbent.sha = amendSha;
-    if (manifest.swarm_worktrees && Object.keys(manifest.swarm_worktrees).length > 0) {
-      syncWorktreesToSha(manifest, amendSha, { all: true });
+
+    if (!resolved.isExternal && manifest.swarm_worktrees && Object.keys(manifest.swarm_worktrees).length > 0) {
+      const swRes = syncWorktreesToSha(manifest, amendSha, { all: true, continueOnError: true });
+      worktreeSyncErrors = swRes.errors || [];
     }
-  } else {
-    manifest.external_tool_hashes[resolved.target] = newTargetSha;
+  } catch (err) {
+    releaseAmendRepairLock();
+    throw err;
   }
 
   const oldBaselineMetric = manifest.baseline.metric;
@@ -7297,48 +9981,29 @@ function cmdAmend(argv) {
     ? Number(((newIncumbentMetric - newBaselineMetric) * dirFactor).toFixed(6))
     : null;
 
-  const swarmStatePath = path.join(runDirAbs, 'swarm-state.json');
-  if (fs.existsSync(swarmStatePath)) {
-    const swarmCtlPath = path.join(path.dirname(fileURLToPath(import.meta.url)), 'swarm-ctl.mjs');
-    const syncRes = spawnSync(
-      process.execPath,
-      [
-        swarmCtlPath,
-        'sync-incumbent',
-        '--state', swarmStatePath,
-        '--incumbent-sha', manifest.incumbent.sha,
-        '--incumbent-metric', String(newIncumbentMetric),
-        '--reason', `${entry.id}: ${reason}`,
-      ],
-      { cwd: manifest.repo_root, encoding: 'utf8' }
-    );
-    if (syncRes.status !== 0) {
-      die(`swarm-ctl sync-incumbent failed: ${(syncRes.stderr || syncRes.stdout || '').trim()}`);
-    }
-  }
-
-  if (newIncEval.diagnostics) {
-    fs.writeFileSync(path.join(runDirAbs, 'last_diagnostics.json'), JSON.stringify(newIncEval.diagnostics, null, 2) + '\n', 'utf8');
-  }
-  if (shouldPinIncumbentItems(manifest, newIncEval.itemInfo)) {
-    manifest.incumbent_items_sha = writeIncumbentItemsSnapshot(runDirAbs, newIncEval.itemInfo.items);
-  }
-
-  manifest.baseline = {
+  const nextRubricEpoch = prevEpoch + 1;
+  const shouldPinNew = shouldPinIncumbentItems(manifest, newIncEval.itemInfo);
+  const newNormScale0 = shouldPinNew && amendSoftHurtCfg.scale === null
+    ? computeNormScale0(newIncEval.itemInfo.items)
+    : null;
+  const newItemsSource = shouldPinNew ? newIncEval.itemInfo.source : null;
+  const nextBaseline = {
     sha: manifest.baseline_sha,
     metric: newBaselineMetric,
     confirm_metric: newBaseEval.confirm_metric,
     confirm_stats: newBaseEval.confirm_stats,
     guard_metrics: newBaseEval.guard_metrics,
+    has_diag: Boolean(newBaseEval.diagnostics),
     rescore_at: nowIso,
   };
-  manifest.incumbent = {
+  const nextIncumbent = {
     ...manifest.incumbent,
     sha: manifest.incumbent.sha,
     metric: newIncumbentMetric,
     confirm_metric: newIncEval.confirm_metric,
     confirm_stats: newIncEval.confirm_stats,
     guard_metrics: newIncEval.guard_metrics,
+    has_diag: Boolean(newIncEval.diagnostics),
     amended_at: nowIso,
   };
 
@@ -7355,11 +10020,73 @@ function cmdAmend(argv) {
     new_incumbent: newIncumbentMetric,
     rubric_delta: rubricDelta,
     system_delta: systemDelta,
+    rubric_epoch: nextRubricEpoch,
     reason: sanitizeTsvCell(reason),
     applied_at: nowIso,
   };
-  manifest.rubric_amendments = Array.isArray(manifest.rubric_amendments) ? manifest.rubric_amendments : [];
-  manifest.rubric_amendments.push(amendmentRecord);
+
+  const nextStreaksDoc = shouldPinNew
+    ? updateRegretStreaks(
+        null,
+        newIncEval.itemInfo.items,
+        null,
+        {
+          ...manifest,
+          rubric_epoch: nextRubricEpoch,
+          incumbent_items_source: newItemsSource,
+          soft_hurt: { ...amendSoftHurtCfg, norm_scale_0: newNormScale0 },
+        },
+        0,
+        true
+      )
+    : { version: '1.0.0', rubric_epoch: nextRubricEpoch, last_keep_iter: 0, items: {} };
+
+  const amendTxEntries = [
+    {
+      shaKey: 'incumbent_items_sha',
+      file: 'incumbent_items.json',
+      content: shouldPinNew ? JSON.stringify(newIncEval.itemInfo.items) + '\n' : null,
+    },
+    { shaKey: 'prev_incumbent_items_sha', file: 'prev_incumbent_items.json', content: null },
+    { shaKey: 'last_rejected_items_sha', file: 'last_rejected_items.json', content: null },
+    {
+      shaKey: 'regret_streaks_sha',
+      file: 'regret-streaks.json',
+      content: JSON.stringify(nextStreaksDoc) + '\n',
+    },
+  ];
+
+  manifest = commitItemsTx(manifestPath, runDirAbs, amendTxEntries, (fresh) => {
+    fresh.protected_hashes = manifest.protected_hashes || fresh.protected_hashes;
+    fresh.external_tool_hashes = manifest.external_tool_hashes || fresh.external_tool_hashes;
+    if (manifest.swarm_worktrees) fresh.swarm_worktrees = manifest.swarm_worktrees;
+    fresh.baseline = nextBaseline;
+    fresh.incumbent = nextIncumbent;
+    fresh.rubric_epoch = nextRubricEpoch;
+    fresh.incumbent_items_source = newItemsSource;
+    fresh.last_rejected_base_sha = null;
+    if (!fresh.soft_hurt || typeof fresh.soft_hurt !== 'object') {
+      fresh.soft_hurt = { ...amendSoftHurtCfg };
+    }
+    fresh.soft_hurt.norm_scale_0 = fresh.soft_hurt.scale === null ? newNormScale0 : null;
+    fresh.rubric_amendments = Array.isArray(fresh.rubric_amendments) ? fresh.rubric_amendments : [];
+    fresh.rubric_amendments.push(amendmentRecord);
+  });
+
+  if (newIncEval.diagnostics) {
+    writeFileAtomic(path.join(runDirAbs, 'last_diagnostics.json'), JSON.stringify(newIncEval.diagnostics, null, 2) + '\n');
+  }
+  const resetDigest = buildRegretDigest({
+    incItems: shouldPinNew ? newIncEval.itemInfo.items : [],
+    compareItems: null,
+    compareMode: 'baseline',
+    streaksDoc: nextStreaksDoc,
+    manifest,
+    iteration: manifest.incumbent.iteration ?? 0,
+    lastRejectedSource: 'none',
+    note: 'reset-after-amend',
+  });
+  writeRegretDigest(runDirAbs, resetDigest);
 
   entry.status = 'APPLIED';
   entry.new_sha = newTargetSha;
@@ -7367,7 +10094,31 @@ function cmdAmend(argv) {
   entry.applied_reason = sanitizeTsvCell(reason);
   entry.applied_at = nowIso;
   saveEvalAmendments(runDirAbs, doc);
-  saveManifest(manifestPath, manifest);
+
+  // Step 4: Swarm sync (still holding .repair.lock; swarm-ctl acquires .swarm.lock only via --skip-repair-cleanup)
+  const swarmStatePath = path.join(runDirAbs, 'swarm-state.json');
+  let swarmSyncFailed = null;
+  if (fs.existsSync(swarmStatePath)) {
+    const swarmCtlPath = path.join(path.dirname(fileURLToPath(import.meta.url)), 'swarm-ctl.mjs');
+    const syncRes = spawnSync(
+      process.execPath,
+      [
+        swarmCtlPath,
+        'sync-incumbent',
+        '--state', swarmStatePath,
+        '--incumbent-sha', manifest.incumbent.sha,
+        '--incumbent-metric', String(newIncumbentMetric),
+        '--reason', `${entry.id}: ${reason}`,
+        '--invalidate-repairs',
+        '--skip-repair-cleanup',
+      ],
+      { cwd: manifest.repo_root, encoding: 'utf8' }
+    );
+    if (syncRes.status !== 0) {
+      swarmSyncFailed = (syncRes.stderr || syncRes.stdout || '').trim();
+    }
+  }
+  releaseAmendRepairLock();
 
   const tsvPath = path.join(runDirAbs, 'rsi-results.tsv');
   const iterNum = manifest.incumbent.iteration ?? 0;
@@ -7384,11 +10135,24 @@ function cmdAmend(argv) {
     `[${entry.id}] ${reason}`,
   ]);
 
+  if (swarmSyncFailed) {
+    emitJson({
+      ok: false,
+      status: 'amend-swarm-sync-failed',
+      amend_committed: true,
+      amend_sha: amendSha,
+      error: swarmSyncFailed,
+      ...(worktreeSyncErrors.length > 0 ? { worktree_sync_errors: worktreeSyncErrors } : {}),
+    });
+    process.exit(1);
+  }
+
   emitJson({
     ok: true,
     status: 'amend',
     amendment: amendmentRecord,
     manifest_incumbent_sha: manifest.incumbent.sha,
+    ...(worktreeSyncErrors.length > 0 ? { worktree_sync_errors: worktreeSyncErrors } : {}),
   });
 }
 
@@ -7428,6 +10192,15 @@ switch (subcmd) {
   case 'sim':
     cmdSim(rest);
     break;
+  case 'regret':
+    cmdRegret(rest);
+    break;
+  case 'repair-checkout':
+    cmdRepairCheckout(rest);
+    break;
+  case 'repair-abandon':
+    cmdRepairAbandon(rest);
+    break;
   case 'stepping-stone':
     cmdSteppingStone(rest);
     break;
@@ -7450,5 +10223,5 @@ switch (subcmd) {
     cmdFinalize(rest);
     break;
   default:
-    die('Usage: rsi-gate.mjs {init|check-scope|rollback|evaluate|fork-prep|worktree-prep|worktree-sync|worktree-clean|sim|stepping-stone|stage|holdout|critic-packet|brief|finalize} [options]', 64);
+    die('Usage: rsi-gate.mjs {init|check-scope|rollback|evaluate|fork-prep|worktree-prep|worktree-sync|worktree-clean|sim|regret|repair-checkout|repair-abandon|stepping-stone|stage|holdout|critic-packet|brief|amend|finalize} [options]', 64);
 }

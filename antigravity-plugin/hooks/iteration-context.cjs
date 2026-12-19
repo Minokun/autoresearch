@@ -184,6 +184,27 @@ try {
         hasAlert = true;
       }
     }
+    const regretPath = path.join(active.dir, 'regret-digest.json');
+    if (fs.existsSync(regretPath)) {
+      try {
+        const rd = JSON.parse(fs.readFileSync(regretPath, 'utf8'));
+        const rc = rd && typeof rd.counts === 'object' ? rd.counts : null;
+        if (rc) {
+          const r = Number(rc.regressed) || 0;
+          const g = (Number(rc.bounded_count) > 0 || Number(rc.unsolved_gap) > 0 || Number(rc.mastered) > 0)
+            ? String(Number(rc.unsolved_gap) || 0)
+            : 'na';
+          const m = Number(rc.mastered) || 0;
+          const pin = Number(rc.pinned) || 0;
+          const src = String(rd.source || 'none');
+          parts.push(`regret=R:${r}(${src})/G:${g}/M:${m}(pin:${pin})`);
+          if (r > 0) {
+            parts.push('ACTION=FIX_REGRESSIONS');
+            hasAlert = true;
+          }
+        }
+      } catch { /* ignore unreadable regret-digest */ }
+    }
     parts.push('eval_flags: --iteration --problem-id --action --predict-buckets --description');
   }
   parts.push('Invariants: keep holdout sets untouched; never push/deploy without explicit approval.');

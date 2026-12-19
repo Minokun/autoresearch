@@ -60,7 +60,7 @@ Otherwise run `ask_question` (single batch):
 > **Red-Team Deduplication on `--chain reason`:** At ANY `--depth`, whenever `--chain` includes `reason`, **skip standalone Mode B Swarm `pre-mortem`** (avoiding double red-teaming immediately before `reason` Round 1 Critic), while keeping inline Phase 3 Step 3 `Pre-mortem & Falsification` intact.
 
 Create output directory: `autoresearch/improve-{YYMMDD}-{HHMM}/`
-Write `improve-results.tsv` with header:
+Write `improve-results.tsv` with header (append each row immediately after completing its iteration using real wall-clock UTC time — NEVER batch-write the whole TSV at the end or invent future timestamps):
 `# metric_direction: higher_is_better`
 `iteration\ttimestamp\tcategory\tresearch_question\tstatus\tsource\tinsight_problem\tinsight_mechanism\tconfidence\tclassification`
 
@@ -140,4 +140,4 @@ Print: total iterations, insights discovered (new/extension), categories covered
 
 Write `handoff.json`: version "2.1.0", source "improve", timestamp, status (COMPLETE|SATURATED|USER_INTERRUPT|BOUNDED|ERROR), results_tsv path, top-level `charter_path` (if present), `grounded_constraints` (`<= 10` concise single-line verified `file:line`/metric facts for symmetric downstream grounding), `core_differentiators` (`2–4` verified high-differentiation product capabilities with `file:line` proof that downstream `reason` MUST preserve with honest dual-track framing), `findings` = improvements with `tier`, `confidence`, `prd_path` (`null` when Phase 4 PRDs are skipped under `--chain reason` without `--features`), and `experiment_seed: { measurable, goal, scope, metric, direction, guard_metric, recommended_route }` (plus top-level winning/primary `experiment_seed`), and `config{goal, icp, depth, categories_explored, insights_total, prds_generated}`.
 If conflict escalation triggered in `--depth shallow`, keep `status: "USER_INTERRUPT"` and **halt `--chain` auto-advance** (do not invoke `reason` until user confirms).
-Otherwise, if `--chain <targets>` (or `--plan`) is set → invoke the next target via the `autoresearch` skill's Subcommand routing passing this `handoff.json` path (when invoking `reason`, pass `Domain: product Iterations: 4 --convergence 2 --judges 3` downstream rather than on `improve`'s own CLI). Otherwise finish cleanly without automatic downstream invocation.
+Otherwise, if `--chain <targets>` (or `--plan`) is set → invoke the next target via the `autoresearch` skill's Subcommand routing passing this `handoff.json` path (when invoking `reason`: pass `Domain: product --lightweight` when `experiment_seed.measurable == false` for 1-pass code-verifying Critic + revision, or `Domain: product Iterations: 4 --convergence 2 --judges 3` when measurable/multi-option debate is needed). Otherwise finish cleanly without automatic downstream invocation.
