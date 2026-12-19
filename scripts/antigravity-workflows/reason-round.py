@@ -6,6 +6,7 @@
 #     ScriptPath="<skill_dir>/workflows/reason-round.py",
 #     Args={
 #       "run_dir": "autoresearch/reason-YYMMDD-HHMM",
+#       "skill_dir": "<skill_dir>",  # optional (recommended); or pass "blind_judge_script"
 #       "round": 1,
 #       "mode": "full",            # "full" | "lightweight" | "judges_only"
 #       "domain": "product",
@@ -65,21 +66,60 @@ criteria_text = domain_criteria or DEFAULT_DOMAIN_CRITERIA.get(domain.lower(), "
 
 
 def resolve_blind_judge_script():
+    candidates = []
     explicit = args.get("blind_judge_script")
     if explicit:
         p = explicit if os.path.isabs(explicit) else os.path.abspath(os.path.join(repo_root, explicit))
+        candidates.append(p)
         if os.path.isfile(p):
             return p
-    script_dir = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else ""
-    candidates = [
-        os.path.abspath(os.path.join(script_dir, "..", "scripts", "blind-judge.mjs")) if script_dir else "",
-        os.path.abspath(os.path.join(script_dir, "..", "blind-judge.mjs")) if script_dir else "",
+    skill_dir = args.get("skill_dir")
+    if skill_dir:
+        sdir = skill_dir if os.path.isabs(skill_dir) else os.path.abspath(os.path.join(repo_root, skill_dir))
+        p = os.path.join(sdir, "scripts", "blind-judge.mjs")
+        candidates.append(p)
+        if os.path.isfile(p):
+            return p
+    env_skill_dir = os.environ.get("AUTORESEARCH_SKILL_DIR")
+    if env_skill_dir:
+        p = os.path.join(os.path.abspath(os.path.expanduser(env_skill_dir)), "scripts", "blind-judge.mjs")
+        candidates.append(p)
+        if os.path.isfile(p):
+            return p
+    if "__file__" in globals():
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        candidates.extend([
+            os.path.abspath(os.path.join(script_dir, "..", "scripts", "blind-judge.mjs")),
+            os.path.abspath(os.path.join(script_dir, "..", "blind-judge.mjs")),
+        ])
+    home_dir = os.path.expanduser("~")
+    candidates.extend([
         os.path.join(repo_root, "scripts", "blind-judge.mjs"),
-    ]
+        os.path.join(repo_root, ".agents", "skills", "autoresearch", "scripts", "blind-judge.mjs"),
+        os.path.join(repo_root, ".claude", "skills", "autoresearch", "scripts", "blind-judge.mjs"),
+        os.path.join(repo_root, "antigravity-plugin", "skills", "autoresearch", "scripts", "blind-judge.mjs"),
+        os.path.join(home_dir, ".gemini", "config", "plugins", "autoresearch", "skills", "autoresearch", "scripts", "blind-judge.mjs"),
+        os.path.join(home_dir, ".gemini", "antigravity", "skills", "autoresearch", "scripts", "blind-judge.mjs"),
+        os.path.join(home_dir, ".agents", "skills", "autoresearch", "scripts", "blind-judge.mjs"),
+        os.path.join(home_dir, ".claude", "skills", "autoresearch", "scripts", "blind-judge.mjs"),
+    ])
+    seen = set()
+    deduped = []
     for c in candidates:
-        if c and os.path.isfile(c):
+        if not c or c in seen:
+            continue
+        seen.add(c)
+        deduped.append(c)
+        if os.path.isfile(c):
             return c
-    raise FileNotFoundError(f"Could not locate scripts/blind-judge.mjs (checked: {candidates})")
+    raise FileNotFoundError(
+        "Could not locate scripts/blind-judge.mjs "
+        '(pass Args={"skill_dir": "<skill_dir>"} or Args={"blind_judge_script": "<path>"}). '
+        f"Checked: {deduped}"
+    )
+
+
+resolved_blind_judge_script = resolve_blind_judge_script() if mode != "lightweight" else None
 
 
 def utc_now_iso():
@@ -192,7 +232,7 @@ provenance_log = {
 
 
 async def run_blind_panel(cand_paths):
-    blind_judge_script = resolve_blind_judge_script()
+    blind_judge_script = resolved_blind_judge_script or resolve_blind_judge_script()
     mapping_path = os.path.join(run_dir, f"r{round_num}-mapping.json")
     packet_path = os.path.join(run_dir, f"r{round_num}-packet.md")
 

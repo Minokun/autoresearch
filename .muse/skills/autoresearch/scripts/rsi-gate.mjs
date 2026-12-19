@@ -2595,7 +2595,7 @@ const SUBCOMMAND_HELP = {
     '  check   --holdout-id <id> [--max-opens 1] [--repo-root <dir>]',
   ],
   'critic-packet': [
-    'Usage: rsi-gate.mjs critic-packet --manifest <path> [--max-diff-chars 40000] [--max-verifier-chars 8000] [--max-sim-chars 12000]',
+    'Usage: rsi-gate.mjs critic-packet --manifest <path> [--max-diff-chars 40000] [--max-verifier-chars 8000] [--max-sim-chars 12000] [--max-arm-results-chars 8000]',
   ],
   brief: [
     'Usage: rsi-gate.mjs brief --manifest <path> [--critic <path>] [--out <path>]',
@@ -8510,7 +8510,7 @@ function verifyTsvLedgerConsistency(manifest, keptRows, amendRows = [], lastMetr
 function cmdCriticPacket(argv) {
   const flags = parseCliFlags(argv, {
     subcommand: 'critic-packet',
-    allowedKeys: ['manifest', 'max-diff-chars', 'max-verifier-chars', 'max-sim-chars'],
+    allowedKeys: ['manifest', 'max-diff-chars', 'max-verifier-chars', 'max-sim-chars', 'max-arm-results-chars'],
   });
   if (flags.help) {
     printHelp('critic-packet');
@@ -8522,6 +8522,7 @@ function cmdCriticPacket(argv) {
   const maxDiffChars = Math.max(1000, Number(flags['max-diff-chars'] ?? 40000));
   const maxVerifierChars = Math.max(500, Number(flags['max-verifier-chars'] ?? 8000));
   const maxSimChars = Math.max(500, Number(flags['max-sim-chars'] ?? 12000));
+  const maxArmResultsChars = Math.max(500, Number(flags['max-arm-results-chars'] ?? 8000));
   const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
   const tsvPath = path.join(runDirAbs, 'rsi-results.tsv');
   const simPath = simPathForManifest(manifest);
@@ -8584,6 +8585,26 @@ function cmdCriticPacket(argv) {
   const parsedTsv = parseRsiResultsTsv(tsvPath);
   const tsvCheck = verifyTsvLedgerConsistency(manifest, parsedTsv.keptRows, parsedTsv.amendRows, parsedTsv.lastMetricRow);
   const tsvTail = renderTsvTailForCritic(tsvPath, 30);
+
+  const armResultsPath = path.join(runDirAbs, 'arm-results.jsonl');
+  let armResultsMeta = null;
+  if (fs.existsSync(armResultsPath)) {
+    try {
+      const nonEmptyLines = fs.readFileSync(armResultsPath, 'utf8').split(/\r?\n/).filter((ln) => ln.trim().length > 0);
+      const rawArmText = nonEmptyLines.join('\n');
+      const truncated = rawArmText.length > maxArmResultsChars;
+      const excerpt = truncated
+        ? '... [ARM RESULTS TRUNCATED — SHOWING TAIL] ...\n' + rawArmText.slice(-maxArmResultsChars)
+        : rawArmText;
+      armResultsMeta = {
+        arm_results_count: nonEmptyLines.length,
+        arm_results_excerpt: excerpt,
+        arm_results_truncated: truncated,
+      };
+    } catch {
+      armResultsMeta = null;
+    }
+  }
 
   let holdoutLedgerStatus = null;
   if (manifest.holdout_id || manifest.holdout_cmd || (Array.isArray(manifest.holdout_patterns) && manifest.holdout_patterns.length > 0)) {
@@ -8656,6 +8677,7 @@ function cmdCriticPacket(argv) {
     verifier_sources: verifierSources,
     anti_gaming_warnings: antiGamingWarnings,
     tsv_tail: tsvTail,
+    ...(armResultsMeta || {}),
     diff_stat: diffStat,
     diff_body: diffBody,
     diff_truncated: diffTruncated,

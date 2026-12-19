@@ -3900,5 +3900,19 @@ if (h1.holdout_degraded !== false || h1.suggested_entries.length !== 1 || h1.sug
 if (h2.holdout_degraded !== true || !h2.holdout_reuse_warning || h2.suggested_entries.length !== 0) process.exit(2);
 ' "$FIN_P25LIB1" "$FIN_P25LIB2" && pass "25b: lower_is_better positive delta emits VALIDATED and reused holdout emits holdout_degraded:true" || fail "25b-8 failed ($FIN_P25LIB1 | $FIN_P25LIB2)"
 
+# 25c: critic-packet attaches arm-results.jsonl metadata only when present
+CP_NO_ARM=$(cd "$R_P25_LIB" && node "$RSI_GATE" critic-packet --manifest autoresearch/rsi-p25-lib2/rsi-manifest.json)
+node -e '
+const p = JSON.parse(process.argv[1]);
+if ("arm_results_count" in p || "arm_results_excerpt" in p || "arm_results_truncated" in p) process.exit(1);
+' "$CP_NO_ARM" && pass "25c: critic-packet omits arm_results fields when arm-results.jsonl is absent" || fail "25c absent failed ($CP_NO_ARM)"
+printf '{"arm_id":"arm_a","metric":0.71,"status":"discard"}\n\n{"arm_id":"arm_b","metric":0.84,"status":"keep"}\n' > "$R_P25_LIB/autoresearch/rsi-p25-lib2/arm-results.jsonl"
+CP_WITH_ARM=$(cd "$R_P25_LIB" && node "$RSI_GATE" critic-packet --manifest autoresearch/rsi-p25-lib2/rsi-manifest.json)
+node -e '
+const p = JSON.parse(process.argv[1]);
+if (p.arm_results_count !== 2 || p.arm_results_truncated !== false) process.exit(1);
+if (!p.arm_results_excerpt.includes("arm_a") || !p.arm_results_excerpt.includes("arm_b")) process.exit(2);
+' "$CP_WITH_ARM" && pass "25c: critic-packet attaches arm_results_count and excerpt when arm-results.jsonl exists" || fail "25c present failed ($CP_WITH_ARM)"
+
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

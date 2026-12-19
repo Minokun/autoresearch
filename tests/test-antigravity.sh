@@ -831,10 +831,99 @@ with open(p, "r", encoding="utf-8") as fh:
   || fail "antigravity reason-round.py syntax or wiring check failed"
 
 grep -q 'workflows/reason-round.py' "$SKILL_DIR/reason.md" \
+  && grep -q '"skill_dir": "<skill_dir>"' "$SKILL_DIR/reason.md" \
   && grep -q -- '--lightweight' "$SKILL_DIR/reason.md" \
   && ! grep -q 'workflows/reason-round.py' "$REPO_ROOT/claude-plugin/commands/autoresearch/reason.md" \
-  && pass "reason.md includes workflows/reason-round.py on antigravity and strips host fence on claude-plugin" \
-  || fail "reason.md host-fence or --lightweight check failed"
+  && pass "reason.md includes workflows/reason-round.py with skill_dir on antigravity and strips host fence on claude-plugin" \
+  || fail "reason.md host-fence, skill_dir, or --lightweight check failed"
+
+# Verify reason-round.py resolves blind-judge.mjs without __file__ and fails fast before agent execution
+python3 - "$SKILL_DIR/workflows/reason-round.py" <<'PY' \
+  && pass "antigravity reason-round.py resolves blind-judge.mjs without __file__ and fails fast before agent execution" \
+  || fail "antigravity reason-round.py path-resolution or fail-fast test failed"
+import ast, os, sys, tempfile, types
+
+wf_path = sys.argv[1]
+src = open(wf_path, "r", encoding="utf-8").read()
+tree = ast.parse(src, filename=wf_path)
+
+# Extract only up through resolved_blind_judge_script so we do not await top-level calls
+with tempfile.TemporaryDirectory() as tmp:
+    fake_skill = os.path.join(tmp, "skill")
+    fake_script = os.path.join(fake_skill, "scripts", "blind-judge.mjs")
+    os.makedirs(os.path.dirname(fake_script), exist_ok=True)
+    open(fake_script, "w", encoding="utf-8").close()
+
+    def load_prefix(args_dict, env_skill=None):
+        old_env = os.environ.get("AUTORESEARCH_SKILL_DIR")
+        old_home = os.environ.get("HOME")
+        try:
+            os.environ["HOME"] = os.path.join(tmp, "empty-home")
+            if env_skill is None:
+                os.environ.pop("AUTORESEARCH_SKILL_DIR", None)
+            else:
+                os.environ["AUTORESEARCH_SKILL_DIR"] = env_skill
+            ns = {"args": args_dict}
+            # Deliberately omit __file__ to mirror Antigravity run_workflow sandbox
+            cut_nodes = []
+            for node in tree.body:
+                cut_nodes.append(node)
+                if isinstance(node, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == "resolved_blind_judge_script"
+                    for t in node.targets
+                ):
+                    break
+            mod = ast.Module(body=cut_nodes, type_ignores=[])
+            exec(compile(mod, wf_path, "exec"), ns)
+            assert "__file__" not in ns
+            return ns
+        finally:
+            if old_env is None:
+                os.environ.pop("AUTORESEARCH_SKILL_DIR", None)
+            else:
+                os.environ["AUTORESEARCH_SKILL_DIR"] = old_env
+            if old_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = old_home
+
+    repo_dir = os.path.join(tmp, "repo")
+    os.makedirs(repo_dir, exist_ok=True)
+
+    # 1. Explicit args["skill_dir"] without __file__
+    ns1 = load_prefix({"repo_root": repo_dir, "run_dir": "r1", "mode": "full", "skill_dir": fake_skill})
+    assert ns1["resolved_blind_judge_script"] == os.path.abspath(fake_script), ns1["resolved_blind_judge_script"]
+
+    # 2. AUTORESEARCH_SKILL_DIR env fallback without __file__
+    ns2 = load_prefix({"repo_root": repo_dir, "run_dir": "r2", "mode": "full"}, env_skill=fake_skill)
+    assert ns2["resolved_blind_judge_script"] == os.path.abspath(fake_script), ns2["resolved_blind_judge_script"]
+
+    # 3. Fail-fast FileNotFoundError on startup when mode="full" and no script exists
+    failed_fast = False
+    try:
+        load_prefix({"repo_root": repo_dir, "run_dir": "r3", "mode": "full"})
+    except FileNotFoundError as exc:
+        failed_fast = "skill_dir" in str(exc)
+    assert failed_fast, "expected FileNotFoundError with skill_dir hint"
+
+    # 4. Lightweight mode does not require blind-judge.mjs
+    ns4 = load_prefix({"repo_root": repo_dir, "run_dir": "r4", "mode": "lightweight"})
+    assert ns4["resolved_blind_judge_script"] is None
+PY
+
+python3 -c '
+import ast, sys
+p = sys.argv[1]
+with open(p, "r", encoding="utf-8") as fh:
+    compile(fh.read(), p, "exec", ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+' "$SKILL_DIR/workflows/rsi-critic.py" \
+  && grep -q 'arm-results.jsonl' "$SKILL_DIR/workflows/rsi-critic.py" \
+  && grep -q 'sim record-probe' "$SKILL_DIR/rsi.md" \
+  && grep -q 'arm-results.jsonl' "$SKILL_DIR/rsi.md" \
+  && grep -q 'sim record-probe' "$SKILL_DIR/references/algorithm-experiment-protocol.md" \
+  && grep -q 'arm-results.jsonl' "$SKILL_DIR/references/algorithm-experiment-protocol.md" \
+  && pass "rsi-critic.py, rsi.md, and algorithm-experiment-protocol.md wire arm-results.jsonl and sim record-probe" \
+  || fail "rsi-critic.py or multi-arm sweep protocol check failed"
 
 grep -q 'full denominator' "$SKILL_DIR/discover.md" \
   && grep -q 'holdout record' "$SKILL_DIR/discover.md" \

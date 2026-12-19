@@ -11,6 +11,7 @@ max_verifier_chars = int(args.get("max_verifier_chars", 8000))
 max_sim_chars = int(args.get("max_sim_chars", 12000))
 max_report_chars = int(args.get("max_report_chars", 12000))
 max_charter_chars = int(args.get("max_charter_chars", 6000))
+max_arm_results_chars = int(args.get("max_arm_results_chars", 8000))
 
 with open(manifest_path, "r", encoding="utf-8") as fh:
     manifest = json.load(fh)
@@ -67,6 +68,26 @@ if os.path.exists(tsv_path):
         lines = fh.readlines()
         tsv_tail = "".join(lines[-60:])
 
+arm_results_path = os.path.join(run_dir_abs, "arm-results.jsonl")
+arm_results_count = 0
+arm_results_excerpt = ""
+arm_results_truncated = False
+if os.path.isfile(arm_results_path):
+    try:
+        with open(arm_results_path, "r", encoding="utf-8", errors="replace") as afh:
+            non_empty_arm_lines = [ln for ln in afh.read().splitlines() if ln.strip()]
+        arm_results_count = len(non_empty_arm_lines)
+        raw_arm_text = "\n".join(non_empty_arm_lines)
+        if len(raw_arm_text) > max_arm_results_chars:
+            arm_results_excerpt = "... [ARM RESULTS TRUNCATED — SHOWING TAIL] ...\n" + raw_arm_text[-max_arm_results_chars:]
+            arm_results_truncated = True
+        else:
+            arm_results_excerpt = raw_arm_text
+    except OSError:
+        arm_results_count = 0
+        arm_results_excerpt = ""
+        arm_results_truncated = False
+
 sim_path = os.path.join(run_dir_abs, manifest.get("sim_file") or "sim-memory.json")
 sim_data = None
 if os.path.isfile(sim_path):
@@ -91,7 +112,7 @@ if os.path.isfile(holdout_ledger_path):
         holdout_ledger_excerpt = "_Failed to parse holdout-ledger.json._"
 
 rubric_amendments = manifest.get("rubric_amendments") or []
-if baseline_sha == incumbent_sha and not report_excerpt and not rubric_amendments:
+if baseline_sha == incumbent_sha and not report_excerpt and not rubric_amendments and not arm_results_excerpt:
     no_change = {
         "verdict": "APPROVE",
         "confidence": "high",
@@ -309,6 +330,14 @@ else:
         "required": ["verdict", "confidence", "checks", "findings", "summary", "recommendation"],
     }
 
+    arm_results_section = (
+        f"- Arms recorded: {arm_results_count} (truncated: {arm_results_truncated})\n"
+        "- Audit multiple-testing / trial budget and LOO ablation across ALL swept arms below, not only promoted rows in `rsi-results.tsv`.\n"
+        f"```jsonl\n{arm_results_excerpt}\n```"
+        if arm_results_excerpt
+        else "_No arm-results.jsonl recorded._"
+    )
+
     prompt = f"""You are an Independent Adversarial Anti-Goodhart Critic auditing an RSI optimization run.
 Do NOT modify, write, or commit any files. Inspect the manifest, experiment ledger, and git diff skeptically.
 
@@ -370,6 +399,9 @@ Return your audit strictly matching the JSON schema via finish.
 ```tsv
 {tsv_tail}
 ```
+
+## Multi-Arm Sweep Ledger (arm-results.jsonl)
+{arm_results_section}
 
 ## Approved Research Charter (Locked Constraints & Dead-Ends)
 ```markdown
